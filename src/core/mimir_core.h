@@ -48,6 +48,60 @@ void *mimir_core_calloc(size_t nmemb, size_t size);
  * Invalid pointers are undefined behaviour with no defined
  * error (MA-6.1-REALLOC-05). */
 void *mimir_core_realloc(void *ptr, size_t new_size);
+/* Reallocarray (Z-077, Wave 9; roadmap Z-077): the
+ * realloc contract above with the requested size given as
+ * the checked product nmemb * size, honouring the
+ * contracts.md S2.8 conditional rows MA-COND-REALLOCARRAY-
+ * 01/-02/-03. The product is checked before the
+ * multiplication is relied on (the mimir_core_calloc step-1
+ * form): overflow is a genuine failure -- NULL, counted in
+ * alloc_failures, reported on the J-007 channel as op
+ * REALLOC / cause ARITHMETIC with req = SIZE_MAX, no wrapped
+ * allocation, and the original block (if any) live,
+ * unchanged and caller-owned. A zero factor is a posture
+ * NULL exactly like the calloc zero-factor gate (counted in
+ * alloc_posture_nulls, original untouched): [UNRESOLVED:
+ * U-09] for the product-zero case and U-12 where a live ptr
+ * meets a zero product -- neither is settled here; Z-078
+ * owns the closure. Non-overflow calls forward to
+ * mimir_core_realloc(ptr, product) unchanged, so every
+ * realloc case above (NULL ptr as alloc, same-size, shrink,
+ * grow, failure preservation) applies verbatim. errno is
+ * not promised (U-10). */
+void *mimir_core_reallocarray(void *ptr, size_t nmemb,
+                              size_t size);
+
+
+/* Aligned allocation (Z-074, Wave 9; the Z-073 contract's
+ * surface, by analogy under U-03): an alignment is valid
+ * iff it is a non-zero power of two (the posix-shaped
+ * entry additionally requires a multiple of sizeof(void *)).
+ * mimir_core_aligned_alloc returns a pointer aligned to a
+ * valid alignment -- (uintptr_t)ptr % alignment == 0 --
+ * releasable by mimir_core_free exactly once, or exactly
+ * NULL on invalid alignment, on the zero-size posture
+ * (U-09 unresolved) and on any unsatisfiable request;
+ * errno is not promised (U-10). mimir_core_posix_memalign
+ * returns 0 with *memptr set on success, EINVAL for a null
+ * memptr or invalid alignment (*memptr unchanged), and
+ * ENOMEM for a valid but unsatisfiable request (*memptr
+ * unchanged); its return value is its error channel and
+ * it does not set errno. Full rules in mimir_core.c. */
+void *mimir_core_aligned_alloc(size_t alignment, size_t size);
+int mimir_core_posix_memalign(void **memptr, size_t alignment,
+                              size_t size);
+
+/* Usable size (Z-075, Wave 9; decision D-012): the exact
+ * usable extent of a live block -- the span's class size
+ * for a class-machinery block, the descriptor's
+ * usable_size for a mapping-registry block -- read from
+ * the allocator's own records, never derived from the
+ * request and never guessed. NULL, a determinably
+ * non-live pointer (foreign, interior, already freed)
+ * and a lock failure all answer 0; the call modifies
+ * nothing. Full rules, including the cross-thread
+ * TLS-bin boundary, in mimir_core.c. */
+size_t mimir_core_usable_size(const void *ptr);
 
 /* Unload drain (H-001, docs/PHASE_7_UNLOAD_DRAIN_H001.md):
  * under the one global lock, release every retained EMPTY
@@ -91,6 +145,26 @@ size_t mimir_core_trim_retained_some(size_t max_spans);
 size_t mimir_core_retained_spans(void);
 size_t mimir_core_retained_bytes(void);
 size_t mimir_core_mapped_bytes(void);
+/* Public-trim core (Z-077, Wave 9; roadmap Z-077): the
+ * single-lock composition behind public mimir_trim, over
+ * the I-003 machinery above. pad is a byte count the caller
+ * asks to KEEP in retained empty spans: spans are exactly
+ * one page, so the kept count is pad rounded UP to whole
+ * spans (a partial span cannot be retained; the rounding
+ * never keeps less than pad). pad == 0 is the full trim:
+ * every retained empty span plus the whole Z-048 mapping
+ * pool (the trim_retained composition). pad > 0 is the
+ * span-budget form only (trim_retained_some's contract):
+ * the mapping pool is never touched. Returns 1 if any span
+ * or pooled mapping was actually released, else 0 -- a lock
+ * failure releases nothing, counts the Z-065 trim tally,
+ * and returns 0. Non-terminal and idempotent, exactly like
+ * the forms above. Internal only, like them: the PUBLIC
+ * declaration is include/mimir_alloc.h's mimir_trim
+ * (Z-077); this entry stays bound local in the shared
+ * library. */
+int mimir_core_trim(size_t pad);
+
 /* Z-048 mapping-cache queries (internal only, shape (b)
  * like the trim queries above): pooled dead large mappings
  * now / their total bytes; (size_t)-1 on lock failure. The
@@ -243,16 +317,31 @@ size_t mimir_tune_get_retention_bound(void);
  *   held when it moves), monotone, and disjoint from the
  *   neighbouring Z-064 unlock_failures tally (D-01), which
  *   counts the opposite direction of the same lock.
- * - cross_thread_frees: PARTIAL (INC-J002-01) -- frees of
- *   MAPPING-path blocks whose allocating thread (recorded
- *   in the mapping's reserve page past the 96-byte
- *   descriptor at publication; the descriptor's own flags
- *   and reserved bytes stay zero per B-007 C1.4) differs
- *   from the freeing thread. Small-object frees are not
- *   counted: no per-object owner record exists.
+ * - cross_thread_frees: frees whose allocating thread
+ *   differs from the freeing thread, over BOTH paths
+ *   since Z-076 (INC-J002-01 closed for recorded blocks):
+ *   MAPPING-path blocks (owner recorded in the mapping's
+ *   reserve page past the 96-byte descriptor at
+ *   publication; the descriptor's own flags and reserved
+ *   bytes stay zero per B-007 C1.4) plus SMALL-path blocks
+ *   carrying a Z-029 TLS owner record (the
+ *   cross_thread_small_frees append below is the small
+ *   half; this field is the sum). The one residual: a
+ *   small free served with NO owner record (TLS table
+ *   probe exhaustion, or a MIMIR_DEBUG build, which
+ *   bypasses the cache) cannot be classified and is
+ *   counted in small_frees_unrecorded instead -- the true
+ *   small cross-thread total lies in [the counted value,
+ *   counted + unrecorded]. Before Z-076 this field was
+ *   PARTIAL (mapping path only).
  * - lock_contention / lock_contention_measured:
- *   ABSENT (INC-J002-02) -- always 0 / 0; no truthful cheap
- *   measure exists under the one L6 global lock.
+ *   COUNTED since Z-076 (INC-J002-02 closed): the L6
+ *   global lock probes with a trylock first and counts
+ *   every acquisition that found the mutex already held
+ *   (mimir_platform_lock_contention); measured is 1 in
+ *   every snapshot. The count is of contended
+ *   ACQUISITIONS, never a duration. Before Z-076 this
+ *   pair was the explicit ABSENT marker 0 / 0.
  * - live_* and span_* fields: occupancy at the snapshot
  *   instant (per-class live objects, span counts, empty
  *   span counts and summed per-span capacities). */
@@ -358,6 +447,38 @@ struct mimir_stats {
      * free getters below read them without any lock. */
     uint64_t double_free_detections;
     uint64_t poison_detections;
+    /* Z-076: public-statistics completion tallies,
+     * appended at the END so every earlier field keeps
+     * its offset (the Z-064 append discipline; on the
+     * banked tree these sit after Z-064 unlock_failures,
+     * Z-065 drain/trim/free lock failures, Z-066 metadata
+     * tallies, Z-067 live-release tallies and Z-070
+     * double-free / poison tallies, in slice order).
+     * cross_thread_small_frees is the small-path half of
+     * cross_thread_frees (INC-J002-01, closed for blocks
+     * carrying a Z-029 owner record): a small free routed
+     * to the central core because its recorded owner is
+     * another thread, counted under the lock at the free
+     * course, exactly once per free. Monotone.
+     * small_frees_unrecorded counts small frees the
+     * central core served for a live span object with NO
+     * owner record to classify (probe exhaustion, or any
+     * small free in a MIMIR_DEBUG build): their thread
+     * relation is honestly UNKNOWN, so they are never
+     * folded into the cross-thread count; they bound its
+     * residual. Monotone.
+     * live_requested_bytes / live_requested_measured are
+     * the Q-LIVEREQ pair (INC-J002-05), carried as an
+     * explicit PRICED gap, not a silent absence: always
+     * 0 / 0 in this slice -- no truthful value exists
+     * while small objects carry no per-object requested-
+     * size record (INC-G003-03); the measured closure
+     * costs and the exactness failure are recorded in
+     * docs/Z13_PUBLIC_STATISTICS.md. */
+    uint64_t cross_thread_small_frees;
+    uint64_t small_frees_unrecorded;
+    uint64_t live_requested_bytes;
+    uint64_t live_requested_measured;
 };
 int mimir_core_stats_snapshot(struct mimir_stats *out);
 
@@ -408,6 +529,17 @@ uint64_t mimir_core_live_release_collateral_refusals(void);
  * local in the shared library (nm -D stays exactly 4). */
 uint64_t mimir_core_double_free_detections(void);
 uint64_t mimir_core_double_free_poison_detections(void);
+
+/* Z-076: lock-free reads of the two small-free tallies
+ * above (single atomic loads, the Z-064 getter pattern):
+ * the cross-thread course is routed under the lock, but
+ * the tallies stay readable without taking it. Internal
+ * only, INC-E001-07 shape (b) exactly like the snapshot;
+ * bound local in the shared library (the public surface
+ * is mimir_stats_snapshot in include/mimir_alloc.h,
+ * which reads the locked snapshot, not these getters). */
+uint64_t mimir_core_cross_thread_small_frees(void);
+uint64_t mimir_core_small_frees_unrecorded(void);
 
 #ifdef MIMIR_DEBUG
 /* J-004 on-demand red-zone verification (debug builds only;

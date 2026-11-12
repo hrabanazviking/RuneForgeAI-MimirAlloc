@@ -166,6 +166,7 @@
 #include <time.h>   /* Z-050: clock_gettime(CLOCK_MONOTONIC)
                        * for the retained-pool idle clock. */
 #include <threads.h>
+#include <errno.h> /* Z-074: EINVAL/ENOMEM return values of the posix_memalign-shaped core entry (ISO C header; the values, not the errno variable, are the channel) */
 #include <unistd.h> /* J-007: write(2) / STDERR_FILENO for
                        * the diagnostic channel only (the
                        * INC-J005-05 layer deviation, now the
@@ -547,6 +548,13 @@ _Alignas(64) static uint64_t mimir_stats_drain_lock_failures; /* Z-065: own 64 B
 _Alignas(64) static uint64_t mimir_stats_trim_lock_failures; /* Z-065: own 64 B line - pre-lock atomic (Z-016 rule) */
 _Alignas(64) static uint64_t mimir_stats_free_lock_failures; /* Z-065: own 64 B line - pre-lock atomic (Z-016 rule) */
 static uint64_t mimir_stats_cross_thread_frees;
+/* Z-076: small-path cross-thread half (INC-J002-01) and
+ * the unrecorded residual. Both move only under the one
+ * global lock, at the mimir_core_free courses named in
+ * mimir_core.h; the snapshot sums the small half into
+ * cross_thread_frees and reports both verbatim. */
+static uint64_t mimir_stats_cross_thread_small;
+static uint64_t mimir_stats_small_unrecorded;
 
 static void mimir_stats_peak_update_locked(void);
 
@@ -1507,6 +1515,137 @@ static void *alloc_locked(size_t size, int zero_user,
      * documented construction/transfer exceptions,
      * B-008 S3.3 / S4.5). */
     return (void *)((unsigned char *)base + usable_offset);
+}
+
+/*
+ * Z-074: aligned construction with the global lock already
+ * held, for alignments above the system page size (the plain
+ * alloc_locked above already returns a page-aligned user
+ * pointer, which satisfies every power-of-two alignment up
+ * to the page size; mimir_core_aligned_alloc routes those
+ * requests there and only larger alignments reach this
+ * variant). The construction is alloc_locked's, with two
+ * differences, both forced by the geometry:
+ *   - the mapping is acquired for the worst-case total
+ *     alignment + page_size + size (checked before evaluate,
+ *     B-007 A3/A4 forms), because the aligned user address
+ *     is round_up(base + page_size, alignment) and the
+ *     offset it lands at is only known once the kernel has
+ *     chosen base: usable_offset lies in
+ *     [page_size, page_size + alignment) and the descriptor
+ *     page (the first page of the mapping) is never inside
+ *     the usable extent;
+ *   - the Z-048 mapping cache is not consulted: a pooled
+ *     mapping's length would have to match this call's
+ *     alignment-dependent total exactly, and the publication
+ *     below is the identical code either way. Retirement of
+ *     an aligned block is the ordinary retire_locked course
+ *     (whole mapping_length from mapping_base), so a freed
+ *     aligned mapping may still ENTER the pool and be
+ *     republished later by any path -- every publication
+ *     rewrites usable_offset in full.
+ * descriptor_is_live admits this shape unchanged: it
+ * requires only usable_offset != 0, usable_offset <=
+ * mapping_length, usable_size == mapping_length -
+ * usable_offset and requested_size <= usable_size, all of
+ * which the publication below writes exactly. On any
+ * failure nothing is published and registry and counters
+ * are unchanged (A.3), exactly as in alloc_locked.
+ */
+static void *alloc_aligned_locked(size_t alignment, size_t size)
+{
+    size_t page_size;
+    size_t total_unrounded;
+    size_t usable_offset;
+    size_t usable_size;
+    void *base = NULL;
+    size_t mapping_length = 0;
+    struct mimir_descriptor *desc;
+    int status;
+    uintptr_t first_usable;
+    uintptr_t user_addr;
+
+    status = mimir_platform_page_size(&page_size);
+    if (status != MIMIR_PLATFORM_OK || page_size == 0) {
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_PAGESIZE);
+    }
+    /* Checked arithmetic, check before evaluate: the
+     * worst-case total is alignment + page_size + size.
+     * A syntactically valid alignment whose worst-case
+     * total cannot be represented is an unsatisfiable
+     * request (failure), never an invalid one. */
+    if (alignment > SIZE_MAX - page_size ||
+        size > SIZE_MAX - page_size - alignment) {
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_ARITHMETIC);
+    }
+    total_unrounded = alignment + page_size + size;
+
+    status = mimir_platform_map_acquire(total_unrounded,
+                                        &base,
+                                        &mapping_length);
+    if (status != MIMIR_PLATFORM_OK) {
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_BACKING);
+    }
+
+    /* The first address past the descriptor page, rounded
+     * up to the requested alignment. alignment is a power
+     * of two (admission checked it), so the mask form is
+     * exact; the wrap guard is defensive -- a mapping of
+     * the acquired length exists, so base + page_size is a
+     * real address and its round-up stays inside the
+     * mapping or the usable-size gate below refuses. */
+    first_usable = (uintptr_t)base + page_size;
+    user_addr = (first_usable + (alignment - 1)) &
+                ~(uintptr_t)(alignment - 1);
+    if (user_addr < first_usable) {
+        (void)mimir_platform_map_release(base, mapping_length);
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_INTERNAL);
+    }
+    usable_offset = (size_t)(user_addr - (uintptr_t)base);
+
+    if (usable_offset > mapping_length) {
+        (void)mimir_platform_map_release(base, mapping_length);
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_INTERNAL);
+    }
+    usable_size = mapping_length - usable_offset;
+    if (usable_size < size) {
+        (void)mimir_platform_map_release(base, mapping_length);
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_INTERNAL);
+    }
+    if (mapping_length > SIZE_MAX - mimir_live_bytes ||
+        mimir_live_mappings == SIZE_MAX) {
+        (void)mimir_platform_map_release(base, mapping_length);
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_INTERNAL);
+    }
+
+    /* Publication, identical to alloc_locked (B-006 S11.1
+     * step 8; B-007 C1.4) apart from the usable_offset. */
+    desc = (struct mimir_descriptor *)base;
+    desc->magic = MIMIR_DESCRIPTOR_MAGIC;
+    desc->mapping_base = base;
+    desc->mapping_length = mapping_length;
+    desc->usable_offset = usable_offset;
+    desc->requested_size = size;
+    desc->usable_size = usable_size;
+    desc->state = MIMIR_STATE_LIVE;
+    desc->flags = 0;
+    memset(desc->reserved, 0, sizeof desc->reserved);
+    {
+        thrd_t j002_self = thrd_current();
+        memcpy((unsigned char *)base + MIMIR_OWNER_THREAD_OFFSET,
+               &j002_self, sizeof j002_self);
+    }
+
+    registry_insert(desc);
+    mimir_live_mappings += 1;
+    mimir_live_bytes += mapping_length;
+    __atomic_fetch_add(&mimir_audit_alloc_published, 1UL,
+                       __ATOMIC_RELAXED);
+    mimir_stats_bytes_requested += size;
+    mimir_stats_bytes_allocated += usable_size;
+    mimir_stats_peak_update_locked();
+
+    return (void *)user_addr;
 }
 
 /*
@@ -5901,6 +6040,62 @@ size_t mimir_core_trim_retained_some(size_t max_spans)
     return released;
 }
 
+/*
+ * Z-077 public-trim core (roadmap Z-077; the composition
+ * behind public mimir_trim in include/mimir_alloc.h, over
+ * the I-003 machinery above and the Z-048 pool). One lock,
+ * the same steps as mimir_core_trim_retained (TLS flush and
+ * drain, Z-065 lock-failure tally, Z-067 release report):
+ * the retained-span snapshot is taken under the lock, pad
+ * is priced in whole spans (pad rounded UP -- a partial
+ * span cannot be kept, and the rounding never keeps less
+ * than pad), and trim_some_locked releases exactly the
+ * surplus. pad == 0 keeps nothing and additionally
+ * releases the whole mapping pool (the full-trim
+ * composition of mimir_core_trim_retained); pad > 0 never
+ * touches the pool (the _some contract). If the page size
+ * cannot be read, pad cannot be priced and nothing is
+ * released -- fail-calm, never fail-trim. Returns 1 iff at
+ * least one span or pooled mapping was actually released.
+ */
+int mimir_core_trim(size_t pad)
+{
+    size_t spans;
+    size_t keep;
+    size_t released;
+    size_t pool_released = 0;
+    size_t page_size;
+
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        /* Z-065 (D-02): counted, as in the forms above. */
+        __atomic_fetch_add(&mimir_stats_trim_lock_failures,
+                           1ULL, __ATOMIC_RELAXED);
+        return 0;
+    }
+    tls_flush_locked(); /* Z-029 */
+#ifndef MIMIR_DEBUG
+    (void)tls_drain_all_locked(1);
+#endif
+    retained_snapshot_locked(&spans, NULL);
+    if (pad == 0) {
+        keep = 0;
+    } else if (mimir_platform_page_size(&page_size) !=
+                   MIMIR_PLATFORM_OK ||
+               page_size == 0) {
+        keep = spans; /* unpriceable pad: release nothing */
+    } else {
+        keep = pad / page_size + (pad % page_size != 0);
+    }
+    released = (spans > keep) ? trim_some_locked(spans - keep)
+                              : 0;
+    if (pad == 0) {
+        pool_released = pool_release_all_locked(); /* Z-048 */
+    }
+    (void)core_global_unlock();
+    z067_release_report(MIMIR_DIAG_OP_TRIM); /* Z-067 */
+    return (released > 0 || pool_released > 0) ? 1 : 0;
+}
+
 size_t mimir_core_retained_spans(void)
 {
     size_t spans;
@@ -6229,11 +6424,18 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
         &mimir_stats_trim_lock_failures, __ATOMIC_RELAXED);
     out->free_lock_failures = __atomic_load_n(
         &mimir_stats_free_lock_failures, __ATOMIC_RELAXED);
-    out->cross_thread_frees = mimir_stats_cross_thread_frees;
+    out->cross_thread_frees = mimir_stats_cross_thread_frees +
+        mimir_stats_cross_thread_small; /* Z-076: both paths */
+    out->cross_thread_small_frees =
+        mimir_stats_cross_thread_small;
+    out->small_frees_unrecorded = mimir_stats_small_unrecorded;
+    out->live_requested_bytes = 0;     /* PRICED: INC-J002-05 */
+    out->live_requested_measured = 0;  /* PRICED: INC-J002-05 */
     out->unlock_failures = __atomic_load_n(
         &mimir_stats_unlock_failures, __ATOMIC_RELAXED);
-    out->lock_contention = 0;          /* ABSENT: INC-J002-02 */
-    out->lock_contention_measured = 0; /* ABSENT: INC-J002-02 */
+    out->lock_contention =
+        mimir_platform_lock_contention(); /* Z-076: INC-J002-02 */
+    out->lock_contention_measured = 1;    /* Z-076: INC-J002-02 */
     out->live_mappings = (uint64_t)mimir_live_mappings;
     out->live_spans = (uint64_t)mimir_live_spans;
     out->live_small_objects = (uint64_t)mimir_live_small_objects;
@@ -6303,6 +6505,20 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
  * tests/core/mimir_stats_j002.h's inclusion of
  * src/core/mimir_core.h; bound local in the shared library
  * (nm -D stays exactly 4). */
+/* Z-076: lock-free reads of the two small-free tallies
+ * (single atomic loads, the Z-064 getter pattern). */
+uint64_t mimir_core_cross_thread_small_frees(void)
+{
+    return __atomic_load_n(&mimir_stats_cross_thread_small,
+                           __ATOMIC_RELAXED);
+}
+
+uint64_t mimir_core_small_frees_unrecorded(void)
+{
+    return __atomic_load_n(&mimir_stats_small_unrecorded,
+                           __ATOMIC_RELAXED);
+}
+
 uint64_t mimir_core_drain_lock_failures(void)
 {
     return __atomic_load_n(&mimir_stats_drain_lock_failures,
@@ -6796,6 +7012,160 @@ void *mimir_core_calloc(size_t nmemb, size_t size)
 }
 
 /*
+ * Z-074 -- aligned allocation (Wave 9; roadmap Z-074,
+ * implementing the contract-first slice Z-073's surface:
+ * mimir_aligned_alloc and a posix_memalign-shaped entry,
+ * in docs/contracts.md style under the namespaced U-03
+ * by-analogy posture).
+ *
+ * Validity domain (this host's recorded rules, the V-03 /
+ * U-11 debt the Z-073 contract takes up): an alignment is
+ * VALID iff it is a non-zero power of two. The
+ * posix_memalign-shaped entry additionally requires the
+ * alignment to be a multiple of sizeof(void *), the POSIX
+ * rule. Validity is a property of the value alone: a valid
+ * alignment too large to satisfy is a FAILURE (NULL /
+ * ENOMEM), never an invalidity. The size need NOT be a
+ * multiple of the alignment (a recorded deviation from
+ * C11 aligned_alloc, in the glibc posture). Zero size is
+ * the family posture (U-09 unresolved): NULL from
+ * mimir_core_aligned_alloc; the posix shape is pinned
+ * by the Z-073 contract's interim posture to ENOMEM
+ * with *memptr unchanged (final closure is Z-078's).
+ *
+ * Routing (over the core's machinery, by measurement):
+ *   - alignment <= _Alignof(max_align_t) (16 on this
+ *     host): the ordinary dispatch. Every pointer this
+ *     allocator returns is aligned to the fundamental
+ *     alignment -- small objects sit at multiples of 16
+ *     from a 96-byte span offset with class sizes all
+ *     multiples of 16, and mapping user pointers are
+ *     page-aligned -- so the request is already served,
+ *     the class machinery included.
+ *   - 16 < alignment <= page size: the mapping path
+ *     (alloc_locked) at any size. Its user pointer is
+ *     page-aligned and a power-of-two alignment no larger
+ *     than the page divides the page size, so the pointer
+ *     is aligned as requested. The class machinery is
+ *     deliberately NOT used here: the banked Z-017 audit
+ *     measured it unable to promise these alignments
+ *     (the 64 B class returns every pointer at
+ *     ptr mod 64 == 32; the 48 B class splits 49.41%).
+ *     The price is recorded honestly: such a request pays
+ *     a whole mapping, exactly as a request above the
+ *     1024-byte cutoff already does.
+ *   - alignment > page size: alloc_aligned_locked, the
+ *     mapping construction with a computed usable_offset.
+ * Every aligned block is therefore a mapping-registry
+ * block whose user pointer is exactly mapping_base +
+ * usable_offset: mimir_core_free retires it through the
+ * untouched mapping course, and mimir_core_realloc treats
+ * it as any mapping block (same-size and shrink keep the
+ * pointer and hence its alignment as a construction fact;
+ * a grow move publishes through the ordinary dispatcher
+ * and makes NO alignment promise -- the contract states
+ * the default-alignment floor for realloc results).
+ *
+ * Failure behaviour: mimir_core_aligned_alloc fails with
+ * exactly NULL (the family channel; errno is not promised,
+ * U-10). mimir_core_posix_memalign returns 0 on success,
+ * EINVAL for a null memptr or an invalid alignment (with
+ * *memptr left unchanged in the alignment case; the null
+ * memptr case is POSIX-undefined and is DEFINED here as
+ * EINVAL, a recorded choice), and ENOMEM for a valid
+ * request that cannot be satisfied (with *memptr left
+ * unchanged). Validation precedence is fixed: memptr,
+ * then alignment, then the zero-size posture, then
+ * construction. The posix entry's return value IS its
+ * error channel (the V-06 model); it does not set errno.
+ */
+static int z074_alignment_valid(size_t alignment)
+{
+    return alignment != 0 && (alignment & (alignment - 1)) == 0;
+}
+
+void *mimir_core_aligned_alloc(size_t alignment, size_t size)
+{
+    void *result;
+
+    if (!z074_alignment_valid(alignment)) {
+        mimir_stats_note_failure();
+        mimir_core_diag_report(MIMIR_DIAG_OP_MALLOC,
+                               MIMIR_DIAG_CAUSE_ARITHMETIC,
+                               (uint64_t)alignment);
+        return NULL;
+    }
+    if (size == 0) {
+        mimir_stats_note_posture();
+        return NULL;
+    }
+    if (alignment <= _Alignof(max_align_t)) {
+        return mimir_core_alloc(size);
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        mimir_stats_note_failure();
+        mimir_core_diag_report(MIMIR_DIAG_OP_MALLOC,
+                               MIMIR_DIAG_CAUSE_LOCK,
+                               (uint64_t)size);
+        return NULL;
+    }
+    mimir_diag_last_cause = MIMIR_DIAG_CAUSE_INTERNAL;
+    tls_flush_locked();
+    {
+        size_t page_size = 0;
+        if (mimir_platform_page_size(&page_size) !=
+                MIMIR_PLATFORM_OK ||
+            page_size == 0) {
+            mimir_diag_last_cause = MIMIR_DIAG_CAUSE_PAGESIZE;
+            result = NULL;
+        } else if (alignment <= page_size) {
+            result = alloc_locked(size, 0, NULL);
+        } else {
+            result = alloc_aligned_locked(alignment, size);
+        }
+    }
+    if (result == NULL) {
+        mimir_stats_note_failure();
+    }
+    (void)core_global_unlock();
+    if (result == NULL) {
+        mimir_core_diag_report(MIMIR_DIAG_OP_MALLOC,
+                               mimir_diag_last_cause,
+                               (uint64_t)size);
+    }
+    return result;
+}
+
+int mimir_core_posix_memalign(void **memptr, size_t alignment,
+                              size_t size)
+{
+    void *result;
+
+    if (memptr == NULL) {
+        return EINVAL;
+    }
+    if (!z074_alignment_valid(alignment) ||
+        alignment % sizeof(void *) != 0) {
+        return EINVAL;
+    }
+    if (size == 0) {
+        /* Z-073 interim posture (contract P3, pinned
+         * until Z-078 closes U-09): a zero-size
+         * posix-shaped request is ENOMEM with *memptr
+         * left unchanged -- NOT the 0/NULL outcome an
+         * earlier draft of this slice used; reconciled
+         * to the landed Z-073 contract before banking. */
+        return ENOMEM;
+    }
+    result = mimir_core_aligned_alloc(alignment, size);
+    if (result == NULL) {
+        return ENOMEM;
+    }
+    *memptr = result;
+    return 0;
+}
+
+/*
  * Z-052 mremap growth (roadmap Wave 6): attempt to grow a
  * LIVE mapping-registry block through the L6 mremap
  * primitive, caller holds the lock and has already
@@ -7221,6 +7591,59 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
     }
 }
 
+/*
+ * mimir_core_reallocarray -- Z-077 (Wave 9; roadmap Z-077),
+ * per the contracts.md S2.8 conditional rows
+ * MA-COND-REALLOCARRAY-01/-02/-03 (the namespaced surface
+ * under U-03 takes them up directly, as Z-073/Z-074 did for
+ * the aligned rows). The requested size is the product
+ * nmemb * size, contracted exactly as in
+ * mimir_core_calloc:
+ *   step 0: zero-factor gate before any arithmetic -- a
+ *     zero factor makes the product zero, which is the
+ *     U-09 case with a null ptr and the U-12 case with a
+ *     live one; BOTH are posture here (NULL, original
+ *     block live and untouched, counted as a posture null,
+ *     never routed into mimir_core_realloc) and NEITHER is
+ *     settled by this slice -- Z-078 owns the closure.
+ *   step 1: the product is checked before the
+ *     multiplication is relied on (nmemb <= SIZE_MAX / size,
+ *     with size > 0 guaranteed by step 0).
+ *   step 2: overflow is a Defined genuine failure -- NULL,
+ *     no wrapped allocation, nothing published, the
+ *     original block (if any) live, unchanged in contents
+ *     and ownership and freeable exactly as before
+ *     (MA-COND-REALLOCARRAY-02/-03 with MA-6.1-REALLOC-02).
+ *     It is counted as a genuine failure (Q-FAILED-OS) and
+ *     reported on the J-007 channel as op REALLOC / cause
+ *     ARITHMETIC with req = SIZE_MAX, the calloc overflow
+ *     shape verbatim (no product value exists to report).
+ *   step 3: any other call is exactly
+ *     mimir_core_realloc(ptr, product): NULL ptr as alloc,
+ *     same-size / shrink / grow, and failure preservation
+ *     all inherit the realloc case order above.
+ * errno is not promised (U-10).
+ */
+void *mimir_core_reallocarray(void *ptr, size_t nmemb,
+                              size_t size)
+{
+#ifdef MIMIR_LOCK_HIST
+    z19_set_op(MIMIR_LH_OP_REALLOC);
+#endif
+    if (nmemb == 0 || size == 0) {
+        mimir_stats_note_posture(); /* J-002: U-09/U-12 */
+        return NULL;
+    }
+    if (nmemb > SIZE_MAX / size) {
+        mimir_stats_note_failure(); /* J-002: Q-FAILED-OS */
+        mimir_core_diag_report(MIMIR_DIAG_OP_REALLOC,
+                               MIMIR_DIAG_CAUSE_ARITHMETIC,
+                               (uint64_t)SIZE_MAX);
+        return NULL;
+    }
+    return mimir_core_realloc(ptr, nmemb * size);
+}
+
 void mimir_core_free(void *ptr)
 {
 #ifdef MIMIR_LOCK_HIST
@@ -7270,6 +7693,12 @@ void mimir_core_free(void *ptr)
                     } else {
                         small_free_locked(ptr);
                     }
+                    /* Z-076 (INC-J002-01): this free's
+                     * recorded owner is another thread and
+                     * the block was a live span object --
+                     * the small-path cross-thread event,
+                     * counted exactly once, under the lock. */
+                    mimir_stats_cross_thread_small += 1;
                     tls_owner_clear(ptr);
                     (void)core_global_unlock();
                     z067_release_report(MIMIR_DIAG_OP_FREE);
@@ -7307,6 +7736,9 @@ void mimir_core_free(void *ptr)
                     } else {
                         small_free_locked(ptr);
                     }
+                    /* Z-076 (INC-J002-01): as the
+                     * non-shard course above. */
+                    mimir_stats_cross_thread_small += 1;
                     tls_owner_clear(ptr);
                     (void)core_shard_unlock(fshard);
                     z067_release_report(MIMIR_DIAG_OP_FREE);
@@ -7365,6 +7797,11 @@ void mimir_core_free(void *ptr)
 #ifndef MIMIR_LOCK_SHARD
         if (find_span_for_free_locked(ptr) != NULL) {
             small_free_locked(ptr);
+            /* Z-076 (INC-J002-01 residual): no owner
+             * record classified this free, so its thread
+             * relation is unknown -- counted as unrecorded,
+             * never as cross-thread. */
+            mimir_stats_small_unrecorded += 1;
 #ifndef MIMIR_DEBUG
             /* Z-029 fallback accounting: a small block
              * with no owner record (table pressure; slice
@@ -7390,6 +7827,9 @@ void mimir_core_free(void *ptr)
                 mimir_shard_hint = sh;
                 if (find_span_for_free_locked(ptr) != NULL) {
                     small_free_locked(ptr);
+                    /* Z-076: unrecorded residual, as the
+                     * non-shard course above. */
+                    mimir_stats_small_unrecorded += 1;
                     tls.remote_frees_out += 1;
                     found = 1;
                 }
@@ -7416,8 +7856,9 @@ void mimir_core_free(void *ptr)
      * bookkeeping still describes actual memory
      * (Invariant 2), and this call simply returns with the
      * block still LIVE. */
-    {   /* J-002 cross_thread_frees (PARTIAL, INC-J002-01):
-         * mapping-path blocks only -- the reserve page
+    {   /* J-002 cross_thread_frees, mapping half (the
+         * small half is counted at the Z-076 courses above;
+         * INC-J002-01) -- the reserve page
          * past the descriptor recorded the allocating
          * thread at publication; the realloc transfer retire does NOT
          * pass through here and is never counted as a free. */
@@ -7447,4 +7888,131 @@ void mimir_core_free(void *ptr)
      * mapping are dangling; later use is use-after-free UB
      * and a second free is double-free UB (S11.2 step 9). */
     (void)core_global_unlock();
+}
+
+/*
+ * Z-075 -- usable size (Wave 9; roadmap Z-075, decision
+ * D-012 in docs/DECISION_LEDGER.md): the exact usable
+ * extent of a live block, by analogy under U-03 to
+ * contracts.md MA-COND-USABLE-01/-02, with the V-05
+ * per-target semantics DEFINED by D-012 as follows --
+ * the answer is read from the allocator's own records,
+ * never computed from the request and never guessed:
+ *   - a span-registry block (any request the class
+ *     machinery served, 1..1024 bytes at publication):
+ *     exactly its span's class size. No per-object
+ *     requested-size record exists under the G-002 span
+ *     layout (INC-G003-03), and the class extent is the
+ *     block's whole usable extent -- every byte of it is
+ *     the caller's to use, which the slice's tests prove
+ *     by filling and re-reading the full class extent.
+ *   - a mapping-registry block (requests above the
+ *     cutoff, and every aligned block above the family
+ *     floor): exactly the descriptor's usable_size,
+ *     which publication wrote as mapping_length -
+ *     usable_offset and descriptor_is_live revalidates
+ *     on this very lookup. A realloc shrink lowers only
+ *     the requested-size record, so the answer after a
+ *     shrink is still the mapping's full usable extent
+ *     (those bytes remain the caller's; the answer is
+ *     the extent, not the last request).
+ *   - NULL: 0 (MA-COND-USABLE-02's null case, defined
+ *     for this target by D-012; glibc agrees).
+ *   - a pointer the registries can determine is not a
+ *     live block -- foreign, interior, or already freed
+ *     (on a span's free list, retired or pooled in the
+ *     mapping registry, or resident in the CALLING
+ *     thread's TLS bin): 0, by the non-destructive
+ *     course of free's S8.3 posture, with the defined
+ *     return a query can give. The lookup never
+ *     dereferences the argument: ownership is decided
+ *     by walking allocator-owned registry links and
+ *     comparing pointer values, exactly as in free
+ *     (the span walk's free-list reads are of
+ *     allocator-owned span pages, under the J-006
+ *     bounds discipline).
+ *   - lock failure at entry: 0 (the F-07 posture
+ *     carried to a query: nothing can be proven, so
+ *     nothing is claimed). This branch cannot be
+ *     triggered through the public API on a healthy
+ *     host -- no fault-injection hook is wired into
+ *     this suite -- and rests on code inspection, the
+ *     INC-C005-03 posture for such branches.
+ * The one residence no other thread can distinguish
+ * from live is a block sitting in ANOTHER thread's TLS
+ * bin: the cache holds no cross-thread identity index
+ * by design (Z-028 contract S9: no tid-indexed shared
+ * array), so such a pointer is answered from the span
+ * registry as its class extent. Asking after a block
+ * another thread has freed is use-after-free -- UB
+ * across the whole family (MA-COND-USABLE-03 states no
+ * behaviour for a released argument) -- and D-012
+ * records this boundary rather than papering over it;
+ * the calling thread's own bin IS checked by identity
+ * below, so a same-thread free is always answered 0.
+ * The call modifies nothing: no counter moves, no
+ * record changes; the only state it touches is the
+ * calling thread's own pending TLS accounting, which
+ * it flushes under the lock first, exactly as every
+ * other locked entry point does.
+ */
+#ifndef MIMIR_DEBUG
+/* Identity scan of the calling thread's own TLS bins:
+ * a block resident there has been freed by this thread
+ * and not yet drained to its span's free list, so the
+ * span registry alone would still call it live. The
+ * bins are thread-local static storage (zeroed before
+ * first use, so the scan is safe on a thread that has
+ * never allocated); no lock and no cache
+ * initialisation are needed to read them. */
+static int z075_own_bin_contains(const void *ptr)
+{
+    size_t ci;
+    size_t i;
+
+    for (ci = 0; ci < MIMIR_TLS_CLASS_COUNT; ci++) {
+        for (i = 0; i < tls.bin_len[ci]; i++) {
+            if (tls.bins[ci][i] == ptr) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+#endif /* !MIMIR_DEBUG */
+
+size_t mimir_core_usable_size(const void *ptr)
+{
+    struct mimir_descriptor *desc;
+    struct mimir_span_header *span;
+    size_t result = 0;
+
+    if (ptr == NULL) {
+        return 0;
+    }
+#ifndef MIMIR_DEBUG
+    if (z075_own_bin_contains(ptr)) {
+        return 0; /* freed into this thread's own bin */
+    }
+#endif
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return 0; /* F-07 posture: nothing can be proven */
+    }
+    tls_flush_locked(); /* Z-029: as every locked entry */
+    desc = find_candidate_locked((void *)ptr);
+    if (desc != NULL && descriptor_is_live(desc)) {
+        result = desc->usable_size;
+        (void)core_global_unlock();
+        return result;
+    }
+#ifdef MIMIR_LOCK_SHARD
+    span = find_span_live_any_locked((void *)ptr);
+#else
+    span = find_span_live_locked((void *)ptr);
+#endif
+    if (span != NULL) {
+        result = span->class_size;
+    }
+    (void)core_global_unlock();
+    return result;
 }
