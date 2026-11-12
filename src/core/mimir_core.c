@@ -161,6 +161,10 @@
 #include <string.h>
 #include <stdlib.h> /* J-007: getenv for the channel's
                        * enable gate (INC-J007-01). */
+#include <stdio.h>  /* Z-050: fopen/fread for the live
+                       * /proc/pressure/memory read only. */
+#include <time.h>   /* Z-050: clock_gettime(CLOCK_MONOTONIC)
+                       * for the retained-pool idle clock. */
 #include <threads.h>
 #include <unistd.h> /* J-007: write(2) / STDERR_FILENO for
                        * the diagnostic channel only (the
@@ -5121,6 +5125,205 @@ size_t mimir_core_pool_bytes(void)
     (void)mimir_platform_global_unlock();
     return n;
 }
+/* ---- Z-050 trim policy under pressure --------------------
+ * docs/Z13_TRIM_POLICY.md. The policy layer over the I-003
+ * trim surface above: it decides WHEN retained EMPTY spans
+ * go back to the OS, from two inputs only -- a PSI sample
+ * (/proc/pressure/memory) and the retained pool's idle time
+ * -- and it executes exclusively through the existing trim
+ * entry points, so there is still exactly ONE release path
+ * (span_release_locked via trim_some_locked, I-002 S5.1).
+ * Conservative by construction (policy doc S2): with no
+ * pressure and a young pool it does nothing; a read failure
+ * does nothing (fail-calm: a broken pressure input must
+ * never cause a trim, and never blocks one the caller
+ * drives explicitly through mimir_core_trim_retained).
+ * Thresholds are the policy of record, named here once:
+ *   HIGH   some_avg10 >= 5.00 or full_avg10 >= 2.50 (PSI %)
+ *   RAISED some_avg10 >= 1.00
+ *   under RAISED, idle >= 10 s escalates PARTIAL -> FULL
+ *   CALM (below RAISED): idle >= 60 s earns PARTIAL only
+ * PARTIAL releases half the retained spans (rounded up),
+ * class-fair, through mimir_core_trim_retained_some.
+ * The idle clock is pool-level, derived at tick time from
+ * the J-002 activity counters: while retained bytes exist
+ * and bytes_requested + bytes_released has not moved since
+ * the previous tick, the pool is idle. The policy's own
+ * releases move bytes_released, so a trim restarts the
+ * idle clock -- deliberate: a pool that just paid a trim
+ * is never immediately re-trimmed by the calm band.
+ * The tick statics below are advisory policy state, not
+ * allocator state: the tick is a caller-driven evaluation
+ * (no background thread exists in this allocator), and a
+ * racing pair of ticks can at worst agree on a decision
+ * the table would have taken anyway. */
+#define MIMIR_Z050_PSI_HIGH_SOME 5.0
+#define MIMIR_Z050_PSI_HIGH_FULL 2.5
+#define MIMIR_Z050_PSI_RAISED_SOME 1.0
+#define MIMIR_Z050_IDLE_RAISED_S ((uint64_t)10)
+#define MIMIR_Z050_IDLE_CALM_S ((uint64_t)60)
+
+int mimir_pressure_parse(const char *text,
+                         struct mimir_pressure_sample *out)
+{
+    struct mimir_pressure_sample parsed;
+    const char *p;
+
+    if (text == NULL || out == NULL) {
+        return -1;
+    }
+    memset(&parsed, 0, sizeof parsed);
+    p = strstr(text, "some avg10=");
+    if (p == NULL) {
+        return -1;
+    }
+    parsed.some_avg10 = strtod(p + strlen("some avg10="), NULL);
+    /* The total= field sits at the END of each PSI line
+     * ("some avg10=.. avg60=.. avg300=.. total=.."): there
+     * is no "some total=" substring in the kernel format.
+     * Anchor each total= search at its own line start. */
+    p = strstr(text, " total=");
+    if (p == NULL) {
+        return -1;
+    }
+    parsed.some_total_us =
+        strtoull(p + strlen(" total="), NULL, 10);
+    p = strstr(text, "full avg10=");
+    if (p == NULL) {
+        return -1;
+    }
+    parsed.full_avg10 = strtod(p + strlen("full avg10="), NULL);
+    p = strstr(p, " total=");
+    if (p == NULL) {
+        return -1;
+    }
+    parsed.full_total_us =
+        strtoull(p + strlen(" total="), NULL, 10);
+    /* strtod/strtoull accept empty fields as 0; the kernel
+     * format always carries digits, and a text lacking the
+     * avg300 marker between avg10 and total is not PSI. */
+    if (strstr(text, "avg300=") == NULL) {
+        return -1;
+    }
+    *out = parsed;
+    return 0;
+}
+
+int mimir_core_pressure_read(struct mimir_pressure_sample *out)
+{
+    char buf[512];
+    size_t n;
+    FILE *f;
+
+    if (out == NULL) {
+        return -1;
+    }
+    f = fopen("/proc/pressure/memory", "r");
+    if (f == NULL) {
+        return -1;
+    }
+    n = fread(buf, 1, sizeof buf - 1, f);
+    (void)fclose(f);
+    if (n == 0) {
+        return -1;
+    }
+    buf[n] = '\0';
+    return mimir_pressure_parse(buf, out);
+}
+
+int mimir_trim_decision_for(const struct mimir_pressure_sample *sample,
+                            uint64_t idle_seconds)
+{
+    if (sample == NULL) {
+        return MIMIR_TRIM_DECISION_NONE;
+    }
+    if (sample->some_avg10 >= MIMIR_Z050_PSI_HIGH_SOME ||
+        sample->full_avg10 >= MIMIR_Z050_PSI_HIGH_FULL) {
+        return MIMIR_TRIM_DECISION_FULL;
+    }
+    if (sample->some_avg10 >= MIMIR_Z050_PSI_RAISED_SOME) {
+        return idle_seconds >= MIMIR_Z050_IDLE_RAISED_S
+                   ? MIMIR_TRIM_DECISION_FULL
+                   : MIMIR_TRIM_DECISION_PARTIAL;
+    }
+    return idle_seconds >= MIMIR_Z050_IDLE_CALM_S
+               ? MIMIR_TRIM_DECISION_PARTIAL
+               : MIMIR_TRIM_DECISION_NONE;
+}
+
+size_t mimir_core_trim_policy_apply(
+    const struct mimir_pressure_sample *sample,
+    uint64_t idle_seconds, int *out_decision)
+{
+    int decision = mimir_trim_decision_for(sample, idle_seconds);
+    size_t spans;
+
+    if (out_decision != NULL) {
+        *out_decision = decision;
+    }
+    if (decision == MIMIR_TRIM_DECISION_FULL) {
+        return mimir_core_trim_retained();
+    }
+    if (decision == MIMIR_TRIM_DECISION_PARTIAL) {
+        spans = mimir_core_retained_spans();
+        if (spans == (size_t)-1 || spans == 0) {
+            return 0;
+        }
+        return mimir_core_trim_retained_some((spans + 1) / 2);
+    }
+    return 0;
+}
+
+static uint64_t z050_policy_last_activity;
+static uint64_t z050_policy_idle_since_s;
+static int z050_policy_idle_valid;
+
+static uint64_t z050_policy_now_s(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec;
+}
+
+int mimir_core_trim_policy_tick(struct mimir_trim_policy_report *report)
+{
+    struct mimir_stats stats;
+    uint64_t activity;
+    uint64_t now_s;
+
+    if (report == NULL) {
+        return -1;
+    }
+    memset(report, 0, sizeof *report);
+    if (mimir_core_pressure_read(&report->sample) != 0) {
+        return -1;
+    }
+    if (mimir_core_stats_snapshot(&stats) != 0) {
+        return -1;
+    }
+    activity = stats.bytes_requested + stats.bytes_released;
+    now_s = z050_policy_now_s();
+    if (!z050_policy_idle_valid ||
+        activity != z050_policy_last_activity) {
+        z050_policy_last_activity = activity;
+        z050_policy_idle_since_s = now_s;
+        z050_policy_idle_valid = 1;
+        report->idle_seconds = 0;
+    } else {
+        report->idle_seconds = now_s - z050_policy_idle_since_s;
+    }
+    report->retained_before = mimir_core_retained_bytes();
+    if (report->retained_before == (size_t)-1) {
+        return -1;
+    }
+    report->released_spans = mimir_core_trim_policy_apply(
+        &report->sample, report->idle_seconds, &report->decision);
+    report->retained_after = mimir_core_retained_bytes();
+    return 0;
+}
 
 /*
  * J-002 statistics snapshot (docs/PHASE_10_STATISTICS.md).
@@ -5688,6 +5891,146 @@ void *mimir_core_calloc(size_t nmemb, size_t size)
 }
 
 /*
+ * Z-052 mremap growth (roadmap Wave 6): attempt to grow a
+ * LIVE mapping-registry block through the L6 mremap
+ * primitive, caller holds the lock and has already
+ * validated the descriptor LIVE. Returns the grown block's
+ * user pointer on success (the input pointer when the
+ * kernel extended in place, a relocated pointer when it
+ * moved the mapping), or NULL when the attempt is refused
+ * -- in which case the block is completely untouched and
+ * the caller runs the banked S4.5 move, whose own failure
+ * semantics are unchanged. A growth that cannot be
+ * satisfied either way is therefore exactly the banked
+ * MA-6.1-REALLOC-02 failure: NULL, original preserved.
+ *
+ * The attempt is made ONLY when all of these hold:
+ *   (a) the request outgrows the mapping itself
+ *       (new_size > usable_size). A growth the recorded
+ *       mapping already serves keeps the banked by-record
+ *       move semantics (test_g004 F6 pins them: growth is
+ *       judged by the requested-size record, not by usable
+ *       slack), so no mremap shortcut exists there.
+ *   (b) the grown mapping length exceeds the Z-048 mapping
+ *       cache's byte bound MIMIR_POOL_MAX_BYTES. Inside the
+ *       bound the banked move is the cache's own road (the
+ *       retired mapping is pooled for exact-length reuse,
+ *       and the I-004 fault legs pin the acquire/copy/
+ *       retire behaviour there); beyond the bound a
+ *       retired mapping can never be pooled, so the move
+ *       pays a full acquire + copy + unmap for nothing the
+ *       cache can reuse -- that is the growth mremap
+ *       exists for. (The bound is also glibc's own
+ *       mmap-threshold ceiling, 32 MiB: above it glibc
+ *       likewise grows its mmapped chunks by mremap.)
+ *
+ * Why MAYMOVE and not in-place-only: measured on this
+ * host (docs/Z13_MREMAP_GROWTH.md), the kernel's top-down
+ * placement packs each fresh mapping directly against the
+ * VMA above it (a fresh 34 MiB mapping ends exactly where
+ * libc begins in /proc/self/maps), so an in-place-only
+ * mremap of a fresh allocator mapping is refused ENOMEM
+ * essentially always. MREMAP_MAYMOVE keeps the win in
+ * both shapes: extension in place when the room above is
+ * free (e.g. a freed neighbour), and a kernel page-table
+ * relocation -- zero bytes copied -- when it is not.
+ *
+ * Mechanics under the lock: the descriptor is unlinked
+ * from the live registry BEFORE the call (the neighbours
+ * hold its address, which a relocation invalidates; its
+ * own links are the only other registry pointers to it),
+ * and re-linked at its resulting base after. The
+ * descriptor itself rides inside the mapping's reserve
+ * page, so its contents -- including the J-002 owner
+ * record past it -- arrive intact at the new base; only
+ * mapping_base, mapping_length, usable_size and
+ * requested_size are rewritten, together, so every
+ * relation descriptor_is_live checks stays exact. Live
+ * bytes move by the mapping delta, the J-002
+ * requested/allocated counters by the admitted deltas,
+ * and the peak sampler re-runs. The E-005 audit counters
+ * do NOT move: nothing was published and nothing retired
+ * (published - retired still equals the live count). On
+ * a kernel refusal the descriptor is re-linked at its
+ * old base with every field untouched (mremap failure
+ * leaves the old mapping intact), and NULL returns.
+ * The arithmetic is the checked page round-up of
+ * alloc_locked (check before evaluate, B-007 A5 form),
+ * all of it tested before the registry is touched.
+ */
+static void *grow_mremap_locked(struct mimir_descriptor *desc,
+                                void *user_ptr, size_t new_size)
+{
+    size_t page_size;
+    size_t total_unrounded;
+    size_t want_length;
+    size_t old_length = desc->mapping_length;
+    size_t old_usable = desc->usable_size;
+    size_t old_requested = desc->requested_size;
+    size_t usable_offset = desc->usable_offset;
+    void *old_base = desc->mapping_base;
+    void *new_base = NULL;
+    size_t delta;
+
+    if (new_size <= old_usable) {
+        return NULL; /* (a): by-record move, banked semantics */
+    }
+    if (mimir_platform_page_size(&page_size) != MIMIR_PLATFORM_OK ||
+        page_size == 0) {
+        return NULL;
+    }
+    /* Checked arithmetic, check before evaluate (B-007
+     * A3/A5 forms, as in alloc_locked): total =
+     * usable_offset + new_size, then its page round-up. */
+    if (new_size > SIZE_MAX - usable_offset) {
+        return NULL;
+    }
+    total_unrounded = usable_offset + new_size;
+    if (total_unrounded > SIZE_MAX - (page_size - 1)) {
+        return NULL;
+    }
+    want_length = ((total_unrounded + page_size - 1) /
+                   page_size) * page_size;
+    if (want_length <= MIMIR_POOL_MAX_BYTES) {
+        return NULL; /* (b): the mapping cache's road */
+    }
+    if (want_length <= old_length) {
+        return NULL; /* unreachable given (a); never shrink */
+    }
+    delta = want_length - old_length;
+    if (delta > SIZE_MAX - mimir_live_bytes) {
+        return NULL; /* counter-overflow guard, pre-change */
+    }
+
+    registry_remove(desc);
+    if (mimir_platform_map_grow(old_base, old_length,
+                                want_length, &new_base) !=
+        MIMIR_PLATFORM_OK) {
+        registry_insert(desc); /* old base, fields untouched */
+        return NULL;
+    }
+    /* The descriptor rode the mapping to new_base (the
+     * same address when the kernel extended in place). */
+    desc = (struct mimir_descriptor *)new_base;
+    desc->mapping_base = new_base;
+    desc->mapping_length = want_length;
+    desc->usable_size = want_length - usable_offset;
+    desc->requested_size = new_size;
+    registry_insert(desc);
+    mimir_live_bytes += delta;
+    /* J-002: the grow admits the requested delta and
+     * grants the usable delta; no other counter moves
+     * (see the header: publication/retirement counts are
+     * exact). */
+    mimir_stats_bytes_requested += (uint64_t)(new_size - old_requested);
+    mimir_stats_bytes_allocated +=
+        (uint64_t)(desc->usable_size - old_usable);
+    mimir_stats_peak_update_locked();
+    (void)user_ptr; /* the caller returns what we return */
+    return (void *)((unsigned char *)new_base + usable_offset);
+}
+
+/*
  * mimir_core_realloc -- C-005, per B-008 S4 (design, by
  * analogy under U-03; contract IDs MA-6.1-REALLOC-*).
  *
@@ -5722,8 +6065,13 @@ void *mimir_core_calloc(size_t nmemb, size_t size)
  *     exactly the recorded mapping length (B-008 S4.4). A
  *     shrink frees no system memory and allocates nothing,
  *     so it cannot enter the null-return failure path.
- *   - grow: always a move (B-008 S4.4: no in-place grow
- *     exists in this machine). The B-008 S4.5 sequence runs
+ *   - grow: a move (B-008 S4.4: no in-place grow existed
+ *     in this machine), EXCEPT the Z-052 mremap case: a
+ *     growth whose new mapping length exceeds the Z-048
+ *     mapping cache's byte bound is first attempted via
+ *     the L6 mremap primitive (grow_mremap_locked below);
+ *     only a refused attempt runs the S4.5 sequence. The
+ *     B-008 S4.5 sequence runs
  *     under the one lock: validate, admit, construct the
  *     new block completely (alloc_locked; its registry
  *     publication is the internal step of MA-6.2-024 --
@@ -5803,6 +6151,21 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
             desc->requested_size = new_size;
             (void)mimir_platform_global_unlock();
             return ptr;
+        }
+
+        /* Z-052: an uncacheable growth is attempted via
+         * mremap first (grow_mremap_locked names its exact
+         * bounds and its rollback); on success it returns
+         * the grown block's user pointer -- the SAME pointer
+         * when the kernel extended the mapping in place, a
+         * kernel-relocated one when it did not -- with no
+         * copy, publication or retirement having happened. */
+        {
+            void *grown = grow_mremap_locked(desc, ptr, new_size);
+            if (grown != NULL) {
+                (void)mimir_platform_global_unlock();
+                return grown;
+            }
         }
 
         /* Grow: construct the new block completely first
