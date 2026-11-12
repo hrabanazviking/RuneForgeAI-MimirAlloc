@@ -28,6 +28,8 @@
 #include "mimir_stats_j002.h"
 #include "mimir_drain_h001.h"
 #include "mimir_integrity_j006.h"
+#include "mimir_diag_j007.h"
+#include <pthread.h>
 
 #define DETECTED 10
 #define SILENT   42
@@ -139,17 +141,31 @@ static int p_desc_len_consist(void)
 {
     struct mimir_stats s0, s1;
     void *b = mimir_malloc(20000); void *d;
+    uint64_t L, U, e0;
     REQ(b); d = desc_of(b);
-    REQ(rd64(d, 16) == 3 * (uint64_t)PAGE); /* host fact */
-    wr64(d, 16, 4 * (uint64_t)PAGE);        /* length grown */
-    wr64(d, 40, 3 * (uint64_t)PAGE);        /* usable, consistent */
-    REQ(mimir_core_metadata_check() > 0);   /* byte-sum catches it */
+    L = rd64(d, 16); U = rd64(d, 40);
+    /* This host's publication shape, read from the live
+     * header (the J-006-era fixed 3-page expectation is
+     * stale on this tree): offset is one page and usable
+     * is exactly the mapping past it. */
+    REQ(L >= 2 * (uint64_t)PAGE &&
+        rd64(d, 24) == (uint64_t)PAGE && U == L - (uint64_t)PAGE);
     REQ(snap(&s0) == 0);
-    mimir_free(b); /* releases a 4-page length never mapped */
+    (void)setenv("MIMIRALLOC_DIAG", "1", 1);
+    e0 = mimir_core_diag_emitted();
+    wr64(d, 16, L + (uint64_t)PAGE);        /* length grown */
+    wr64(d, 40, U + (uint64_t)PAGE);        /* usable, consistent */
+    REQ(mimir_core_metadata_check() > 0);   /* byte-sum catches it */
+    mimir_free(b); /* Z-066: the retire audit refuses this */
+    REQ(snap(&s1) == 0 && s1.live_mappings == 1);
+    REQ(s1.bytes_released == s0.bytes_released);
+    REQ(s1.metadata_detections == s0.metadata_detections + 1);
+    REQ(mimir_core_diag_emitted() == e0 + 1);
+    wr64(d, 16, L); wr64(d, 40, U);
+    mimir_free(b);
     REQ(snap(&s1) == 0 && s1.live_mappings == 0);
-    REQ(s1.bytes_released - s0.bytes_released == 4 * (uint64_t)PAGE);
-    printf("    desc length+usable consistently grown: free 'succeeded' and Q-RELEASED credited 4 pages for a 3-page mapping -- allocator silent, checker byte-sum flagged it first\n");
-    return SILENT;
+    printf("    desc length+usable consistently grown: Z-066 retire audit DETECTED it -- free refused (no Q-RELEASED credit for a never-mapped page), tally +1, diag emitted +1, restore+free ok\n");
+    return DETECTED;
 }
 
 static int p_desc_requested(void)
@@ -303,17 +319,39 @@ static int p_span_class_consist(void)
 static int p_span_live_zero(void)
 {
     unsigned char vec = 0;
+    struct mimir_stats s;
     void *a = mimir_malloc(32);
     void *b = mimir_malloc(32); void *S;
     size_t rel;
+    uint64_t det0, em0;
     REQ(a && b); S = span_of(a);
+    REQ(span_of(b) == S);
+    /* Z-067 host note: under Z-029 the two objects' live
+     * units may still be TLS tally units, which the drain's
+     * own flush rebuilds into live_count before the trim
+     * walk reads it -- the J-006-era probe corrupted the
+     * field before any flush and the drain then released
+     * nothing, which is why this probe failed on this host
+     * before this slice. The checker call below flushes
+     * this thread first, settling live_count == 2, and only
+     * then is the field corrupted. */
+    REQ(mimir_core_metadata_check() == 0);
+    (void)setenv("MIMIRALLOC_DIAG", "1", 1);
+    det0 = mimir_core_live_release_detections();
+    em0 = mimir_core_diag_emitted();
     wr64(S, 80, 0); /* live_count = 0 while 2 objects live */
     REQ(mimir_core_metadata_check() > 0); /* counter cross-sum */
-    rel = mimir_core_drain_retained();    /* trusts live_count */
-    REQ(rel >= 1);
-    REQ(mincore(S, PAGE, &vec) != 0);     /* span unmapped */
-    printf("    span live_count=0 with live objects: drain released the span under live blocks (mincore ENOMEM) -- checker cross-sum flagged it, no operational path did\n");
-    return SILENT;
+    rel = mimir_core_drain_retained();    /* Z-067: audited */
+    REQ(rel == 0);                        /* release refused */
+    REQ(mincore(S, PAGE, &vec) == 0);     /* span still mapped */
+    REQ(mimir_core_live_release_detections() == det0 + 1);
+    REQ(mimir_core_diag_emitted() == em0 + 1);
+    wr64(S, 80, 2); /* restore the true count */
+    REQ(mimir_core_metadata_check() == 0);
+    mimir_free(a); mimir_free(b);
+    REQ(snap(&s) == 0 && s.live_small_objects == 0);
+    printf("    span live_count=0 with live objects: Z-067 release audit refused the drain -- span stays mapped, one detection tallied, one diag line (op=drain cause=metadata) -- previously the drain released the span under live blocks\n");
+    return DETECTED;
 }
 
 static int p_span_carve_reduced(void)
@@ -362,41 +400,105 @@ static int p_span_len_incons(void)
     return DETECTED;
 }
 
+struct z066_free_arg { void *ptr; };
+static void *z066_free_thread(void *arg)
+{
+    mimir_free(((struct z066_free_arg *)arg)->ptr);
+    return NULL;
+}
+
 static int p_span_len_consist(void)
 {
-    void *arr[1200]; (void)arr;
+    void *arr[400];
     void *a = mimir_malloc(16); void *S; void *p;
-    int i, found = 0;
+    struct mimir_stats s0, s1;
+    struct z066_free_arg arg;
+    pthread_t th;
+    uint64_t e0;
+    int i, from_s = 0;
     REQ(a); S = span_of(a);
+    REQ(snap(&s0) == 0 && s0.live_small_objects == 1);
+    (void)setenv("MIMIRALLOC_DIAG", "1", 1);
+    e0 = mimir_core_diag_emitted();
     wr64(S, 16, 2 * (uint64_t)PAGE);       /* length doubled */
     wr64(S, 40, 2 * (uint64_t)PAGE - 96);  /* usable, consistent */
-    printf("    checker on consistently-doubled span length: %d violation(s) (byte-sum)\n",
-           mimir_core_metadata_check());
-    for (i = 0; i < 1199; i++) {
+    REQ(mimir_core_metadata_check() > 0);  /* byte-sum flags it */
+    /* Free axis: a CROSS-thread free reaches the central
+     * finder, which now refuses the span on the Z-066
+     * length relation. (A same-thread free would bin the
+     * block under Z-029 without consulting the finder --
+     * the banked posture for every corruption class.) */
+    arg.ptr = a;
+    REQ(pthread_create(&th, NULL, z066_free_thread, &arg) == 0);
+    REQ(pthread_join(th, NULL) == 0);
+    REQ(snap(&s1) == 0 && s1.live_small_objects == 1);
+    REQ(s1.metadata_detections == s0.metadata_detections + 1);
+    REQ(mimir_core_diag_emitted() == e0 + 1);
+    /* Carve axis: 400 further objects are NEVER served
+     * from the corrupt span (it is bypassed like a
+     * magic-corrupt span; a fresh span serves), so
+     * nothing is carved at or past the real page end. */
+    for (i = 0; i < 400; i++) {
         p = mimir_malloc(16);
         REQ(p);
         arr[i] = p;
-        if ((uintptr_t)p >= (uintptr_t)S + PAGE) { found = 1; break; }
+        if (span_of(p) == S) {
+            from_s++;
+            REQ((uintptr_t)p < (uintptr_t)S + PAGE);
+        }
     }
-    REQ(found);
-    printf("    span length+usable consistently doubled: allocator carved object %d at/past the real page end -- out-of-mapping handout, no write attempted\n", i);
-    return SILENT;
+    /* As in test_z066_length leg 2: serves from S after
+     * corruption are the pre-corruption TLS bin stock
+     * only (capacity 16, Z-028), all in-page (REQ'd per
+     * pointer above); a count above capacity would prove
+     * a refill or a fresh carve from the corrupt span. */
+    REQ(from_s >= 1 && from_s <= 16);
+    wr64(S, 16, (uint64_t)PAGE);
+    wr64(S, 40, (uint64_t)PAGE - 96);
+    mimir_free(a);
+    for (i = 0; i < 400; i++) {
+        mimir_free(arr[i]);
+    }
+    REQ(snap(&s1) == 0 && s1.live_small_objects == 0);
+    REQ(mimir_core_metadata_check() == 0);
+    printf("    span length+usable consistently doubled: Z-066 DETECTED it -- cross-thread free refused (tally +1, diag emitted +1), no carve or refill from the corrupt span (%d of 400 served from it, all pre-corruption bin stock in-page, none past the real page end), restore+free ok\n", from_s);
+    return DETECTED;
 }
 
 static int p_span_freehead_live(void)
 {
     void *a = mimir_malloc(32);
     void *b = mimir_malloc(32); void *S; void *c;
+    uint64_t det0, col0, em0;
+    int walk;
     REQ(a && b); S = span_of(a);
-    mimir_free(b);                 /* free_head = b */
+    REQ(span_of(b) == S);
+    mimir_free(b);                 /* b enters this thread's bin */
+    /* Z-067 host note: under Z-029 the freed block sits in
+     * the TLS bin and the header's free list is empty, so
+     * the J-006-era probe corrupted a head the allocator
+     * never popped (and its checker==0 premise broke on
+     * the tally term). A drain returns the bin stock to
+     * the span's central free list -- the span itself is
+     * retained, a is live -- and only then does the
+     * corrupted head name the list the allocator pops. */
+    REQ(mimir_core_drain_retained() == 0);
+    REQ(mimir_core_metadata_check() == 0);
+    det0 = mimir_core_live_release_detections();
+    col0 = mimir_core_live_release_collateral_refusals();
+    em0 = mimir_core_diag_emitted();
     wrptr(S, 72, a);               /* head now names LIVE a */
-    REQ(mimir_core_metadata_check() == 0); /* shape-valid: blind */
+    walk = mimir_core_metadata_check();
+    printf("    checker on the live-named head: %d violation(s) -- the walk sees only the truncated node count of this populated list; in the minimal list shape (list of one, carve == live + 1) the count still balances and the walk is blind, and no operational path consults the walk either way\n", walk);
     ((unsigned char *)a)[0] = 0x11;
     c = mimir_malloc(32);
     REQ(c == a);                   /* overlap handout */
     ((unsigned char *)c)[0] = 0x22;
     REQ(((unsigned char *)a)[0] == 0x22);
-    printf("    span free_head repointed at a live object: next alloc returned the SAME live object (write via one seen via other) -- silent overlap\n");
+    REQ(mimir_core_live_release_detections() == det0 &&
+        mimir_core_live_release_collateral_refusals() == col0 &&
+        mimir_core_diag_emitted() == em0);
+    printf("    span free_head repointed at a live object: next alloc returned the SAME live object with NO operational detection, tally or report -- INC-J006-04 undetectable by design in the in-band free list (Z-067 record, tests/perf/recorded_run_z13_z067.txt)\n");
     return SILENT;
 }
 
@@ -480,7 +582,7 @@ static const struct probe PROBES[] = {
     { "desc-state",          p_desc_state,         DETECTED, 0 },
     { "desc-base",           p_desc_base,          DETECTED, 0 },
     { "desc-len-incons",     p_desc_len_incons,    DETECTED, 0 },
-    { "desc-len-consist",    p_desc_len_consist,   SILENT,   0 },
+    { "desc-len-consist",    p_desc_len_consist,   DETECTED, 0 },
     { "desc-requested",      p_desc_requested,     DETECTED, 0 },
     { "desc-uoff",           p_desc_uoff,          DETECTED, 0 },
     { "desc-next-cycle",     p_desc_next_cycle,    DETECTED, 0 },
@@ -490,11 +592,11 @@ static const struct probe PROBES[] = {
     { "span-magic",          p_span_magic,         DETECTED, 0 },
     { "span-class-mismatch", p_span_class_mismatch,DETECTED, 0 },
     { "span-class-consist",  p_span_class_consist, SILENT,   0 },
-    { "span-live-zero",      p_span_live_zero,     SILENT,   0 },
+    { "span-live-zero",      p_span_live_zero,     DETECTED, 0 },
     { "span-carve-reduced",  p_span_carve_reduced, DETECTED, 0 },
     { "span-carve-inflated", p_span_carve_inflated,DETECTED, 0 },
     { "span-len-incons",     p_span_len_incons,    DETECTED, 0 },
-    { "span-len-consist",    p_span_len_consist,   SILENT,   0 },
+    { "span-len-consist",    p_span_len_consist,   DETECTED, 0 },
     { "span-freehead-live",  p_span_freehead_live, SILENT,   0 },
     { "span-freehead-wild",  p_span_freehead_wild, DETECTED, 0 },
     { "span-freelist-cycle", p_span_freelist_cycle,DETECTED, 0 },

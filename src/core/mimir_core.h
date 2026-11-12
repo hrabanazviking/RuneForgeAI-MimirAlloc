@@ -49,6 +49,25 @@ void *mimir_core_calloc(size_t nmemb, size_t size);
  * error (MA-6.1-REALLOC-05). */
 void *mimir_core_realloc(void *ptr, size_t new_size);
 
+/* Aligned allocation (Z-074, Wave 9; the Z-073 contract's
+ * surface, by analogy under U-03): an alignment is valid
+ * iff it is a non-zero power of two (the posix-shaped
+ * entry additionally requires a multiple of sizeof(void *)).
+ * mimir_core_aligned_alloc returns a pointer aligned to a
+ * valid alignment -- (uintptr_t)ptr % alignment == 0 --
+ * releasable by mimir_core_free exactly once, or exactly
+ * NULL on invalid alignment, on the zero-size posture
+ * (U-09 unresolved) and on any unsatisfiable request;
+ * errno is not promised (U-10). mimir_core_posix_memalign
+ * returns 0 with *memptr set on success, EINVAL for a null
+ * memptr or invalid alignment (*memptr unchanged), and
+ * ENOMEM for a valid but unsatisfiable request (*memptr
+ * unchanged); its return value is its error channel and
+ * it does not set errno. Full rules in mimir_core.c. */
+void *mimir_core_aligned_alloc(size_t alignment, size_t size);
+int mimir_core_posix_memalign(void **memptr, size_t alignment,
+                              size_t size);
+
 /* Unload drain (H-001, docs/PHASE_7_UNLOAD_DRAIN_H001.md):
  * under the one global lock, release every retained EMPTY
  * span (live_count == 0) whole through L6 and return how
@@ -228,6 +247,12 @@ size_t mimir_tune_get_retention_bound(void);
  *   NULL purely as an implementation posture (zero-size
  *   U-09, calloc zero factor U-09, realloc(ptr,0) U-12).
  *   Disjoint from alloc_failures.
+ * - unlock_failures: Z-064 / D-01 post-unlock failure
+ *   tally -- central (global, composite shard-build, and
+ *   per-shard) unlock calls whose L6 unlock returned a
+ *   failure status. Before Z-064 every unlock discarded
+ *   its status (INC-M002-01); this tally is the owed
+ *   observability. Monotone.
  * - drain_lock_failures / trim_lock_failures /
  *   free_lock_failures: Z-065 / D-02 silent-course tallies
  *   -- lock acquisitions that failed at the drain, trim
@@ -274,6 +299,16 @@ struct mimir_stats {
     uint64_t span_total_spans[MIMIR_STATS_CLASS_COUNT];
     uint64_t span_empty_spans[MIMIR_STATS_CLASS_COUNT];
     uint64_t span_capacity_objects[MIMIR_STATS_CLASS_COUNT];
+    /* Z-064 (D-01): monotone count of central unlock calls
+     * whose L6 status was a failure, recorded at the unlock
+     * site by a pre-lock atomic (see mimir_core.c). Appended
+     * at the END of the struct so every earlier field keeps
+     * its offset. A snapshot copies the value under the
+     * lock; a failure of the snapshot's own unlock is
+     * counted after the copy and appears in the NEXT
+     * snapshot (and immediately in the lock-free getter
+     * below). */
+    uint64_t unlock_failures;
     /* Z-065 (D-02): monotone counts of failed lock
      * acquisitions at the previously silent courses --
      * drain (entry point + thread-exit drain), trim (both
@@ -290,8 +325,71 @@ struct mimir_stats {
     uint64_t drain_lock_failures;
     uint64_t trim_lock_failures;
     uint64_t free_lock_failures;
+    /* Z-066 (D-12): INC-J006-02 consistent-length detection
+     * tallies, appended at the END so every earlier field
+     * keeps its offset (the Z-064 append discipline).
+     * metadata_detections counts detection EPISODES: a
+     * descriptor-registry length-accounting mismatch is one
+     * episode per distinct walked byte sum (repeat refusals
+     * of the same episode count as collateral, below); a
+     * span whose mapping_length disagrees with the one true
+     * span length counts one detection per refused central
+     * free of one of its objects. Monotone.
+     * metadata_collateral_refusals counts retire refusals
+     * caused by an already-counted descriptor episode --
+     * while any live descriptor's length accounting is
+     * corrupt, EVERY retirement is refused (fail-closed),
+     * so valid blocks' frees refuse too; those refusals are
+     * collateral of the one episode, never new detections. */
+    uint64_t metadata_detections;
+    uint64_t metadata_collateral_refusals;
+    /* Z-067 (D-12): INC-J006-06 live_count release-path
+     * detection tallies, appended at the END so every
+     * earlier field keeps its offset (the Z-064 append
+     * discipline; on the banked tree these sit after
+     * Z-064's unlock_failures, Z-065's drain/trim/free
+     * lock-failure tallies and Z-066's metadata tallies,
+     * in slice order -- see the banking resolution in
+     * tests/perf/recorded_run_z13_z067.txt).
+     * live_release_detections counts detection EPISODES:
+     * one per span whose release-path audit (free-list
+     * nodes + live_count + TLS tally != carve_count)
+     * first refuses a release for a distinct corruption
+     * signature. live_release_collateral_refusals counts
+     * later refusals of an already-counted episode.
+     * Monotone. */
+    uint64_t live_release_detections;
+    uint64_t live_release_collateral_refusals;
+    /* Z-070: double-free / poison detection tallies,
+     * appended at the END so every earlier field keeps its
+     * offset (the Z-064 append discipline). double_free_
+     * detections counts second frees REFUSED on detection:
+     * the TLS bin-membership course (the block was already
+     * in the calling thread's bin) and the central courses
+     * (the J-006 free-list walk met the pointer on its own
+     * span's free list), each refused free counted exactly
+     * once. poison_detections counts handouts whose freed-
+     * block poison (bytes [8, 40) of the class extent,
+     * filled at free) did not verify -- a write-after-free or corruption
+     * signal about caller data; the handout still proceeds
+     * (telemetry posture, see the Z-070 recorded run).
+     * Monotone; snapshots copy the values, and the lock-
+     * free getters below read them without any lock. */
+    uint64_t double_free_detections;
+    uint64_t poison_detections;
 };
 int mimir_core_stats_snapshot(struct mimir_stats *out);
+
+/* Z-064 (D-01): lock-free read of the unlock_failures tally
+ * above. The stats snapshot is the reporting surface of
+ * record, but a snapshot takes the very lock whose unlock
+ * may have failed; this getter is a single atomic load, so
+ * the tally stays readable (and provable) even then.
+ * Internal only, same INC-E001-07 shape (b) as the snapshot:
+ * reached by tests through tests/core/mimir_stats_j002.h's
+ * inclusion of this header; bound local in the shared
+ * library (nm -D stays exactly 4). */
+uint64_t mimir_core_unlock_failures(void);
 
 /* Z-065 (D-02): lock-free reads of the three tallies above
  * (single atomic loads; the snapshot takes the very lock
@@ -302,6 +400,33 @@ int mimir_core_stats_snapshot(struct mimir_stats *out);
 uint64_t mimir_core_drain_lock_failures(void);
 uint64_t mimir_core_trim_lock_failures(void);
 uint64_t mimir_core_free_lock_failures(void);
+
+/* Z-066 (D-12): lock-free reads of the two detection
+ * tallies above (single atomic loads, the Z-064 getter
+ * pattern): the tallies stay readable even on a tree whose
+ * metadata is corrupt. Internal only, INC-E001-07 shape
+ * (b) exactly like the snapshot; bound local in the shared
+ * library (nm -D stays exactly 4). */
+uint64_t mimir_core_metadata_detections(void);
+uint64_t mimir_core_metadata_collateral_refusals(void);
+
+/* Z-067 (D-12): lock-free reads of the two release-path
+ * detection tallies above (single atomic loads, the
+ * Z-064 getter pattern): the tallies stay readable even
+ * on a tree whose metadata is corrupt. Internal only,
+ * INC-E001-07 shape (b) exactly like the snapshot;
+ * bound local in the shared library (nm -D stays
+ * exactly 4). */
+uint64_t mimir_core_live_release_detections(void);
+uint64_t mimir_core_live_release_collateral_refusals(void);
+/* Z-070: lock-free reads of the two detection tallies
+ * above (single atomic loads, the Z-064 getter pattern):
+ * the TLS detection course takes no lock, so its tally
+ * must be readable without one. Internal only,
+ * INC-E001-07 shape (b) exactly like the snapshot; bound
+ * local in the shared library (nm -D stays exactly 4). */
+uint64_t mimir_core_double_free_detections(void);
+uint64_t mimir_core_double_free_poison_detections(void);
 
 #ifdef MIMIR_DEBUG
 /* J-004 on-demand red-zone verification (debug builds only;
@@ -392,7 +517,13 @@ int mimir_core_metadata_check(void);
 enum mimir_diag_op {
     MIMIR_DIAG_OP_MALLOC  = 0,
     MIMIR_DIAG_OP_CALLOC  = 1,
-    MIMIR_DIAG_OP_REALLOC = 2
+    MIMIR_DIAG_OP_REALLOC = 2,
+    MIMIR_DIAG_OP_FREE    = 3, /* Z-066: a free refused on detected
+                                * metadata corruption (INC-J006-02) */
+    MIMIR_DIAG_OP_DRAIN   = 4, /* Z-067: a drain skipped a span on
+                                * detected live_count corruption
+                                * (INC-J006-06) */
+    MIMIR_DIAG_OP_TRIM    = 5  /* Z-067: same, on a trim path */
 };
 enum mimir_diag_cause {
     MIMIR_DIAG_CAUSE_NONE       = 0,
@@ -400,7 +531,15 @@ enum mimir_diag_cause {
     MIMIR_DIAG_CAUSE_ARITHMETIC = 2, /* checked arithmetic refused */
     MIMIR_DIAG_CAUSE_LOCK       = 3, /* global lock failure */
     MIMIR_DIAG_CAUSE_PAGESIZE   = 4, /* page-size discovery failed */
-    MIMIR_DIAG_CAUSE_INTERNAL   = 5  /* layout/publication gate */
+    MIMIR_DIAG_CAUSE_INTERNAL   = 5, /* layout/publication gate */
+    MIMIR_DIAG_CAUSE_METADATA   = 6, /* Z-066: INC-J006-02 length
+                                      * corruption detected; Z-067
+                                      * reports INC-J006-06 under
+                                      * the same cause */
+    MIMIR_DIAG_CAUSE_DOUBLE_FREE = 7, /* Z-070: a double free
+                                       * detected and refused */
+    MIMIR_DIAG_CAUSE_POISON     = 8  /* Z-070: freed-block poison
+                                      * mismatch at handout */
 };
 void mimir_core_diag_report(int op, int cause, uint64_t requested);
 uint64_t mimir_core_diag_emitted(void);

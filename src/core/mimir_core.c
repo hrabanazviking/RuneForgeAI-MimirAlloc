@@ -166,6 +166,7 @@
 #include <time.h>   /* Z-050: clock_gettime(CLOCK_MONOTONIC)
                        * for the retained-pool idle clock. */
 #include <threads.h>
+#include <errno.h> /* Z-074: EINVAL/ENOMEM return values of the posix_memalign-shaped core entry (ISO C header; the values, not the errno variable, are the channel) */
 #include <unistd.h> /* J-007: write(2) / STDERR_FILENO for
                        * the diagnostic channel only (the
                        * INC-J005-05 layer deviation, now the
@@ -542,6 +543,7 @@ static uint64_t mimir_stats_bytes_released;
 static uint64_t mimir_stats_peak_mapped;
 _Alignas(64) static uint64_t mimir_stats_alloc_failures; /* Z-040: own 64 B line - pre-lock atomic (Z-016 rule) */
 _Alignas(64) static uint64_t mimir_stats_alloc_posture_nulls; /* Z-040: own 64 B line - pre-lock atomic (Z-016 rule) */
+_Alignas(64) static uint64_t mimir_stats_unlock_failures; /* Z-064: own 64 B line - post-unlock atomic (Z-016 rule) */
 _Alignas(64) static uint64_t mimir_stats_drain_lock_failures; /* Z-065: own 64 B line - pre-lock atomic (Z-016 rule) */
 _Alignas(64) static uint64_t mimir_stats_trim_lock_failures; /* Z-065: own 64 B line - pre-lock atomic (Z-016 rule) */
 _Alignas(64) static uint64_t mimir_stats_free_lock_failures; /* Z-065: own 64 B line - pre-lock atomic (Z-016 rule) */
@@ -561,6 +563,17 @@ static void mimir_stats_note_posture(void)
                        __ATOMIC_RELAXED);
 }
 
+/* Z-064 (D-01): record one failed central unlock. Called
+ * from the unlock wrappers below at the unlock site, where
+ * the lock state is by definition unknown (the unlock just
+ * failed), so the recording path is a single atomic add and
+ * takes no lock (Z-016 / Z-040 pre-lock atomic posture). */
+static void mimir_stats_note_unlock_failure(void)
+{
+    __atomic_fetch_add(&mimir_stats_unlock_failures, 1ULL,
+                       __ATOMIC_RELAXED);
+}
+
 /* ---- J-007 diagnostics channel ----------------------------
  * Everything below in this section uses ONLY: fixed static
  * tables, its arguments, the two J-002 atomic counters
@@ -574,11 +587,11 @@ static void mimir_stats_note_posture(void)
  * failing thread; it is a cause LABEL for the report, never
  * a decision input (Invariant 8 posture). */
 static const char *const mimir_diag_op_names[] = {
-    "malloc", "calloc", "realloc"
+    "malloc", "calloc", "realloc", "free", "drain", "trim"
 };
 static const char *const mimir_diag_cause_names[] = {
     "none", "backing", "arithmetic", "lock", "page-size",
-    "internal"
+    "internal", "metadata", "double-free", "poison"
 };
 #ifdef MIMIR_LOCK_SHARD
 static _Thread_local int mimir_diag_last_cause;
@@ -593,6 +606,217 @@ static int mimir_diag_guard; /* 0 idle, 1 reporting */
 static uint64_t mimir_diag_emitted_count;
 static uint64_t mimir_diag_suppressed_count;
 static uint64_t mimir_diag_max_depth_seen;
+
+/* ---- Z-070: double-free detection (poison + membership) ----
+ * The cheap always-on subset, costed in
+ * tests/perf/recorded_run_z13_z070.txt:
+ *   MEMBER: a second free of a small block is refused.
+ *     The central courses already meet the pointer on its
+ *     span's free list inside find_span_mode_locked (the
+ *     J-006 walk -- that cost predates this slice and is
+ *     unchanged); this slice labels that meeting so the
+ *     entry point can count and report it. The TLS local
+ *     course, which bins a same-thread free WITHOUT
+ *     consulting any list, gains the missing check: a
+ *     scan of the calling thread's own per-class bin
+ *     (at most MIMIR_TLS_BIN_CAPACITY pointer compares
+ *     against a thread-local array) before the block is
+ *     binned a second time.
+ *   POISON: at every small free course, bytes
+ *     [sizeof(void*), class_size) of the freed block are
+ *     filled with MIMIR_DFREE_POISON_BYTE (the first 8
+ *     bytes are the free-list link's home and are never
+ *     poisoned or verified); at every reuse handout the
+ *     same range is verified. A mismatch tallies and
+ *     reports; the handout proceeds (the signal is about
+ *     caller data, not allocator metadata).
+ * Escape hatch: build with -DMIMIR_DFREE_GUARD=0 (or
+ * -DMIMIR_DFREE_MEMBER=0 / -DMIMIR_DFREE_POISON=0 to
+ * disable one half) and every per-op check compiles
+ * out; the tallies then stay 0 and only the two stats
+ * fields remain. Under MIMIR_DEBUG the J-005 poison /
+ * quarantine owns detection and this guard is off;
+ * under MIMIR_OOL_META the Z-034 trial's no-block-byte
+ * invariant owns its spans and this guard is off. */
+#ifndef MIMIR_DFREE_GUARD
+#define MIMIR_DFREE_GUARD 1
+#endif
+#ifndef MIMIR_DFREE_MEMBER
+#define MIMIR_DFREE_MEMBER MIMIR_DFREE_GUARD
+#endif
+#ifndef MIMIR_DFREE_POISON
+#define MIMIR_DFREE_POISON MIMIR_DFREE_GUARD
+#endif
+#if defined(MIMIR_DEBUG) || defined(MIMIR_OOL_META)
+#define MIMIR_DFREE_MEMBER_ON 0
+#define MIMIR_DFREE_POISON_ON 0
+#elif MIMIR_DFREE_GUARD && MIMIR_DFREE_MEMBER
+#define MIMIR_DFREE_MEMBER_ON 1
+#else
+#define MIMIR_DFREE_MEMBER_ON 0
+#endif
+#if !defined(MIMIR_DEBUG) && !defined(MIMIR_OOL_META) && \
+        MIMIR_DFREE_GUARD && MIMIR_DFREE_POISON
+#define MIMIR_DFREE_POISON_ON 1
+#elif !defined(MIMIR_DFREE_POISON_ON)
+#define MIMIR_DFREE_POISON_ON 0
+#endif
+#define MIMIR_DFREE_POISON_BYTE 0xDF
+/* Z-070 measured cap: the poisoned range is
+ * [sizeof(void*), sizeof(void*) + MIMIR_DFREE_POISON_SPAN)
+ * intersected with the class extent -- at most 32 bytes
+ * past the link word. Full-extent poison was measured
+ * first (recorded run Table A) and rejected above 16 B:
+ * its cost grows linearly with class size (+222 ns/pair
+ * at 1024 B, 8.8x the whole pair) while the detection
+ * value does not -- use-after-free writes land at the
+ * start of the block in the common case, and the capped
+ * range covers the first 40 bytes of every class. */
+#define MIMIR_DFREE_POISON_SPAN 32
+
+/* ---- Z-066 (D-12): INC-J006-02 consistent-length detection ----
+ * State for the detection wiring documented at
+ * descriptor_lengths_audit_locked and span_length_is_true
+ * below. The tallies are atomic (read lock-free by the
+ * getters and the stats snapshot). mimir_z066_last_bad_sum
+ * is touched only under the central lock: it remembers the
+ * walked byte sum of the currently open descriptor
+ * detection episode so repeat refusals of one episode
+ * count as collateral, not as new detections (0 = no open
+ * episode; a real walked sum is never 0 while any mapping
+ * is live). mimir_z066_detected is the J-007 label pattern
+ * carried to the free path: a locked detection site sets
+ * it, and mimir_core_free consumes it AFTER unlocking and
+ * reports through the diag channel (op free, cause
+ * metadata); it is thread-local because the setter and the
+ * consumer are the same call on the same thread. */
+static _Atomic uint64_t mimir_metadata_detections;
+static _Atomic uint64_t mimir_metadata_collateral_refusals;
+static size_t mimir_z066_last_bad_sum;
+static _Thread_local int mimir_z066_detected;
+
+/* Z-070: detection tallies (atomic; the TLS course takes
+ * no lock, the Z-064/Z-066 pre-lock atomic posture) and
+ * the free-path label, the Z-066 pattern carried to the
+ * J-006 free-list walk: a locked finder sets it when a
+ * for-free walk meets the pointer on its own span's free
+ * list, and mimir_core_free consumes it after unlocking,
+ * once per refused free. */
+static _Atomic uint64_t mimir_dfree_detections;
+static _Atomic uint64_t mimir_poison_detections;
+static _Thread_local int mimir_z070_df_detected;
+
+/* Consume the detection label on the free path, after the
+ * caller has unlocked. A span detection is tallied here,
+ * once per refused central free (the descriptor audit
+ * tallies itself, at its site, with episode semantics --
+ * span_event is 0 for that course so it never counts
+ * twice). The diag report is the channel's own: env-gated,
+ * allocation-free, a plain no-op when the gate is closed. */
+static void z066_free_report(int span_event)
+{
+    if (!mimir_z066_detected) {
+        return;
+    }
+    mimir_z066_detected = 0;
+    if (span_event) {
+        __atomic_fetch_add(&mimir_metadata_detections, 1ULL,
+                           __ATOMIC_RELAXED);
+    }
+    mimir_core_diag_report(MIMIR_DIAG_OP_FREE,
+                           MIMIR_DIAG_CAUSE_METADATA, 0);
+}
+
+/* Z-070: consume the double-free label on the free
+ * path, after the caller has unlocked (the z066_free_
+ * report shape): tally once per refused central free and
+ * report through the diag channel (op free, cause
+ * double-free). */
+static void z070_df_report(void)
+{
+    if (!mimir_z070_df_detected) {
+        return;
+    }
+    mimir_z070_df_detected = 0;
+    __atomic_fetch_add(&mimir_dfree_detections, 1ULL,
+                       __ATOMIC_RELAXED);
+    mimir_core_diag_report(MIMIR_DIAG_OP_FREE,
+                           MIMIR_DIAG_CAUSE_DOUBLE_FREE, 0);
+}
+
+/* Z-070: record one double-free detection at a site that
+ * reports immediately (the TLS bin course: no lock is
+ * held and none is taken; the diag channel is env-gated
+ * and allocation-free, so this is a plain atomic add
+ * plus a normally-closed gate check). */
+#if MIMIR_DFREE_MEMBER_ON
+static void dfree_note_double_free(void)
+{
+    __atomic_fetch_add(&mimir_dfree_detections, 1ULL,
+                       __ATOMIC_RELAXED);
+    mimir_core_diag_report(MIMIR_DIAG_OP_FREE,
+                           MIMIR_DIAG_CAUSE_DOUBLE_FREE, 0);
+}
+#endif /* MIMIR_DFREE_MEMBER_ON */
+
+#if MIMIR_DFREE_POISON_ON
+/* Z-070: poison bytes [sizeof(void*), class_size) of a
+ * freshly freed block. The first 8 bytes are the free-
+ * list link's home (or the caller's last bytes, in a
+ * bin) and are never touched here. */
+static void dfree_poison_fill(void *ptr, size_t class_size)
+{
+    if (class_size > sizeof(void *)) {
+        size_t n = class_size - sizeof(void *);
+        if (n > MIMIR_DFREE_POISON_SPAN) {
+            n = MIMIR_DFREE_POISON_SPAN;
+        }
+        memset((unsigned char *)ptr + sizeof(void *),
+               MIMIR_DFREE_POISON_BYTE, n);
+    }
+}
+
+/* Z-070: verify the poison range at a reuse handout. A
+ * mismatch tallies one poison detection and reports
+ * (op = the serving entry); the handout proceeds. */
+static void dfree_poison_verify(const void *ptr,
+                                size_t class_size, int op)
+{
+    const unsigned char *p = (const unsigned char *)ptr;
+    size_t end = class_size;
+    size_t i;
+    if (end > sizeof(void *) + MIMIR_DFREE_POISON_SPAN) {
+        end = sizeof(void *) + MIMIR_DFREE_POISON_SPAN;
+    }
+    /* Word-wise over the capped range (the block is
+     * 16-byte aligned and the range starts at offset 8,
+     * so every word load is 8-aligned); the tail of a
+     * non-multiple class is checked byte-wise. */
+    for (i = sizeof(void *);
+         i + sizeof(uint64_t) <= end; i += sizeof(uint64_t)) {
+        uint64_t w;
+        memcpy(&w, p + i, sizeof w);
+        if (w != UINT64_C(0xDFDFDFDFDFDFDFDF)) {
+            __atomic_fetch_add(&mimir_poison_detections,
+                               1ULL, __ATOMIC_RELAXED);
+            mimir_core_diag_report(
+                op, MIMIR_DIAG_CAUSE_POISON,
+                (uint64_t)class_size);
+            return;
+        }
+    }
+    for (; i < end; i++) {
+        if (p[i] != MIMIR_DFREE_POISON_BYTE) {
+            __atomic_fetch_add(&mimir_poison_detections,
+                               1ULL, __ATOMIC_RELAXED);
+            mimir_core_diag_report(
+                op, MIMIR_DIAG_CAUSE_POISON,
+                (uint64_t)class_size);
+            return;
+        }
+    }
+}
+#endif /* MIMIR_DFREE_POISON_ON */
 
 /* Record the cause and return NULL from a pointer-returning
  * locked construction path (alloc_locked /
@@ -646,9 +870,11 @@ void mimir_core_diag_report(int op, int cause,
      * no-reporting baseline, and J-001 S5.4's default-on
      * reading cannot hold simultaneously with that banked
      * gate; the channel therefore ships in production,
-     * wired and proven, with emission explicitly enabled
-     * until the banking reconciliation rules on flipping
-     * the default (docs/PHASE_10_DIAGNOSTICS.md S5). The
+     * wired and proven, with emission explicitly enabled.
+     * The owed ruling was taken at Z-071: DECISION_LEDGER
+     * D-011 keeps this gate as the permanent production
+     * posture (INC-J007-01 discharged; evidence packet
+     * tests/perf/recorded_run_z13_z071.txt). The
      * gate itself is allocation-free: getenv performs no
      * allocation (a bounded scan of environ), takes no
      * lock and allocates no storage, so every bound proven
@@ -729,6 +955,30 @@ uint64_t mimir_core_diag_suppressed(void)
 uint64_t mimir_core_diag_max_depth(void)
 {
     return __atomic_load_n(&mimir_diag_max_depth_seen,
+                           __ATOMIC_RELAXED);
+}
+
+uint64_t mimir_core_metadata_detections(void)
+{
+    return __atomic_load_n(&mimir_metadata_detections,
+                           __ATOMIC_RELAXED);
+}
+
+uint64_t mimir_core_metadata_collateral_refusals(void)
+{
+    return __atomic_load_n(&mimir_metadata_collateral_refusals,
+                           __ATOMIC_RELAXED);
+}
+
+uint64_t mimir_core_double_free_detections(void)
+{
+    return __atomic_load_n(&mimir_dfree_detections,
+                           __ATOMIC_RELAXED);
+}
+
+uint64_t mimir_core_double_free_poison_detections(void)
+{
+    return __atomic_load_n(&mimir_poison_detections,
                            __ATOMIC_RELAXED);
 }
 
@@ -920,8 +1170,90 @@ static int descriptor_is_live(struct mimir_descriptor *desc)
  * actual memory (Invariant 2). Returns 1 on success, 0 on
  * rolled-back failure.
  */
+/*
+ * Z-066 (D-12): the descriptor half of INC-J006-02 --
+ * detection of CONSISTENT length corruption on the
+ * release path. J-006 proved the integrity walk's
+ * byte-sum catches this class (walked live lengths no
+ * longer equal mimir_live_bytes) while every operational
+ * path stayed silent: retire_locked released whatever
+ * length the corrupted header claimed and Q-RELEASED
+ * credited it. This audit is that same byte-sum,
+ * promoted to the one choke point every descriptor
+ * release passes through (free, realloc transfer,
+ * realloc rollback): walk the live registry with the
+ * J-006 step bound, sum mapping_length over the
+ * descriptors that pass descriptor_is_live, and require
+ * the walked count and byte sum to equal the static
+ * counters exactly -- the invariant
+ * mimir_core_metadata_check already proves of every
+ * valid tree, so no defined behaviour changes.
+ *
+ * On mismatch the retirement is REFUSED before any
+ * state moves: the caller reads it exactly like a
+ * release failure (F-06 posture -- the block stays
+ * LIVE, counters untouched, nothing unmapped on a
+ * length nobody can trust). The refusal is fail-closed
+ * and registry-wide by construction: the sum cannot
+ * say WHICH descriptor is corrupt, so while any one
+ * episode is open every retirement refuses; the first
+ * refusal of an episode (a walked sum not seen before)
+ * tallies one detection, later refusals of the same
+ * episode tally as collateral, and any passing audit
+ * closes the episode. Detection is reported on the
+ * J-007 diag channel by the entry point (cause
+ * metadata). Scope, stated plainly: compensating
+ * corruption of two descriptors (+1 page / -1 page)
+ * keeps the sum equal and is NOT detected here; a
+ * descriptor corrupted while POOLED is off this
+ * registry and outside this audit (the pool's own
+ * byte-sum in the walk still flags it when a checker
+ * runs). Caller holds the lock.
+ */
+static int descriptor_lengths_audit_locked(void)
+{
+    struct mimir_descriptor *desc = mimir_registry_head;
+    size_t steps = 0;
+    size_t bytes = 0;
+
+    while (desc != NULL) {
+        if (++steps > mimir_live_mappings) {
+            return 0; /* cycling registry (INC-J006-07 kin) */
+        }
+        if (descriptor_is_live(desc)) {
+            bytes += desc->mapping_length;
+        }
+        desc = desc->list_next;
+    }
+    if (steps != mimir_live_mappings ||
+        bytes != mimir_live_bytes) {
+        if (bytes != mimir_z066_last_bad_sum) {
+            __atomic_fetch_add(&mimir_metadata_detections,
+                               1ULL, __ATOMIC_RELAXED);
+            mimir_z066_last_bad_sum = bytes;
+        } else {
+            __atomic_fetch_add(
+                &mimir_metadata_collateral_refusals, 1ULL,
+                __ATOMIC_RELAXED);
+        }
+        mimir_z066_detected = 1;
+        return 0;
+    }
+    mimir_z066_last_bad_sum = 0;
+    return 1;
+}
+
 static int retire_locked(struct mimir_descriptor *desc)
 {
+    /* Z-066: no retirement on unproven length accounting.
+     * A refusal here precedes every mutation below, so
+     * the F-06 rollback contract (block stays LIVE,
+     * counters restored) holds trivially -- nothing was
+     * ever moved. */
+    if (!descriptor_lengths_audit_locked()) {
+        mimir_diag_last_cause = MIMIR_DIAG_CAUSE_METADATA;
+        return 0;
+    }
     void *mapping_base = desc->mapping_base;
     size_t mapping_length = desc->mapping_length;
     int status;
@@ -1176,6 +1508,137 @@ static void *alloc_locked(size_t size, int zero_user,
      * documented construction/transfer exceptions,
      * B-008 S3.3 / S4.5). */
     return (void *)((unsigned char *)base + usable_offset);
+}
+
+/*
+ * Z-074: aligned construction with the global lock already
+ * held, for alignments above the system page size (the plain
+ * alloc_locked above already returns a page-aligned user
+ * pointer, which satisfies every power-of-two alignment up
+ * to the page size; mimir_core_aligned_alloc routes those
+ * requests there and only larger alignments reach this
+ * variant). The construction is alloc_locked's, with two
+ * differences, both forced by the geometry:
+ *   - the mapping is acquired for the worst-case total
+ *     alignment + page_size + size (checked before evaluate,
+ *     B-007 A3/A4 forms), because the aligned user address
+ *     is round_up(base + page_size, alignment) and the
+ *     offset it lands at is only known once the kernel has
+ *     chosen base: usable_offset lies in
+ *     [page_size, page_size + alignment) and the descriptor
+ *     page (the first page of the mapping) is never inside
+ *     the usable extent;
+ *   - the Z-048 mapping cache is not consulted: a pooled
+ *     mapping's length would have to match this call's
+ *     alignment-dependent total exactly, and the publication
+ *     below is the identical code either way. Retirement of
+ *     an aligned block is the ordinary retire_locked course
+ *     (whole mapping_length from mapping_base), so a freed
+ *     aligned mapping may still ENTER the pool and be
+ *     republished later by any path -- every publication
+ *     rewrites usable_offset in full.
+ * descriptor_is_live admits this shape unchanged: it
+ * requires only usable_offset != 0, usable_offset <=
+ * mapping_length, usable_size == mapping_length -
+ * usable_offset and requested_size <= usable_size, all of
+ * which the publication below writes exactly. On any
+ * failure nothing is published and registry and counters
+ * are unchanged (A.3), exactly as in alloc_locked.
+ */
+static void *alloc_aligned_locked(size_t alignment, size_t size)
+{
+    size_t page_size;
+    size_t total_unrounded;
+    size_t usable_offset;
+    size_t usable_size;
+    void *base = NULL;
+    size_t mapping_length = 0;
+    struct mimir_descriptor *desc;
+    int status;
+    uintptr_t first_usable;
+    uintptr_t user_addr;
+
+    status = mimir_platform_page_size(&page_size);
+    if (status != MIMIR_PLATFORM_OK || page_size == 0) {
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_PAGESIZE);
+    }
+    /* Checked arithmetic, check before evaluate: the
+     * worst-case total is alignment + page_size + size.
+     * A syntactically valid alignment whose worst-case
+     * total cannot be represented is an unsatisfiable
+     * request (failure), never an invalid one. */
+    if (alignment > SIZE_MAX - page_size ||
+        size > SIZE_MAX - page_size - alignment) {
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_ARITHMETIC);
+    }
+    total_unrounded = alignment + page_size + size;
+
+    status = mimir_platform_map_acquire(total_unrounded,
+                                        &base,
+                                        &mapping_length);
+    if (status != MIMIR_PLATFORM_OK) {
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_BACKING);
+    }
+
+    /* The first address past the descriptor page, rounded
+     * up to the requested alignment. alignment is a power
+     * of two (admission checked it), so the mask form is
+     * exact; the wrap guard is defensive -- a mapping of
+     * the acquired length exists, so base + page_size is a
+     * real address and its round-up stays inside the
+     * mapping or the usable-size gate below refuses. */
+    first_usable = (uintptr_t)base + page_size;
+    user_addr = (first_usable + (alignment - 1)) &
+                ~(uintptr_t)(alignment - 1);
+    if (user_addr < first_usable) {
+        (void)mimir_platform_map_release(base, mapping_length);
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_INTERNAL);
+    }
+    usable_offset = (size_t)(user_addr - (uintptr_t)base);
+
+    if (usable_offset > mapping_length) {
+        (void)mimir_platform_map_release(base, mapping_length);
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_INTERNAL);
+    }
+    usable_size = mapping_length - usable_offset;
+    if (usable_size < size) {
+        (void)mimir_platform_map_release(base, mapping_length);
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_INTERNAL);
+    }
+    if (mapping_length > SIZE_MAX - mimir_live_bytes ||
+        mimir_live_mappings == SIZE_MAX) {
+        (void)mimir_platform_map_release(base, mapping_length);
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_INTERNAL);
+    }
+
+    /* Publication, identical to alloc_locked (B-006 S11.1
+     * step 8; B-007 C1.4) apart from the usable_offset. */
+    desc = (struct mimir_descriptor *)base;
+    desc->magic = MIMIR_DESCRIPTOR_MAGIC;
+    desc->mapping_base = base;
+    desc->mapping_length = mapping_length;
+    desc->usable_offset = usable_offset;
+    desc->requested_size = size;
+    desc->usable_size = usable_size;
+    desc->state = MIMIR_STATE_LIVE;
+    desc->flags = 0;
+    memset(desc->reserved, 0, sizeof desc->reserved);
+    {
+        thrd_t j002_self = thrd_current();
+        memcpy((unsigned char *)base + MIMIR_OWNER_THREAD_OFFSET,
+               &j002_self, sizeof j002_self);
+    }
+
+    registry_insert(desc);
+    mimir_live_mappings += 1;
+    mimir_live_bytes += mapping_length;
+    __atomic_fetch_add(&mimir_audit_alloc_published, 1UL,
+                       __ATOMIC_RELAXED);
+    mimir_stats_bytes_requested += size;
+    mimir_stats_bytes_allocated += usable_size;
+    mimir_stats_peak_update_locked();
+
+    return (void *)user_addr;
 }
 
 /*
@@ -1518,6 +1981,21 @@ int mimir_shard_snapshot(struct mimir_shard_snapshot *out)
     return 0;
 }
 
+/* Z-064 (D-01): the counted per-shard unlock. Every
+ * per-shard unlock in this file goes through here, so a
+ * failed shard unlock moves the same tally as a failed
+ * global unlock. Defined before shard_lock_all, whose
+ * rollback path is one of its call sites. */
+static int core_shard_unlock(size_t shard)
+{
+    int rc = (mimir_platform_shard_unlock)(shard);
+
+    if (rc != MIMIR_PLATFORM_OK) {
+        mimir_stats_note_unlock_failure();
+    }
+    return rc;
+}
+
 static int shard_lock_all(void)
 {
     size_t s;
@@ -1526,7 +2004,7 @@ static int shard_lock_all(void)
         if (mimir_platform_shard_lock(s) != MIMIR_PLATFORM_OK) {
             while (s > 0) {
                 s--;
-                (void)mimir_platform_shard_unlock(s);
+                (void)core_shard_unlock(s);
             }
             return -1;
         }
@@ -1540,7 +2018,7 @@ static void shard_unlock_all(void)
 
     while (s > 0) {
         s--;
-        (void)mimir_platform_shard_unlock(s);
+        (void)core_shard_unlock(s);
     }
 }
 
@@ -1571,6 +2049,35 @@ static int shard_unlock_global_all(void)
 #define mimir_platform_global_lock shard_lock_global_all
 #define mimir_platform_global_unlock shard_unlock_global_all
 #endif /* MIMIR_LOCK_SHARD */
+
+/* ---- Z-064 lock-failure observability (D-01) ------------
+ * Every central global unlock in this file goes through
+ * core_global_unlock: it returns the L6 status to callers
+ * that want it and, on failure, increments the Z-064 tally
+ * at the unlock site, before any other action. Call sites
+ * keep their (void) posture -- counting is the
+ * observability D-01 owed (INC-M002-01: every unlock
+ * discarded its status), not a new failure mode; no caller
+ * gains a wedge it did not already have. The name it calls
+ * is the file's current macro meaning of the global unlock:
+ * the real L6 entry in a production build,
+ * shard_unlock_global_all in a MIMIR_LOCK_SHARD build (the
+ * composite's own body still names the real primitives and
+ * leaves counting to its callers, so a composite failure is
+ * counted exactly once, here), and z19_unlock in a
+ * MIMIR_LOCK_HIST build (which forwards to the real entry
+ * and returns its status, so a failure is likewise counted
+ * exactly once, here). Defined after the shard section and
+ * before every ordinary call site. */
+static int core_global_unlock(void)
+{
+    int rc = mimir_platform_global_unlock();
+
+    if (rc != MIMIR_PLATFORM_OK) {
+        mimir_stats_note_unlock_failure();
+    }
+    return rc;
+}
 
 /* Span registry anchors and counters: fixed static storage
  * below L1, exactly as the mapping registry's are (B-006
@@ -1875,6 +2382,32 @@ static void span_registry_remove(struct mimir_span_header *span)
     span->list_prev = NULL;
 }
 
+/* Z-066 (D-12): the span half of INC-J006-02. A span's
+ * mapping is ALWAYS exactly one system page:
+ * span_acquire_locked acquires page_size and refuses
+ * (mapping_length != page_size) before publication, and
+ * no valid code ever writes a span's mapping_length
+ * afterwards. The acquired page size is therefore an
+ * independent record of every live span's true length,
+ * kept here (written once, at the first span
+ * publication) so the validators can hold the header to
+ * it: a mapping_length/usable_size pair corrupted
+ * CONSISTENTLY (the J-006 span-len-consist probe doubled
+ * both and every J-006 relation still passed) now fails
+ * validation, and the span is bypassed for allocation
+ * and refused for free exactly like a magic-corrupt
+ * span. A zero cache means no span has been published
+ * yet in this process, in which case no live span
+ * exists to validate and the check is permissive. */
+static _Atomic size_t mimir_span_page_size;
+
+static int span_length_is_true(const struct mimir_span_header *span)
+{
+    size_t page_size = __atomic_load_n(&mimir_span_page_size,
+                                       __ATOMIC_RELAXED);
+    return page_size == 0 || span->mapping_length == page_size;
+}
+
 static int span_header_is_live(const struct mimir_span_header *span)
 {
     if (!(span->magic == MIMIR_SPAN_MAGIC &&
@@ -1898,7 +2431,8 @@ static int span_header_is_live(const struct mimir_span_header *span)
      * is refused or bypassed, instead of serving, freeing
      * or releasing on false counts. Consistent corruption
      * still passes (INC-J006-05, INC-J006-06). */
-    if (span->mapping_length <
+    if (!span_length_is_true(span) ||
+        span->mapping_length <
             MIMIR_SPAN_HEADER_SIZE + span->class_size ||
         span->usable_size !=
             span->mapping_length - MIMIR_SPAN_HEADER_SIZE ||
@@ -1941,7 +2475,8 @@ static int span_header_is_live_for_free(
           span->class_size == mimir_class_sizes[span->class_index])) {
         return 0;
     }
-    if (span->mapping_length <
+    if (!span_length_is_true(span) ||
+        span->mapping_length <
             MIMIR_SPAN_HEADER_SIZE + span->class_size ||
         span->usable_size !=
             span->mapping_length - MIMIR_SPAN_HEADER_SIZE ||
@@ -2108,6 +2643,11 @@ static struct mimir_span_header *span_acquire_locked(size_t class_index)
     span->magic = MIMIR_SPAN_MAGIC;
     span->mapping_base = base;
     span->mapping_length = mapping_length;
+    /* Z-066: record the one true span length (see
+     * span_length_is_true). mapping_length == page_size
+     * was proven immediately above. */
+    __atomic_store_n(&mimir_span_page_size, page_size,
+                     __ATOMIC_RELAXED);
     span->usable_offset = MIMIR_SPAN_HEADER_SIZE;
     span->class_size = mimir_class_sizes[class_index];
     span->usable_size = mapping_length - MIMIR_SPAN_HEADER_SIZE;
@@ -2389,7 +2929,7 @@ int mimir_arena_snapshot(struct mimir_arena_snapshot *out)
         }
         span = span->list_next;
     }
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return 0;
 }
 #endif /* MIMIR_ARENA_CCD */
@@ -2581,6 +3121,163 @@ static int span_can_serve(const struct mimir_span_header *span)
     return (span->free_head != NULL &&
             span_free_node_valid(span, span->free_head)) ||
            span->carve_count < span_capacity(span);
+}
+
+/* ---- Z-067 (D-12): INC-J006-06 -- live_count trusted by
+ * release paths ------------------------------------------
+ * J-006 proved the integrity walk's span relation
+ * (free-list nodes + live_count + TLS tally == carve_count,
+ * the walked live sum equalling mimir_live_small_objects)
+ * flags a live_count corrupted to 0 under live objects,
+ * while every operational release path trusted the field:
+ * the drain unmapped the span under its live blocks
+ * (docs/PHASE_10_METADATA_INTEGRITY.md, INC-J006-06; the
+ * doc's smallest remedy is this verification on the cold
+ * release paths). The audit below is the per-span half of
+ * that relation, consulted by exactly the paths that
+ * RELEASE a span whole on the strength of live_count == 0:
+ * the shared trim walk (drain and trim enter there), the
+ * retention-overflow release in small_free_locked (both
+ * flavours), the TLS retention sweep, and the tally free
+ * course -- the sweep and the tally course wired after a
+ * reviewer pass caught the thread-exit drain releasing a
+ * live_count-corrupted span whole through the sweep (the
+ * experiment is recorded in the slice's recorded run). On
+ * a proven mismatch the release is REFUSED -- the span
+ * stays retained and mapped, its objects stay live, and
+ * nothing is unmapped on a count nobody can trust -- the
+ * refusal is tallied here and reported on the J-007 diag
+ * channel by the entry point (op free / drain / trim,
+ * cause metadata). The audit runs only on spans already
+ * selected as release candidates (live_count == 0, no TLS
+ * tally, retention exceeded or a trim/drain walk), never
+ * on the alloc/free hot path.
+ *
+ * Episode semantics (the Z-066 pattern): the first
+ * refusal for a distinct (span, walked-nodes / live_count
+ * / carve_count) signature tallies one detection; repeats
+ * of the same signature tally as collateral; a later
+ * audit of the same span that PASSES closes the episode.
+ * The tallies are atomic and ungated; the diag emission
+ * is env-gated exactly as the channel is. Scope, stated
+ * plainly: the audit proves the count relation of the
+ * candidate span only, so a corruption that preserves the
+ * relation (live_count lowered while the free list grows
+ * by the same amount -- which needs a second, list write)
+ * is outside it, and the registry-wide live sum stays the
+ * integrity walk's job. INC-J006-04 (free_head naming a
+ * live object) is NOT detected here or anywhere in this
+ * slice: it preserves this relation exactly; its
+ * undetectable-by-design record is in
+ * tests/perf/recorded_run_z13_z067.txt. Caller holds the
+ * lock. */
+static _Atomic uint64_t mimir_live_release_detections;
+static _Atomic uint64_t mimir_live_release_collateral_refusals;
+static const struct mimir_span_header *mimir_z067_bad_span;
+static size_t mimir_z067_bad_sig;
+static _Thread_local int mimir_z067_detected;
+
+static void z067_note_refusal_locked(
+    const struct mimir_span_header *span, size_t nodes)
+{
+    size_t sig = nodes ^ span->live_count ^
+                 (span->carve_count << 1);
+
+    if (mimir_z067_bad_span == span &&
+        mimir_z067_bad_sig == sig) {
+        __atomic_fetch_add(
+            &mimir_live_release_collateral_refusals, 1ULL,
+            __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&mimir_live_release_detections,
+                           1ULL, __ATOMIC_RELAXED);
+        mimir_z067_bad_span = span;
+        mimir_z067_bad_sig = sig;
+    }
+    mimir_z067_detected = 1;
+}
+
+/* The release audit: 1 = the span's count relation is
+ * proven, so a release may trust live_count == 0; 0 =
+ * proven mismatch (or a free list whose shape cannot be
+ * walked to a count), tallied at z067_note_refusal_locked.
+ * An OOL trial span is judged by its own bitmap recount,
+ * exactly as the J-006 walk judges it. */
+static int span_live_audit_locked(
+    const struct mimir_span_header *span)
+{
+    const void *node;
+    size_t nodes = 0;
+
+#ifdef MIMIR_OOL_META
+    if (ool_span_is(span)) {
+        size_t live = ool_popcount_locked(span);
+
+        if (live == span->live_count) {
+            if (mimir_z067_bad_span == span) {
+                mimir_z067_bad_span = NULL;
+                mimir_z067_bad_sig = 0;
+            }
+            return 1;
+        }
+        z067_note_refusal_locked(span, live);
+        return 0;
+    }
+#endif
+    node = span->free_head;
+    while (node != NULL) {
+        if (!span_free_node_valid(span, node)) {
+            z067_note_refusal_locked(span,
+                                     span->carve_count + 1);
+            return 0;
+        }
+        nodes += 1;
+        if (nodes > span->carve_count) {
+            z067_note_refusal_locked(span,
+                                     span->carve_count + 1);
+            return 0;
+        }
+        node = *(void *const *)node;
+    }
+    if (nodes + span->live_count +
+            tls_binned_count_locked(span) ==
+        span->carve_count) {
+        if (mimir_z067_bad_span == span) {
+            mimir_z067_bad_span = NULL;
+            mimir_z067_bad_sig = 0;
+        }
+        return 1;
+    }
+    z067_note_refusal_locked(span, nodes);
+    return 0;
+}
+
+/* Consume the detection label on an entry point that ran
+ * a release path, after the caller has unlocked (the
+ * Z-066 pattern): the diag report is the channel's own --
+ * env-gated, allocation-free, a plain no-op when the gate
+ * is closed. The tallies moved at the audit site, under
+ * the lock; only the emission is deferred to here. */
+static void z067_release_report(int op)
+{
+    if (!mimir_z067_detected) {
+        return;
+    }
+    mimir_z067_detected = 0;
+    mimir_core_diag_report(op, MIMIR_DIAG_CAUSE_METADATA, 0);
+}
+
+uint64_t mimir_core_live_release_detections(void)
+{
+    return __atomic_load_n(&mimir_live_release_detections,
+                           __ATOMIC_RELAXED);
+}
+
+uint64_t mimir_core_live_release_collateral_refusals(void)
+{
+    return __atomic_load_n(
+        &mimir_live_release_collateral_refusals,
+        __ATOMIC_RELAXED);
 }
 
 /*
@@ -2794,7 +3491,7 @@ size_t mimir_debug_quarantine_count(void)
         return (size_t)-1;
     }
     n = mimir_debug_quarantine_len;
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return n;
 }
 
@@ -2809,7 +3506,7 @@ size_t mimir_debug_quarantined_bytes(void)
     for (i = 0; i < mimir_debug_quarantine_len; i++) {
         bytes += mimir_debug_quarantine[i].span->class_size;
     }
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return bytes;
 }
 
@@ -2821,7 +3518,7 @@ int mimir_debug_quarantine_verify(void)
         return -1;
     }
     bad = debug_quarantine_verify_locked();
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return (int)bad;
 }
 
@@ -2872,6 +3569,24 @@ static struct mimir_span_header *find_span_mode_locked(
         }
         uintptr_t base = (uintptr_t)span->mapping_base;
         uintptr_t first = base + MIMIR_SPAN_HEADER_SIZE;
+
+        /* Z-066: on the free path, a span that is ours
+         * (magic / state / self-base all valid) whose
+         * mapping_length disagrees with the one true span
+         * length, and whose REAL page holds the target, is
+         * a detection: label it for the entry point's diag
+         * report. The validator below refuses the span
+         * regardless; this only names the cause. */
+        if (for_free && !span_length_is_true(span) &&
+            span->magic == MIMIR_SPAN_MAGIC &&
+            span->state == MIMIR_STATE_LIVE &&
+            span->mapping_base == (const void *)span &&
+            target >= first &&
+            target < base + __atomic_load_n(
+                                &mimir_span_page_size,
+                                __ATOMIC_RELAXED)) {
+            mimir_z066_detected = 1;
+        }
 
         if ((for_free ? span_header_is_live_for_free(span)
                       : span_header_is_live(span)) &&
@@ -2935,6 +3650,17 @@ static struct mimir_span_header *find_span_mode_locked(
 
                 while (node != NULL) {
                     if (node == ptr) {
+#if MIMIR_DFREE_MEMBER_ON
+                        /* Z-070: a for-free walk meeting
+                         * the pointer on its own span's
+                         * free list has detected a double
+                         * free; label it for the entry
+                         * point's report (counted once
+                         * there, never here). */
+                        if (for_free) {
+                            mimir_z070_df_detected = 1;
+                        }
+#endif
                         return NULL; /* already freed */
                     }
                     /* The bound is j006_hi - 8: the whole
@@ -3195,6 +3921,12 @@ static void *small_alloc_locked(size_t size, int zero_user,
         span_free_node_valid(span, span->free_head)) {
         obj = span->free_head;
         span->free_head = *(void **)obj;
+#if MIMIR_DFREE_POISON_ON
+        /* Z-070: a reused block's poison verifies before
+         * publication (carved blocks never pass here). */
+        dfree_poison_verify(obj, class_size,
+                            MIMIR_DIAG_OP_MALLOC);
+#endif
 #ifdef MIMIR_DEBUG
         /* J-004: a reused slot's guards were allocator-owned
          * while the slot was free; verify before refilling. */
@@ -3299,7 +4031,11 @@ static void small_free_locked(void *ptr)
         tls_binned_count_locked(span) == 0 &&
         empty_spans_of_class_locked(span->class_index) >
             mimir_retention_bound) {
-        (void)span_release_locked(span);
+        /* Z-067: the retention course releases only on a
+         * proven count relation (INC-J006-06). */
+        if (span_live_audit_locked(span)) {
+            (void)span_release_locked(span);
+        }
     }
 #else
 #ifdef MIMIR_OOL_META
@@ -3314,6 +4050,10 @@ static void small_free_locked(void *ptr)
 #else
     *(void **)ptr = span->free_head;
     span->free_head = ptr;
+#endif
+#if MIMIR_DFREE_POISON_ON
+    /* Z-070: poison the freed extent past the link. */
+    dfree_poison_fill(ptr, span->class_size);
 #endif
     span->live_count -= 1;
     mimir_live_small_objects -= 1;
@@ -3355,7 +4095,14 @@ static void small_free_locked(void *ptr)
             mimir_retention_bound
 #endif
             ) {
-        (void)span_release_locked(span);
+        /* Z-067 (D-12): the retention course is a release
+         * path that trusts live_count == 0; the span is
+         * released only when the release audit proves its
+         * count relation (INC-J006-06). A refused span
+         * stays retained, tallied at the audit. */
+        if (span_live_audit_locked(span)) {
+            (void)span_release_locked(span);
+        }
     }
 #endif
 }
@@ -3419,7 +4166,7 @@ int mimir_core_debug_verify_all(void)
         }
         span = span->list_next;
     }
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return bad;
 }
 #endif /* MIMIR_DEBUG */
@@ -4066,7 +4813,7 @@ static void shard_flush_phase(void)
         return;
     }
     tls_flush_locked();
-    (void)shard_unlock_global_all();
+    (void)core_global_unlock();
 }
 
 /* Z-039: search the shard lists in ascending order for a
@@ -4095,7 +4842,7 @@ static struct mimir_span_header *shard_find_span_live(
             *out_shard = s;
             return span;
         }
-        (void)mimir_platform_shard_unlock(s);
+        (void)core_shard_unlock(s);
     }
     return NULL;
 }
@@ -4106,14 +4853,14 @@ static struct mimir_span_header *shard_find_span_live(
  * production build compiles, and vice versa). */
 static void core_central_unlock(size_t class_index)
 {
-    (void)mimir_platform_shard_unlock(
+    (void)core_shard_unlock(
         shard_of_class(class_index));
 }
 #else
 static void core_central_unlock(size_t class_index)
 {
     (void)class_index;
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
 }
 #endif /* MIMIR_LOCK_SHARD */
 /* ---- locked core helpers --------------------------------
@@ -4214,6 +4961,16 @@ static void *tls_take_one_locked(
                        span->carve_count * span->class_size);
         span->carve_count += 1;
     }
+#if MIMIR_DFREE_POISON_ON
+    /* Z-070: every block that enters a bin is poisoned
+     * here if it was not already (a block taken from the
+     * free list was filled at its free; a FRESH CARVE was
+     * never freed, so its poison is established now --
+     * without this, a carved block sitting in a bin
+     * would fail its handout verify on bytes no free
+     * ever wrote). */
+    dfree_poison_fill(obj, span->class_size);
+#endif
     *out_span = span;
     return obj;
 }
@@ -4298,7 +5055,12 @@ static void tls_retention_sweep_locked(
                 mimir_retention_bound
 #endif
                 ) {
-            (void)span_release_locked(span);
+            /* Z-067: the sweep is a release path trusting
+             * live_count == 0 like any other; release only
+             * on a proven count relation (INC-J006-06). */
+            if (span_live_audit_locked(span)) {
+                (void)span_release_locked(span);
+            }
         }
     }
 }
@@ -4419,6 +5181,9 @@ static void small_free_tally_locked(void *ptr)
     }
     *(void **)ptr = span->free_head;
     span->free_head = ptr;
+#if MIMIR_DFREE_POISON_ON
+    dfree_poison_fill(ptr, span->class_size);
+#endif
     tally_add(span, -1);
     __atomic_fetch_add(&mimir_audit_small_free, 1UL,
                        __ATOMIC_RELAXED);
@@ -4433,7 +5198,12 @@ static void small_free_tally_locked(void *ptr)
             mimir_retention_bound
 #endif
             ) {
-        (void)span_release_locked(span);
+        /* Z-067: the tally course's retention release
+         * trusts live_count == 0 too; release only on a
+         * proven count relation (INC-J006-06). */
+        if (span_live_audit_locked(span)) {
+            (void)span_release_locked(span);
+        }
     }
 }
 
@@ -4457,6 +5227,11 @@ static void *tls_take_locked(size_t size, int zero_user)
     }
     block = tls.bins[class_index]
                    [--tls.bin_len[class_index]];
+#if MIMIR_DFREE_POISON_ON
+    dfree_poison_verify(block,
+                        mimir_class_sizes[class_index],
+                        MIMIR_DIAG_OP_REALLOC);
+#endif
     {
         int was_settled =
             tls.bin_settled[class_index]
@@ -4523,6 +5298,11 @@ static void tls_retire_locked(
     tls.bin_settled[class_index][tls.bin_len[class_index]] =
         0;
     tls.bin_len[class_index] += 1;
+#if MIMIR_DFREE_POISON_ON
+    /* Z-070: a retired block enters the bin freed; it
+     * carries the same poison as a tls_free_local block. */
+    dfree_poison_fill(ptr, span->class_size);
+#endif
     span->live_count -= 1;
     mimir_live_small_objects -= 1;
     tally_add(span, 1);
@@ -4556,7 +5336,12 @@ static void tls_tss_destructor(void *value)
     returned = tls_drain_all_locked(0);
     tls_exit_drains_count += 1;
     tls_exit_drain_blocks_count += returned;
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
+    /* Z-067: a retention-sweep refusal during the exit
+     * drain is reported on the trim course, after the
+     * unlock, on the exiting thread (whose detection
+     * label this is). */
+    z067_release_report(MIMIR_DIAG_OP_TRIM);
 }
 
 /* The image destructor's TLS step: the calling (main)
@@ -4594,6 +5379,11 @@ static void *tls_alloc(size_t size, int zero_user,
         struct mimir_span_header *span = NULL;
         uint64_t owner;
         tls.hits += 1;
+#if MIMIR_DFREE_POISON_ON
+        /* Z-070: verify before the calloc memset below
+         * can erase the evidence. */
+        dfree_poison_verify(block, class_size, op);
+#endif
         if (zero_user) {
             memset(block, 0, class_size);
         }
@@ -4643,7 +5433,7 @@ static void *tls_alloc(size_t size, int zero_user,
                 mimir_stats_bytes_allocated +=
                     (uint64_t)class_size;
             }
-            (void)mimir_platform_global_unlock();
+            (void)core_global_unlock();
         }
         __atomic_fetch_add(&mimir_audit_small_alloc, 1UL,
                            __ATOMIC_RELAXED);
@@ -4730,6 +5520,33 @@ static void tls_free_local(void *ptr,
     size_t class_index = (size_t)span->class_index;
     int handed = tls_owner_is_handed(ptr);
     tls_ensure_init();
+#if MIMIR_DFREE_MEMBER_ON
+    /* Z-070: bin membership -- the double-free check
+     * this course never had. A pointer already in this
+     * thread's bin for its class is already freed;
+     * binning it again would hand the same block out
+     * twice. Refuse BEFORE any accounting moves: the
+     * block stays exactly as freed, no counter moves,
+     * the detection tallies and reports. The scan is
+     * bounded by MIMIR_TLS_BIN_CAPACITY compares
+     * against a thread-local array (no lock, no shared
+     * state). A block drained out of the bin to the
+     * central free list has lost its owner record with
+     * the drain, so a later second free of it routes
+     * to the central course and is refused by the
+     * J-006 walk there -- every residence is covered
+     * exactly once. */
+    {
+        size_t df_i;
+        for (df_i = 0; df_i < tls.bin_len[class_index];
+             df_i++) {
+            if (tls.bins[class_index][df_i] == ptr) {
+                dfree_note_double_free();
+                return;
+            }
+        }
+    }
+#endif
     if (handed) {
         /* A hit handout returning before its conversion:
          * the tally already counts the block and the live
@@ -4763,7 +5580,7 @@ static void tls_free_local(void *ptr,
         }
         tls_flush_locked();
         tls_drain_batch_locked(class_index);
-        (void)mimir_platform_global_unlock();
+        (void)core_global_unlock();
         tls.local_frees_to_core += 1;
     }
 #else /* MIMIR_LOCK_SHARD */
@@ -4781,7 +5598,7 @@ static void tls_free_local(void *ptr,
         mimir_shard_hint = shard_of_class(class_index);
         tls_flush_locked();
         tls_drain_batch_locked(class_index);
-        (void)mimir_platform_shard_unlock(
+        (void)core_shard_unlock(
             shard_of_class(class_index));
         tls.local_frees_to_core += 1;
     }
@@ -4800,7 +5617,7 @@ static void tls_free_local(void *ptr,
                 span->live_count -= 1;
                 mimir_live_small_objects -= 1;
                 tally_add(span, 1);
-                (void)mimir_platform_global_unlock();
+                (void)core_global_unlock();
             }
 #else /* MIMIR_LOCK_SHARD */
             } else {
@@ -4814,7 +5631,7 @@ static void tls_free_local(void *ptr,
                     span->live_count -= 1;
                     mimir_live_small_objects -= 1;
                     tally_add(span, 1);
-                    (void)mimir_platform_shard_unlock(
+                    (void)core_shard_unlock(
                         shard_of_class(class_index));
                 }
             }
@@ -4826,6 +5643,9 @@ static void tls_free_local(void *ptr,
                        [tls.bin_len[class_index]] =
             (uint8_t)settled_pend;
         tls.bin_len[class_index] += 1;
+#if MIMIR_DFREE_POISON_ON
+        dfree_poison_fill(ptr, span->class_size);
+#endif
     }
     tls.local_frees += 1;
     __atomic_fetch_add(&mimir_audit_small_free, 1UL,
@@ -4874,7 +5694,11 @@ void mimir_tls_cache_drain_thread(void)
     }
     tls_flush_locked();
     (void)tls_drain_all_locked(1);
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
+    /* Z-067: a sweep refusal during the drain is reported
+     * on the trim course (the sweep is a retention
+     * release); the tallies moved at the audit. */
+    z067_release_report(MIMIR_DIAG_OP_TRIM);
 }
 #endif /* !MIMIR_DEBUG */
 
@@ -4902,7 +5726,7 @@ int mimir_tune_set_retention_bound(size_t value)
     }
     tls_flush_locked(); /* Z-029 */
     mimir_retention_bound = value;
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return 0;
 }
 
@@ -4915,7 +5739,7 @@ size_t mimir_tune_get_retention_bound(void)
     }
     tls_flush_locked(); /* Z-029 */
     value = mimir_retention_bound;
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return value;
 }
 
@@ -4969,7 +5793,12 @@ static size_t trim_some_locked(size_t max_spans)
                     && debug_span_quarantine_count_locked(span) == 0
 #endif
                     /* Z-029: never a bin holder. */
-                    && tls_binned_count_locked(span) == 0) {
+                    && tls_binned_count_locked(span) == 0 &&
+                    /* Z-067: never a span whose live_count
+                     * the release audit cannot prove
+                     * (INC-J006-06); a corrupt candidate is
+                     * skipped and tallied at the audit. */
+                    span_live_audit_locked(span)) {
                     victim = span;
                 }
                 span = span->list_next;
@@ -5123,7 +5952,8 @@ size_t mimir_core_drain_retained(void)
      * a full release returns (I-002 S5.2 preamble). */
     released = trim_some_locked(SIZE_MAX);
     (void)pool_release_all_locked(); /* Z-048 trim trigger */
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
+    z067_release_report(MIMIR_DIAG_OP_DRAIN); /* Z-067 */
     return released;
 }
 
@@ -5178,7 +6008,8 @@ size_t mimir_core_trim_retained(void)
 #endif
     released = trim_some_locked(SIZE_MAX);
     (void)pool_release_all_locked(); /* Z-048 trim trigger */
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
+    z067_release_report(MIMIR_DIAG_OP_TRIM); /* Z-067 */
     return released;
 }
 
@@ -5197,7 +6028,8 @@ size_t mimir_core_trim_retained_some(size_t max_spans)
     (void)tls_drain_all_locked(1);
 #endif
     released = trim_some_locked(max_spans);
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
+    z067_release_report(MIMIR_DIAG_OP_TRIM); /* Z-067 */
     return released;
 }
 
@@ -5210,7 +6042,7 @@ size_t mimir_core_retained_spans(void)
     }
     tls_flush_locked(); /* Z-029 */
     retained_snapshot_locked(&spans, NULL);
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return spans;
 }
 
@@ -5223,7 +6055,7 @@ size_t mimir_core_retained_bytes(void)
     }
     tls_flush_locked(); /* Z-029 */
     retained_snapshot_locked(NULL, &bytes);
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return bytes;
 }
 
@@ -5237,7 +6069,7 @@ size_t mimir_core_mapped_bytes(void)
     tls_flush_locked(); /* Z-029 */
     mapped = mimir_live_bytes + mimir_live_span_bytes +
              mimir_pool_bytes; /* Z-048: pooled is still mapped */
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return mapped;
 }
 
@@ -5255,7 +6087,7 @@ size_t mimir_core_pool_count(void)
     }
     tls_flush_locked(); /* Z-029 */
     n = mimir_pool_count;
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return n;
 }
 
@@ -5267,7 +6099,7 @@ size_t mimir_core_pool_bytes(void)
     }
     tls_flush_locked(); /* Z-029 */
     n = mimir_pool_bytes;
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return n;
 }
 /* ---- Z-050 trim policy under pressure --------------------
@@ -5486,6 +6318,17 @@ int mimir_core_trim_policy_tick(struct mimir_trim_policy_report *report)
  * (INC-J002-02): the fields are the constant pair 0 / 0,
  * never a fabricated measure.
  */
+/* Z-064 (D-01): the tally's lock-free read (declared in
+ * mimir_core.h). One atomic load; takes no lock, so it
+ * stays usable in exactly the state D-01 feared -- after a
+ * genuinely failed unlock has wedged the mutex, where the
+ * locked snapshot can no longer be taken. */
+uint64_t mimir_core_unlock_failures(void)
+{
+    return __atomic_load_n(&mimir_stats_unlock_failures,
+                           __ATOMIC_RELAXED);
+}
+
 _Static_assert(MIMIR_STATS_CLASS_COUNT == MIMIR_SMALL_CLASS_COUNT,
                "stats class count must match the core class table (J-002)");
 
@@ -5519,6 +6362,8 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
     out->free_lock_failures = __atomic_load_n(
         &mimir_stats_free_lock_failures, __ATOMIC_RELAXED);
     out->cross_thread_frees = mimir_stats_cross_thread_frees;
+    out->unlock_failures = __atomic_load_n(
+        &mimir_stats_unlock_failures, __ATOMIC_RELAXED);
     out->lock_contention = 0;          /* ABSENT: INC-J002-02 */
     out->lock_contention_measured = 0; /* ABSENT: INC-J002-02 */
     out->live_mappings = (uint64_t)mimir_live_mappings;
@@ -5530,6 +6375,19 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
                                    mimir_live_span_bytes +
                                    mimir_pool_bytes);
     out->page_size_bytes = (uint64_t)page_size;
+    out->metadata_detections = __atomic_load_n(
+        &mimir_metadata_detections, __ATOMIC_RELAXED);
+    out->metadata_collateral_refusals = __atomic_load_n(
+        &mimir_metadata_collateral_refusals, __ATOMIC_RELAXED);
+    out->live_release_detections = __atomic_load_n(
+        &mimir_live_release_detections, __ATOMIC_RELAXED);
+    out->live_release_collateral_refusals = __atomic_load_n(
+        &mimir_live_release_collateral_refusals,
+        __ATOMIC_RELAXED);
+    out->double_free_detections = __atomic_load_n(
+        &mimir_dfree_detections, __ATOMIC_RELAXED);
+    out->poison_detections = __atomic_load_n(
+        &mimir_poison_detections, __ATOMIC_RELAXED);
     for (i = 0; i < MIMIR_SMALL_CLASS_COUNT; i++) {
         out->span_class_size[i] = (uint64_t)mimir_class_sizes[i];
     }
@@ -5563,7 +6421,7 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
 #ifdef MIMIR_LOCK_SHARD
     } }
 #endif
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return 0;
 }
 
@@ -5866,7 +6724,7 @@ int mimir_core_metadata_check(void)
         }
 #endif
     }
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     return violations;
 }
 
@@ -5977,7 +6835,7 @@ void *mimir_core_alloc(size_t size)
     if (result == NULL) {
         mimir_stats_note_failure(); /* J-002: Q-FAILED-OS */
     }
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     if (result == NULL) {
         /* J-007: emitted after unlock, from the cause the
          * failing construction path recorded. */
@@ -6060,13 +6918,167 @@ void *mimir_core_calloc(size_t nmemb, size_t size)
     if (result == NULL) {
         mimir_stats_note_failure(); /* J-002: Q-FAILED-OS */
     }
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
     if (result == NULL) {
         mimir_core_diag_report(MIMIR_DIAG_OP_CALLOC,
                                mimir_diag_last_cause,
                                (uint64_t)product);
     }
     return result;
+}
+
+/*
+ * Z-074 -- aligned allocation (Wave 9; roadmap Z-074,
+ * implementing the contract-first slice Z-073's surface:
+ * mimir_aligned_alloc and a posix_memalign-shaped entry,
+ * in docs/contracts.md style under the namespaced U-03
+ * by-analogy posture).
+ *
+ * Validity domain (this host's recorded rules, the V-03 /
+ * U-11 debt the Z-073 contract takes up): an alignment is
+ * VALID iff it is a non-zero power of two. The
+ * posix_memalign-shaped entry additionally requires the
+ * alignment to be a multiple of sizeof(void *), the POSIX
+ * rule. Validity is a property of the value alone: a valid
+ * alignment too large to satisfy is a FAILURE (NULL /
+ * ENOMEM), never an invalidity. The size need NOT be a
+ * multiple of the alignment (a recorded deviation from
+ * C11 aligned_alloc, in the glibc posture). Zero size is
+ * the family posture (U-09 unresolved): NULL from
+ * mimir_core_aligned_alloc; the posix shape is pinned
+ * by the Z-073 contract's interim posture to ENOMEM
+ * with *memptr unchanged (final closure is Z-078's).
+ *
+ * Routing (over the core's machinery, by measurement):
+ *   - alignment <= _Alignof(max_align_t) (16 on this
+ *     host): the ordinary dispatch. Every pointer this
+ *     allocator returns is aligned to the fundamental
+ *     alignment -- small objects sit at multiples of 16
+ *     from a 96-byte span offset with class sizes all
+ *     multiples of 16, and mapping user pointers are
+ *     page-aligned -- so the request is already served,
+ *     the class machinery included.
+ *   - 16 < alignment <= page size: the mapping path
+ *     (alloc_locked) at any size. Its user pointer is
+ *     page-aligned and a power-of-two alignment no larger
+ *     than the page divides the page size, so the pointer
+ *     is aligned as requested. The class machinery is
+ *     deliberately NOT used here: the banked Z-017 audit
+ *     measured it unable to promise these alignments
+ *     (the 64 B class returns every pointer at
+ *     ptr mod 64 == 32; the 48 B class splits 49.41%).
+ *     The price is recorded honestly: such a request pays
+ *     a whole mapping, exactly as a request above the
+ *     1024-byte cutoff already does.
+ *   - alignment > page size: alloc_aligned_locked, the
+ *     mapping construction with a computed usable_offset.
+ * Every aligned block is therefore a mapping-registry
+ * block whose user pointer is exactly mapping_base +
+ * usable_offset: mimir_core_free retires it through the
+ * untouched mapping course, and mimir_core_realloc treats
+ * it as any mapping block (same-size and shrink keep the
+ * pointer and hence its alignment as a construction fact;
+ * a grow move publishes through the ordinary dispatcher
+ * and makes NO alignment promise -- the contract states
+ * the default-alignment floor for realloc results).
+ *
+ * Failure behaviour: mimir_core_aligned_alloc fails with
+ * exactly NULL (the family channel; errno is not promised,
+ * U-10). mimir_core_posix_memalign returns 0 on success,
+ * EINVAL for a null memptr or an invalid alignment (with
+ * *memptr left unchanged in the alignment case; the null
+ * memptr case is POSIX-undefined and is DEFINED here as
+ * EINVAL, a recorded choice), and ENOMEM for a valid
+ * request that cannot be satisfied (with *memptr left
+ * unchanged). Validation precedence is fixed: memptr,
+ * then alignment, then the zero-size posture, then
+ * construction. The posix entry's return value IS its
+ * error channel (the V-06 model); it does not set errno.
+ */
+static int z074_alignment_valid(size_t alignment)
+{
+    return alignment != 0 && (alignment & (alignment - 1)) == 0;
+}
+
+void *mimir_core_aligned_alloc(size_t alignment, size_t size)
+{
+    void *result;
+
+    if (!z074_alignment_valid(alignment)) {
+        mimir_stats_note_failure();
+        mimir_core_diag_report(MIMIR_DIAG_OP_MALLOC,
+                               MIMIR_DIAG_CAUSE_ARITHMETIC,
+                               (uint64_t)alignment);
+        return NULL;
+    }
+    if (size == 0) {
+        mimir_stats_note_posture();
+        return NULL;
+    }
+    if (alignment <= _Alignof(max_align_t)) {
+        return mimir_core_alloc(size);
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        mimir_stats_note_failure();
+        mimir_core_diag_report(MIMIR_DIAG_OP_MALLOC,
+                               MIMIR_DIAG_CAUSE_LOCK,
+                               (uint64_t)size);
+        return NULL;
+    }
+    mimir_diag_last_cause = MIMIR_DIAG_CAUSE_INTERNAL;
+    tls_flush_locked();
+    {
+        size_t page_size = 0;
+        if (mimir_platform_page_size(&page_size) !=
+                MIMIR_PLATFORM_OK ||
+            page_size == 0) {
+            mimir_diag_last_cause = MIMIR_DIAG_CAUSE_PAGESIZE;
+            result = NULL;
+        } else if (alignment <= page_size) {
+            result = alloc_locked(size, 0, NULL);
+        } else {
+            result = alloc_aligned_locked(alignment, size);
+        }
+    }
+    if (result == NULL) {
+        mimir_stats_note_failure();
+    }
+    (void)core_global_unlock();
+    if (result == NULL) {
+        mimir_core_diag_report(MIMIR_DIAG_OP_MALLOC,
+                               mimir_diag_last_cause,
+                               (uint64_t)size);
+    }
+    return result;
+}
+
+int mimir_core_posix_memalign(void **memptr, size_t alignment,
+                              size_t size)
+{
+    void *result;
+
+    if (memptr == NULL) {
+        return EINVAL;
+    }
+    if (!z074_alignment_valid(alignment) ||
+        alignment % sizeof(void *) != 0) {
+        return EINVAL;
+    }
+    if (size == 0) {
+        /* Z-073 interim posture (contract P3, pinned
+         * until Z-078 closes U-09): a zero-size
+         * posix-shaped request is ENOMEM with *memptr
+         * left unchanged -- NOT the 0/NULL outcome an
+         * earlier draft of this slice used; reconciled
+         * to the landed Z-073 contract before banking. */
+        return ENOMEM;
+    }
+    result = mimir_core_aligned_alloc(alignment, size);
+    if (result == NULL) {
+        return ENOMEM;
+    }
+    *memptr = result;
+    return 0;
 }
 
 /*
@@ -6323,12 +7335,12 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
         old_size = desc->requested_size;
 
         if (new_size == old_size) {
-            (void)mimir_platform_global_unlock();
+            (void)core_global_unlock();
             return ptr;
         }
         if (new_size < old_size) {
             desc->requested_size = new_size;
-            (void)mimir_platform_global_unlock();
+            (void)core_global_unlock();
             return ptr;
         }
 
@@ -6342,7 +7354,7 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
         {
             void *grown = grow_mremap_locked(desc, ptr, new_size);
             if (grown != NULL) {
-                (void)mimir_platform_global_unlock();
+                (void)core_global_unlock();
                 return grown;
             }
         }
@@ -6355,7 +7367,7 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
         if (new_ptr == NULL) {
             int cause = mimir_diag_last_cause; /* J-007 */
             mimir_stats_note_failure(); /* J-002 */
-            (void)mimir_platform_global_unlock();
+            (void)core_global_unlock();
             mimir_core_diag_report(MIMIR_DIAG_OP_REALLOC,
                                    cause, (uint64_t)new_size);
             return NULL;
@@ -6365,15 +7377,22 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
         if (!retire_locked(desc)) {
             mimir_stats_note_failure(); /* J-002: release failure */
             retire_any_locked(new_ptr, new_desc);
-            (void)mimir_platform_global_unlock();
+            (void)core_global_unlock();
             /* J-007: the transfer step's L6 release failed:
-             * cause class backing (an OS release refusal). */
+             * cause class backing (an OS release refusal) --
+             * or, Z-066, the length audit refused the
+             * retirement on detected corruption: cause
+             * class metadata, and the label is consumed
+             * here so no later free can inherit it. */
             mimir_core_diag_report(MIMIR_DIAG_OP_REALLOC,
-                                   MIMIR_DIAG_CAUSE_BACKING,
+                                   mimir_z066_detected
+                                       ? MIMIR_DIAG_CAUSE_METADATA
+                                       : MIMIR_DIAG_CAUSE_BACKING,
                                    (uint64_t)new_size);
+            mimir_z066_detected = 0;
             return NULL;
         }
-        (void)mimir_platform_global_unlock();
+        (void)core_global_unlock();
         return new_ptr;
     }
 
@@ -6411,7 +7430,7 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
             /* Not a defined realloc (B-008 S4, invalid ptr):
              * nothing allocated, unmapped, unlinked or
              * counted on suspicion; NULL, no promise. */
-            (void)mimir_platform_global_unlock();
+            (void)core_global_unlock();
             return NULL;
         }
         span_class = span->class_size;
@@ -6424,7 +7443,7 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
         mimir_dbg_check_or_abort(ptr, span_class, "realloc");
 #endif
         if (new_size <= span_class) {
-            (void)mimir_platform_global_unlock();
+            (void)core_global_unlock();
             return ptr;
         }
 
@@ -6456,7 +7475,7 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
         if (new_ptr == NULL) {
             int cause = mimir_diag_last_cause; /* J-007 */
             mimir_stats_note_failure(); /* J-002 */
-            (void)mimir_platform_global_unlock();
+            (void)core_global_unlock();
             mimir_core_diag_report(MIMIR_DIAG_OP_REALLOC,
                                    cause, (uint64_t)new_size);
             return NULL;
@@ -6483,7 +7502,7 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
 #else
         small_free_locked(ptr);
 #endif
-        (void)mimir_platform_global_unlock();
+        (void)core_global_unlock();
         return new_ptr;
     }
 }
@@ -6500,6 +7519,16 @@ void mimir_core_free(void *ptr)
     if (ptr == NULL) {
         return;
     }
+    /* Z-066: the detection label is per-call; a stale label
+     * left by a realloc course on this thread must never be
+     * reported as this call's detection. */
+    mimir_z066_detected = 0;
+    /* Z-067: the detection label is per-call; a stale label
+     * left by another course on this thread must never be
+     * reported as this call's detection (the Z-066
+     * discipline). */
+    mimir_z067_detected = 0;
+    mimir_z070_df_detected = 0; /* Z-070: same discipline */
 
 #ifndef MIMIR_DEBUG
     /* Z-029: the owner record routes the free first: the
@@ -6514,6 +7543,7 @@ void mimir_core_free(void *ptr)
         if (tls_owner_get(ptr, &ob, &ospan) && ospan != NULL) {
             if (ob == tls_self_bits()) {
                 tls_free_local(ptr, ospan);
+                z067_release_report(MIMIR_DIAG_OP_FREE);
                 return;
             }
 #ifndef MIMIR_LOCK_SHARD
@@ -6527,11 +7557,12 @@ void mimir_core_free(void *ptr)
                         small_free_locked(ptr);
                     }
                     tls_owner_clear(ptr);
-                    (void)mimir_platform_global_unlock();
+                    (void)core_global_unlock();
+                    z067_release_report(MIMIR_DIAG_OP_FREE);
                     tls.remote_frees_out += 1;
                     return;
                 }
-                (void)mimir_platform_global_unlock();
+                (void)core_global_unlock();
             } else {
                 /* Z-065 (D-02): the F-07 posture is kept
                  * (the block stays LIVE) and the course
@@ -6563,7 +7594,8 @@ void mimir_core_free(void *ptr)
                         small_free_locked(ptr);
                     }
                     tls_owner_clear(ptr);
-                    (void)mimir_platform_shard_unlock(fshard);
+                    (void)core_shard_unlock(fshard);
+                    z067_release_report(MIMIR_DIAG_OP_FREE);
                     tls.remote_frees_out += 1;
                     return;
                 }
@@ -6627,7 +7659,12 @@ void mimir_core_free(void *ptr)
             tls.remote_frees_out += 1;
 #endif
         }
-        (void)mimir_platform_global_unlock();
+        (void)core_global_unlock();
+        /* Z-066: a central free refused on a length-corrupt
+         * span reports here (tallied once, diag emitted). */
+        z066_free_report(1);
+        z067_release_report(MIMIR_DIAG_OP_FREE);
+        z070_df_report(); /* Z-070 */
         return;
 #else /* MIMIR_LOCK_SHARD */
         {
@@ -6644,7 +7681,11 @@ void mimir_core_free(void *ptr)
                 }
             }
         }
-        (void)mimir_platform_global_unlock();
+        (void)core_global_unlock();
+        /* Z-066: as the non-shard branch above. */
+        z066_free_report(1);
+        z067_release_report(MIMIR_DIAG_OP_FREE);
+        z070_df_report(); /* Z-070 */
         return;
 #endif /* MIMIR_LOCK_SHARD */
     }
@@ -6677,7 +7718,12 @@ void mimir_core_free(void *ptr)
         }
     }
     if (!retire_locked(desc)) {
-        (void)mimir_platform_global_unlock();
+        (void)core_global_unlock();
+        /* Z-066: a Z-066 audit refusal reports through the
+         * diag channel (cause metadata); an ordinary F-06
+         * release failure set no label and reports nothing,
+         * exactly as before. */
+        z066_free_report(0);
         return;
     }
 
@@ -6686,5 +7732,5 @@ void mimir_core_free(void *ptr)
      * (Invariant 2). ptr and every pointer into the former
      * mapping are dangling; later use is use-after-free UB
      * and a second free is double-free UB (S11.2 step 9). */
-    (void)mimir_platform_global_unlock();
+    (void)core_global_unlock();
 }
