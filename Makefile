@@ -1492,6 +1492,22 @@ test-j006: $(BUILD)/test_j006
 
 .PHONY: test-j006
 
+# Z-066: INC-J006-02 consistent-length detection evidence
+# (tests/core/test_z066_length.c), built against the
+# internal stats / diag / integrity surfaces (shape (b)
+# headers under tests/core/). Standalone target
+# `make test-z066`; NOT part of `make test`.
+
+$(BUILD)/test_z066_length.o: tests/core/test_z066_length.c include/mimir_alloc.h tests/core/mimir_stats_j002.h tests/core/mimir_diag_j007.h tests/core/mimir_integrity_j006.h | $(BUILD)
+	$(CC) $(CFLAGS) -Itests/core -c tests/core/test_z066_length.c -o $@
+
+$(BUILD)/test_z066_length: $(LIBOBJS) $(BUILD)/test_z066_length.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_z066_length.o -o $@
+
+test-z066: $(BUILD)/test_z066_length
+	./$(BUILD)/test_z066_length
+
+.PHONY: test-z066
 # Z-067: INC-J006-06 live_count release-path detection
 # evidence (tests/core/test_z067_livecount.c), built
 # against the internal stats / diag / integrity / drain /
@@ -1825,3 +1841,76 @@ test-z060: $(BUILD)/probe_z060
 	./$(BUILD)/probe_z060 madv
 
 .PHONY: test-z060
+
+# ------------------------------------------------------------------
+# Z-064: lock-failure observability (D-01) evidence test -
+# tests/core/test_z064_unlock.c drives the Z-064 unlock
+# tally through the test-only unlock shim
+# (tests/core/mimir_unlock_shim_z064.c, the I-004 --wrap
+# heritage extended to mimir_platform_global_unlock):
+# control leg (no injection, tally stays 0), report leg
+# (the real unlock is performed, a failure status is
+# reported to the core; the tally moves and the process
+# stays unwedged), and a true-failure leg in a forked
+# child (the real unlock is NOT performed; the tally
+# still moves and is read back through the lock-free
+# getter). Standalone via make test-z064; NOT part of
+# make test. Recorded run:
+# tests/perf/recorded_run_z13_z064.txt.
+# ------------------------------------------------------------------
+$(BUILD)/mimir_unlock_shim_z064.o: tests/core/mimir_unlock_shim_z064.c tests/core/mimir_unlock_shim_z064.h src/platform/mimir_platform.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/core/mimir_unlock_shim_z064.c -o $@
+
+$(BUILD)/test_z064_unlock.o: tests/core/test_z064_unlock.c include/mimir_alloc.h tests/core/mimir_unlock_shim_z064.h tests/core/mimir_stats_j002.h src/core/mimir_core.h | $(BUILD)
+	$(CC) $(CFLAGS) -Itests/core -c tests/core/test_z064_unlock.c -o $@
+
+# The platform object for this test is built -fno-lto: the
+# production -flto build inlines the one-line L6 unlock
+# wrapper into the core, leaving no call for --wrap to
+# interpose on (proven in the slice build: shim attempts
+# stayed 0 under the plain LIBOBJS link). The core object
+# under test remains the production -flto object; only the
+# leaf platform object is compiled without LTO, from the
+# same source at the same -O2.
+$(BUILD)/mimir_platform_z064.o: src/platform/mimir_platform.c src/platform/mimir_platform.h | $(BUILD)
+	$(CC) $(CFLAGS) -fno-lto -c src/platform/mimir_platform.c -o $@
+
+$(BUILD)/test_z064_unlock: $(filter-out $(BUILD)/mimir_platform.o,$(LIBOBJS)) $(BUILD)/mimir_platform_z064.o $(BUILD)/mimir_unlock_shim_z064.o $(BUILD)/test_z064_unlock.o
+	$(CC) $(CFLAGS) $(filter-out $(BUILD)/mimir_platform.o,$(LIBOBJS)) $(BUILD)/mimir_platform_z064.o $(BUILD)/mimir_unlock_shim_z064.o $(BUILD)/test_z064_unlock.o -Wl,--wrap=mimir_platform_global_unlock -o $@
+
+test-z064: $(BUILD)/test_z064_unlock
+	./$(BUILD)/test_z064_unlock
+
+.PHONY: test-z064
+# Z-065 silent courses made distinguishable (D-02) contract
+# suite (tests/core/test_z065_silent.c), built against the
+# production LIBOBJS plus the I-004 fault-injection shim
+# (tests/core/mimir_fault_shim_i004.c, --wrap on the four L6
+# entries; only the lock channel is armed by this suite).
+# Standalone via make test-z065; NOT part of make test
+# (standing gate counts untouched). Recorded run:
+# tests/perf/recorded_run_z13_z065.txt.
+# The platform object for this test is built -fno-lto: the
+# production -flto build can inline the one-line L6 lock
+# wrapper into the core, leaving no call for --wrap to
+# interpose on (the Z-064 build fact). The core object under
+# test remains the production -flto object; only the leaf
+# platform object is compiled without LTO, from the same
+# source at the same -O2.
+# ------------------------------------------------------------------
+$(BUILD)/mimir_fault_shim_i004_z065.o: tests/core/mimir_fault_shim_i004.c tests/core/mimir_fault_i004.h src/platform/mimir_platform.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/core/mimir_fault_shim_i004.c -o $@
+
+$(BUILD)/mimir_platform_z065.o: src/platform/mimir_platform.c src/platform/mimir_platform.h | $(BUILD)
+	$(CC) $(CFLAGS) -fno-lto -c src/platform/mimir_platform.c -o $@
+
+$(BUILD)/test_z065_silent.o: tests/core/test_z065_silent.c include/mimir_alloc.h tests/core/mimir_fault_i004.h tests/core/mimir_stats_j002.h tests/core/mimir_trim_i003.h tests/core/mimir_drain_h001.h src/core/mimir_core.h | $(BUILD)
+	$(CC) $(CFLAGS) -Itests/core -c tests/core/test_z065_silent.c -o $@
+
+$(BUILD)/test_z065_silent: $(filter-out $(BUILD)/mimir_platform.o,$(LIBOBJS)) $(BUILD)/mimir_platform_z065.o $(BUILD)/mimir_fault_shim_i004_z065.o $(BUILD)/test_z065_silent.o
+	$(CC) $(CFLAGS) $(filter-out $(BUILD)/mimir_platform.o,$(LIBOBJS)) $(BUILD)/mimir_platform_z065.o $(BUILD)/mimir_fault_shim_i004_z065.o $(BUILD)/test_z065_silent.o -Wl,--wrap=mimir_platform_map_acquire -Wl,--wrap=mimir_platform_map_release -Wl,--wrap=mimir_platform_global_lock -Wl,--wrap=mimir_platform_page_size -o $@
+
+test-z065: $(BUILD)/test_z065_silent
+	./$(BUILD)/test_z065_silent
+
+.PHONY: test-z065
