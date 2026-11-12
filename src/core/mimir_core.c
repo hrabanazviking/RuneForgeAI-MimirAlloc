@@ -432,7 +432,15 @@ _Static_assert(sizeof(thrd_t) <= 4096 - 96,
  */
 static struct mimir_descriptor *mimir_registry_head; /* NULL: empty */
 static size_t mimir_live_mappings;                   /* 0 at start  */
+#ifdef MIMIR_LOCK_SHARD
+static _Atomic size_t mimir_live_bytes;              /* 0 at start  */
+#else
+#ifdef MIMIR_LOCK_SHARD
+static _Atomic size_t mimir_live_bytes;              /* 0 at start  */
+#else
 static size_t mimir_live_bytes;                      /* 0 at start  */
+#endif
+#endif
 
 /*
  * E-005 audit counters (docs/PHASE_5_AUDIT_HOOK_E005.md;
@@ -475,12 +483,18 @@ unsigned long mimir_audit_mapping_retired;
  * snapshot reads them with __atomic_load_n under the lock.
  * Counters drive no allocation decision (Invariant 8).
  */
+#ifdef MIMIR_LOCK_SHARD
+static _Atomic uint64_t mimir_stats_bytes_requested;
+static _Atomic uint64_t mimir_stats_bytes_allocated;
+static _Atomic uint64_t mimir_stats_bytes_released;
+#else
 static uint64_t mimir_stats_bytes_requested;
 static uint64_t mimir_stats_bytes_allocated;
 static uint64_t mimir_stats_bytes_released;
+#endif
 static uint64_t mimir_stats_peak_mapped;
-static uint64_t mimir_stats_alloc_failures;
-static uint64_t mimir_stats_alloc_posture_nulls;
+_Alignas(64) static uint64_t mimir_stats_alloc_failures; /* Z-040: own 64 B line - pre-lock atomic (Z-016 rule) */
+_Alignas(64) static uint64_t mimir_stats_alloc_posture_nulls; /* Z-040: own 64 B line - pre-lock atomic (Z-016 rule) */
 static uint64_t mimir_stats_cross_thread_frees;
 
 static void mimir_stats_peak_update_locked(void);
@@ -516,7 +530,15 @@ static const char *const mimir_diag_cause_names[] = {
     "none", "backing", "arithmetic", "lock", "page-size",
     "internal"
 };
+#ifdef MIMIR_LOCK_SHARD
+static _Thread_local int mimir_diag_last_cause;
+#else
+#ifdef MIMIR_LOCK_SHARD
+static _Thread_local int mimir_diag_last_cause;
+#else
 static int mimir_diag_last_cause;
+#endif
+#endif
 static int mimir_diag_guard; /* 0 idle, 1 reporting */
 static uint64_t mimir_diag_emitted_count;
 static uint64_t mimir_diag_suppressed_count;
@@ -1203,22 +1225,209 @@ static void mimir_dbg_check_or_abort(const void *obj,
 }
 #endif /* MIMIR_DEBUG */
 
+/*
+ * Z-039 geometry B -- lock-sharding of the central core
+ * (MIMIRALLOC_Z13_ROADMAP.md Wave 5, slice Z-039 follow-up;
+ * decision D-008 in docs/DECISION_LEDGER.md). Everything in
+ * this section exists ONLY under MIMIR_LOCK_SHARD. A
+ * production build never defines it: no code, no data, no
+ * symbol, no cost (proof in
+ * tests/perf/recorded_run_z13_z039_followup.txt, the
+ * Z-019/Z-034/Z-037 zero-cost pattern). Combination refusals
+ * (below): MIMIR_DEBUG (the debug layout owns its own
+ * serving paths and bypasses the TLS cache this geometry
+ * shards around), MIMIR_ARENA_CCD (two partition geometries
+ * at once are future work, exactly as Z-037 recorded for
+ * its own combinations), MIMIR_OOL_META (the trial's free
+ * path is its own), MIMIR_LOCK_HIST (the histograms
+ * instrument the ONE lock; a sharded instrument is future
+ * work).
+ *
+ * Design (the Z-039 recorded run's paper geometry B,
+ * applied by decision rule R2 to Z-038's banked ladder):
+ * the singleton core keeps ONE set of registries, but the
+ * span registry is split into one list per shard and the
+ * one global lock is joined by K = 4 shard locks keyed by
+ * size class: shard 0 = class 16 B, shard 1 = class 32 B,
+ * shard 2 = classes 48 B + 64 B, shard 3 = classes
+ * 80 B..1024 B (the hot small classes each own a shard;
+ * the cold classes share). A class's spans, its active
+ * hint, its TLS tally table and its free lists are guarded
+ * by that class's shard ONLY. The mapping registry keeps
+ * the global lock. FIXED LOCK ORDER, audited in L6: shards
+ * in ascending index, the global lock LAST -- never the
+ * reverse, never a shard while a higher shard is held.
+ * Operations that genuinely span shards (the caller's TLS
+ * pending/handed flush, realloc, the large path, stats /
+ * metadata / drain / trim snapshots) acquire ALL shards
+ * ascending and then the global lock: in this build the
+ * existing entry points' global-lock calls resolve to
+ * exactly that acquisition (shard_lock_global_all below),
+ * so the banked global sections stay correct by superset,
+ * and the two-class rule of the paper design is honoured
+ * by the same ascending order. The paths the ladder
+ * measures take exactly one shard: a TLS refill/drain
+ * batch for one class, a central small alloc/free for one
+ * class, and a cross-thread free (which searches the shard
+ * lists in ascending order and keeps only the found
+ * span's shard). Shared counters that shard-held sections
+ * update (live spans/bytes/objects, the J-002 byte totals)
+ * are _Atomic in this build; the peak sampler is a CAS
+ * max. mimir_shard_hint is the serving thread's current
+ * shard, a _Thread_local scratch set by every serving
+ * helper before it touches the registry macro below --
+ * under sharding there is no single lock to serialise a
+ * shared hint, so the hint is per-thread by construction.
+ */
+#ifdef MIMIR_LOCK_SHARD
+#if defined(MIMIR_DEBUG) || defined(MIMIR_ARENA_CCD) || \
+    defined(MIMIR_OOL_META) || defined(MIMIR_LOCK_HIST)
+#error "MIMIR_LOCK_SHARD is not defined in combination with MIMIR_DEBUG, MIMIR_ARENA_CCD, MIMIR_OOL_META or MIMIR_LOCK_HIST (Z-039 follow-up)"
+#endif
+_Static_assert(MIMIR_SHARD_COUNT == MIMIR_PLATFORM_SHARD_COUNT,
+               "core and platform shard counts must agree (Z-039)");
+
+static _Thread_local size_t mimir_shard_hint;
+
+static size_t shard_of_class(size_t class_index)
+{
+    if (class_index < 2) {
+        return class_index; /* 16 B -> 0, 32 B -> 1 */
+    }
+    if (class_index < 4) {
+        return 2; /* 48 B, 64 B */
+    }
+    return 3; /* 80 B..1024 B */
+}
+
+size_t mimir_shard_of_class(size_t class_index)
+{
+    return shard_of_class(class_index);
+}
+
+int mimir_shard_snapshot(struct mimir_shard_snapshot *out)
+{
+    size_t s;
+
+    if (out == NULL) {
+        return -1;
+    }
+    for (s = 0; s < MIMIR_SHARD_COUNT; s++) {
+        out->acquisitions[s] =
+            mimir_platform_shard_acquisitions(s);
+    }
+    out->order_violations =
+        mimir_platform_shard_order_violations();
+    return 0;
+}
+
+static int shard_lock_all(void)
+{
+    size_t s;
+
+    for (s = 0; s < MIMIR_SHARD_COUNT; s++) {
+        if (mimir_platform_shard_lock(s) != MIMIR_PLATFORM_OK) {
+            while (s > 0) {
+                s--;
+                (void)mimir_platform_shard_unlock(s);
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void shard_unlock_all(void)
+{
+    size_t s = MIMIR_SHARD_COUNT;
+
+    while (s > 0) {
+        s--;
+        (void)mimir_platform_shard_unlock(s);
+    }
+}
+
+/* The all-shards-then-global acquisition: what every
+ * banked global-lock call site means in this build. The
+ * two helpers are defined BEFORE the macro pair below so
+ * their bodies still name the real L6 primitives. */
+static int shard_lock_global_all(void)
+{
+    if (shard_lock_all() != 0) {
+        return MIMIR_PLATFORM_ERR_LOCK;
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        shard_unlock_all();
+        return MIMIR_PLATFORM_ERR_LOCK;
+    }
+    return MIMIR_PLATFORM_OK;
+}
+
+static int shard_unlock_global_all(void)
+{
+    int rc = mimir_platform_global_unlock();
+
+    shard_unlock_all();
+    return rc;
+}
+
+#define mimir_platform_global_lock shard_lock_global_all
+#define mimir_platform_global_unlock shard_unlock_global_all
+#endif /* MIMIR_LOCK_SHARD */
+
 /* Span registry anchors and counters: fixed static storage
  * below L1, exactly as the mapping registry's are (B-006
  * S7.2 / S8.1). A span header is on this list if and only
  * if its state is LIVE. mimir_class_active is a per-class
  * hint for the span to try first; correctness never rests
  * on it -- the registry walk is authoritative. */
+#ifndef MIMIR_LOCK_SHARD
 static struct mimir_span_header *mimir_span_head; /* NULL: empty */
+#else
+/* Z-039: one span list per shard; every pre-Z-039 use of
+ * mimir_span_head resolves through this macro to the list
+ * of the shard named by the serving thread's hint, which
+ * the serving helpers set before touching the registry. */
+static struct mimir_span_header
+    *mimir_shard_span_head[MIMIR_SHARD_COUNT];
+#define mimir_span_head (mimir_shard_span_head[mimir_shard_hint])
+#endif
+#ifndef MIMIR_ARENA_CCD
 static struct mimir_span_header *mimir_class_active[MIMIR_SMALL_CLASS_COUNT];
+#else
+/* Z-037: the active-span hint is per arena (see the arena
+ * section below, beside span_release_locked). Every
+ * pre-Z-037 use of mimir_class_active[class] resolves
+ * through this macro to the slot of the arena named by
+ * the lock-held scratch mimir_arena_hint, which the
+ * serving entry points set before touching the hint.
+ * span_release_locked overrides the hint with the span's
+ * owner arena around its own active-slot writes. */
+static struct mimir_span_header
+    *mimir_arena_active[MIMIR_ARENA_COUNT][MIMIR_SMALL_CLASS_COUNT];
+static size_t mimir_arena_hint;
+#define mimir_class_active (mimir_arena_active[mimir_arena_hint])
+#endif
+#ifdef MIMIR_LOCK_SHARD
+static _Atomic size_t mimir_live_spans;
+static _Atomic size_t mimir_live_span_bytes;
+static _Atomic size_t mimir_live_small_objects;
+#else
+#ifdef MIMIR_LOCK_SHARD
+static _Atomic size_t mimir_live_spans;
+static _Atomic size_t mimir_live_span_bytes;
+static _Atomic size_t mimir_live_small_objects;
+#else
 static size_t mimir_live_spans;
 static size_t mimir_live_span_bytes;
 static size_t mimir_live_small_objects;
+#endif
+#endif
 
 unsigned long mimir_audit_span_published;
 unsigned long mimir_audit_span_retired;
-unsigned long mimir_audit_small_alloc;
-unsigned long mimir_audit_small_free;
+_Alignas(64) unsigned long mimir_audit_small_alloc; /* Z-040: own 64 B line - lock-free on the TLS hit path */
+_Alignas(64) unsigned long mimir_audit_small_free; /* Z-040: own 64 B line - lock-free on the free-to-bin path */
 
 /* Smallest class index whose class size is >= size.
  * Caller guarantees 1 <= size <= MIMIR_SMALL_CUTOFF, so the
@@ -1609,12 +1818,32 @@ static int span_free_node_valid(const struct mimir_span_header *span,
  * the exact high-water mark (I-002 Q-PEAKMAPPED). */
 static void mimir_stats_peak_update_locked(void)
 {
+#ifdef MIMIR_LOCK_SHARD
+    /* Z-039: the sampler runs under whichever shard (or the
+     * global set) published; the two totals are atomic and
+     * the high-water moves by CAS, so concurrent publishers
+     * on different shards cannot lose a peak. The value is
+     * still only ever sampled at the two publication points. */
+    uint64_t mapped =
+        (uint64_t)(__atomic_load_n(&mimir_live_bytes,
+                                   __ATOMIC_RELAXED) +
+                   __atomic_load_n(&mimir_live_span_bytes,
+                                   __ATOMIC_RELAXED));
+    uint64_t cur = __atomic_load_n(&mimir_stats_peak_mapped,
+                                   __ATOMIC_RELAXED);
+    while (mapped > cur &&
+           !__atomic_compare_exchange_n(
+               &mimir_stats_peak_mapped, &cur, mapped, 0,
+               __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+#else
     uint64_t mapped =
         (uint64_t)(mimir_live_bytes + mimir_live_span_bytes);
 
     if (mapped > mimir_stats_peak_mapped) {
         mimir_stats_peak_mapped = mapped;
     }
+#endif
 }
 
 /*
@@ -1628,8 +1857,18 @@ static void mimir_stats_peak_update_locked(void)
  * locked section. On any failure nothing is published and
  * the registry and counters are unchanged (G-002 C-7).
  */
+#ifdef MIMIR_ARENA_CCD
+/* Z-037 forward declaration: the arena section proper
+ * sits below, beside span_release_locked; span creation
+ * registers ownership from here. */
+static int arena_register(struct mimir_span_header *span,
+                          size_t arena);
+#endif
 static struct mimir_span_header *span_acquire_locked(size_t class_index)
 {
+#ifdef MIMIR_LOCK_SHARD
+    mimir_shard_hint = shard_of_class(class_index);
+#endif
     size_t page_size;
     void *base = NULL;
     size_t mapping_length = 0;
@@ -1699,6 +1938,16 @@ static struct mimir_span_header *span_acquire_locked(size_t class_index)
     }
 #endif
 
+#ifdef MIMIR_ARENA_CCD
+    /* Z-037: the new span is owned by the acquiring
+     * thread's arena (the hint the serving entry point
+     * set). Registration failure publishes nothing,
+     * exactly like a backing failure above. */
+    if (!arena_register(span, mimir_arena_hint)) {
+        (void)mimir_platform_map_release(base, mapping_length);
+        return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_BACKING);
+    }
+#endif
     span_registry_insert(span);
     mimir_live_spans += 1;
     mimir_live_span_bytes += mapping_length;
@@ -1708,6 +1957,242 @@ static struct mimir_span_header *span_acquire_locked(size_t class_index)
     mimir_class_active[class_index] = span;
     return span;
 }
+
+/*
+ * Z-037 per-CCD arena prototype (MIMIRALLOC_Z13_ROADMAP.md
+ * Wave 5, slice Z-037 "Arena prototype behind a flag").
+ * Everything in this section exists ONLY under
+ * MIMIR_ARENA_CCD. A production build never defines it: no
+ * code, no data, no symbol, no cost (proof in
+ * tests/perf/recorded_run_z13_z037.txt, the Z-019/Z-034
+ * zero-cost pattern). MIMIR_DEBUG and MIMIR_OOL_META builds
+ * are refused: the debug layout and the OOL trial own their
+ * own serving paths and the prototype does not re-derive
+ * them (combinations are future work, recorded in the
+ * slice's CAMPAIGN_STATE entry).
+ *
+ * Design: TWO arenas, one per CCD, per the Z-012 constants
+ * of record (tests/perf/recorded_run_z012.txt;
+ * docs/Z13_DESIGN_CONSTANTS.md S4): CCD0 = logical CPUs
+ * 0-7 and their SMT siblings 16-23; CCD1 = logical 8-15
+ * and siblings 24-31; cross-CCD shared-line transfer
+ * 103 ns vs 32.5 ns intra-CCD (penalty 3.2x), so a span is
+ * served ONLY to threads running on its owner CCD. A
+ * span's owner arena is fixed at span creation (the
+ * acquiring thread's arena) and recorded in the side table
+ * below -- the span header stays exactly 96 bytes, object
+ * offsets and capacities are unchanged. Serving (the
+ * small_alloc_locked road and the Z-029 TLS refill road
+ * through tls_take_one_locked, i.e. the Wave-4 cache
+ * machinery shares this partition unchanged) selects the
+ * caller's arena from its CURRENT cpu at each central
+ * transaction; blocks already in a thread's TLS bins stay
+ * valid across a migration, and every free routes by the
+ * block's span (never by the freeing thread's arena), so
+ * cross-CCD and cross-thread frees are exactly as correct
+ * as on the banked core. The one global lock is unchanged:
+ * this prototype partitions span OWNERSHIP and SELECTION,
+ * not locking -- the lock question is Z-039's road, and
+ * Z-038 owns the ladder that judges whether the partition
+ * pays. Retention is per arena: an arena's empty spans of
+ * a class are bounded by the G-007 bound SPLIT across
+ * the arenas (per-arena bound = bound / 2, Dossier S4.2
+ * C5: split, not duplicated), so the retained-bytes
+ * total never exceeds the banked global bound.
+ */
+#ifdef MIMIR_ARENA_CCD
+#ifdef MIMIR_DEBUG
+#error "MIMIR_ARENA_CCD prototype is not defined for MIMIR_DEBUG builds (Z-037)"
+#endif
+#ifdef MIMIR_OOL_META
+#error "MIMIR_ARENA_CCD prototype is not defined with MIMIR_OOL_META (Z-037)"
+#endif
+
+/* Owner-table slots: 65536 x 16 B = 1 MiB of BSS in
+ * flag-on builds only. Live spans are demand-unbounded
+ * in principle; at table-full arena_register fails and
+ * span_acquire fails the allocation cleanly (publishes
+ * nothing, the OOL precedent) - a defined ceiling at
+ * 65536 live spans (which needs at least ~196k live
+ * objects of the largest class), never a silent
+ * misroute. */
+#define MIMIR_ARENA_SLOTS ((size_t)65536)
+
+struct mimir_arena_slot {
+    struct mimir_span_header *span; /* NULL empty, (void*)-1 tombstone */
+    uint32_t arena;
+    uint32_t reserved;
+};
+
+static struct mimir_arena_slot mimir_arena_table[MIMIR_ARENA_SLOTS];
+static uint64_t mimir_arena_selections[MIMIR_ARENA_COUNT];
+
+static size_t arena_hash(const struct mimir_span_header *span)
+{
+    return ((uintptr_t)span >> 12) & (MIMIR_ARENA_SLOTS - 1);
+}
+
+static int arena_register(struct mimir_span_header *span,
+                          size_t arena)
+{
+    size_t i;
+    size_t h = arena_hash(span);
+
+    for (i = 0; i < MIMIR_ARENA_SLOTS; i++) {
+        struct mimir_arena_slot *s =
+            &mimir_arena_table[(h + i) & (MIMIR_ARENA_SLOTS - 1)];
+        if (s->span == NULL || s->span == (void *)(uintptr_t)-1) {
+            s->span = span;
+            s->arena = (uint32_t)arena;
+            s->reserved = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Owner arena of a registered span; arena 0 when
+ * unregistered (a span that predates registration cannot
+ * exist in this build -- acquire registers before
+ * publishing -- so the default is a defensive posture). */
+static size_t arena_of(const struct mimir_span_header *span)
+{
+    size_t i;
+    size_t h = arena_hash(span);
+
+    if (span == NULL) {
+        return 0;
+    }
+    for (i = 0; i < MIMIR_ARENA_SLOTS; i++) {
+        struct mimir_arena_slot *s =
+            &mimir_arena_table[(h + i) & (MIMIR_ARENA_SLOTS - 1)];
+        if (s->span == span) {
+            return (size_t)s->arena;
+        }
+        if (s->span == NULL) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* 1 when span has a live owner entry (J-006 support). */
+static int arena_registered(const struct mimir_span_header *span)
+{
+    size_t i;
+    size_t h = arena_hash(span);
+
+    for (i = 0; i < MIMIR_ARENA_SLOTS; i++) {
+        struct mimir_arena_slot *s =
+            &mimir_arena_table[(h + i) & (MIMIR_ARENA_SLOTS - 1)];
+        if (s->span == span) {
+            return 1;
+        }
+        if (s->span == NULL) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* The G-007 retention bound, split across the arenas
+ * (Dossier S4.2 C5): per-arena bound = bound / 2 (floor),
+ * so at the default bound 2 each arena retains at most
+ * 1 empty span per class (2 spans = 8192 B per class in
+ * total, exactly the banked global figure); at bound 16,
+ * 8 per arena (16 spans = 64 KiB per class in total).
+ * An odd bound rounds DOWN (bound 1 -> 0 per arena):
+ * the split never lets the total exceed the global
+ * bound the operator set. */
+static size_t arena_retention_bound(void)
+{
+    return mimir_retention_bound / MIMIR_ARENA_COUNT;
+}
+
+static void arena_unregister(struct mimir_span_header *span)
+{
+    size_t i;
+    size_t h = arena_hash(span);
+
+    for (i = 0; i < MIMIR_ARENA_SLOTS; i++) {
+        struct mimir_arena_slot *s =
+            &mimir_arena_table[(h + i) & (MIMIR_ARENA_SLOTS - 1)];
+        if (s->span == span) {
+            s->span = (void *)(uintptr_t)-1;
+            s->arena = 0;
+            return;
+        }
+        if (s->span == NULL) {
+            return;
+        }
+    }
+}
+/* The calling thread's arena under the Z-012 CCD map:
+ * physical core = logical % 16 (SMT sibling of n is n+16);
+ * cores 0-7 are CCD0, 8-15 are CCD1. A failed CPU query
+ * falls back to arena 0. Lock-free: one L6 query, no
+ * allocator state touched. */
+static size_t arena_current_raw(void)
+{
+    size_t cpu;
+
+    if (mimir_platform_current_cpu(&cpu) != MIMIR_PLATFORM_OK) {
+        return 0;
+    }
+    return (size_t)(((cpu % 16u) >= 8u) ? 1u : 0u);
+}
+
+/* Set the lock-held serving hint to the caller's arena
+ * and count the selection. Serving entry points only. */
+static size_t arena_select_locked(void)
+{
+    size_t arena = arena_current_raw();
+
+    mimir_arena_hint = arena;
+    mimir_arena_selections[arena] += 1;
+    return arena;
+}
+
+size_t mimir_arena_current(void)
+{
+    return arena_current_raw();
+}
+
+int mimir_arena_snapshot(struct mimir_arena_snapshot *out)
+{
+    struct mimir_span_header *span;
+    size_t steps = 0;
+    size_t a;
+
+    if (out == NULL) {
+        return -1;
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return -1;
+    }
+    for (a = 0; a < MIMIR_ARENA_COUNT; a++) {
+        out->spans[a] = 0;
+        out->live_objects[a] = 0;
+        out->selections[a] = mimir_arena_selections[a];
+    }
+    span = mimir_span_head;
+    while (span != NULL) {
+        if (++steps > mimir_live_spans) {
+            break;
+        }
+        if (span_header_is_live(span)) {
+            size_t owner = arena_of(span);
+
+            out->spans[owner] += 1;
+            out->live_objects[owner] +=
+                (uint64_t)span->live_count;
+        }
+        span = span->list_next;
+    }
+    (void)mimir_platform_global_unlock();
+    return 0;
+}
+#endif /* MIMIR_ARENA_CCD */
 
 /*
  * Release one LIVE span whole, with the lock held: the
@@ -1725,6 +2210,25 @@ static int span_release_locked(struct mimir_span_header *span)
     size_t mapping_length = span->mapping_length;
     size_t class_index = span->class_index;
     int status;
+#ifdef MIMIR_LOCK_SHARD
+    /* Z-039: the registry/active writes below name this
+     * span's shard list; the hint is set, not saved -- every
+     * caller either holds every shard or re-sets the hint
+     * before its next registry touch. */
+    mimir_shard_hint = shard_of_class(class_index);
+#endif
+#ifdef MIMIR_ARENA_CCD
+    /* Z-037: the active-slot writes in this function name
+     * the span's OWNER arena, never the serving hint: a
+     * release is routinely triggered by a thread of the
+     * other CCD (cross-CCD free, TLS drain). Save and
+     * override the hint for the duration; the caller's
+     * hint is restored on every exit path below. */
+    size_t arena_saved_hint = mimir_arena_hint;
+    size_t arena_owner = arena_of(span);
+
+    mimir_arena_hint = arena_owner;
+#endif
 #ifdef MIMIR_OOL_META
     /* Z-034: the trial side page is captured now and
      * released only after the span release succeeds, so a
@@ -1759,6 +2263,9 @@ static int span_release_locked(struct mimir_span_header *span)
         mimir_class_active[class_index] = span;
         mimir_live_spans += 1;
         mimir_live_span_bytes += mapping_length;
+#ifdef MIMIR_ARENA_CCD
+        mimir_arena_hint = arena_saved_hint;
+#endif
 #ifdef MIMIR_OOL_META
         if (ool_had) {
             (void)ool_register(span, ool_base, ool_len);
@@ -1766,6 +2273,10 @@ static int span_release_locked(struct mimir_span_header *span)
 #endif
         return 0;
     }
+#ifdef MIMIR_ARENA_CCD
+    arena_unregister(span);
+    mimir_arena_hint = arena_saved_hint;
+#endif
     __atomic_fetch_add(&mimir_audit_span_retired, 1UL,
                        __ATOMIC_RELAXED);
     mimir_stats_bytes_released += mapping_length; /* J-002 Q-RELEASED */
@@ -1795,9 +2306,18 @@ static size_t debug_span_quarantine_count_locked(
 static size_t tls_binned_count_locked(
     const struct mimir_span_header *span);
 
-/* Count retained EMPTY spans of one class (lock held). */
+/* Count retained EMPTY spans of one class (lock held).
+ * Z-037: in an arena build the production callers use the
+ * per-arena variant below and the only remaining caller is
+ * the MIMIR_DEBUG free path, a combination the prototype
+ * refuses; the definition is compiled out there rather
+ * than left unused. */
+#if !defined(MIMIR_ARENA_CCD) || defined(MIMIR_DEBUG)
 static size_t empty_spans_of_class_locked(size_t class_index)
 {
+#ifdef MIMIR_LOCK_SHARD
+    mimir_shard_hint = shard_of_class(class_index);
+#endif
     struct mimir_span_header *span = mimir_span_head;
     size_t count = 0;
 
@@ -1818,6 +2338,31 @@ static size_t empty_spans_of_class_locked(size_t class_index)
     }
     return count;
 }
+#endif /* !MIMIR_ARENA_CCD || MIMIR_DEBUG */
+
+#ifdef MIMIR_ARENA_CCD
+/* Z-037: retained EMPTY spans of one class in ONE arena
+ * (lock held). The G-007 retention bound applies per
+ * arena, so one CCD's churn cannot evict the other CCD's
+ * retained spans. */
+static size_t empty_spans_of_class_arena_locked(
+    size_t class_index, size_t arena)
+{
+    struct mimir_span_header *span = mimir_span_head;
+    size_t count = 0;
+
+    while (span != NULL) {
+        if (span->class_index == class_index &&
+            span->live_count == 0 &&
+            tls_binned_count_locked(span) == 0 &&
+            arena_of(span) == arena) {
+            count++;
+        }
+        span = span->list_next;
+    }
+    return count;
+}
+#endif /* MIMIR_ARENA_CCD */
 
 static int span_can_serve(const struct mimir_span_header *span)
 {
@@ -2222,6 +2767,64 @@ static struct mimir_span_header *find_span_for_free_locked(void *ptr)
     return find_span_mode_locked(ptr, 1);
 }
 
+
+#ifdef MIMIR_LOCK_SHARD
+/* Z-039: find_span_live_locked walks ONE shard list (the
+ * hint's). This variant finds a live span across all lists:
+ * the hint's list first (the single-shard callers' span is
+ * always there), then the others ascending; on success the
+ * hint names the found span's shard. List stability is the
+ * CALLER's lock set, never this function's. */
+static struct mimir_span_header *find_span_live_any_locked(void *ptr)
+{
+    size_t first = mimir_shard_hint;
+    size_t s;
+    struct mimir_span_header *span;
+
+    span = find_span_live_locked(ptr);
+    if (span != NULL) {
+        return span;
+    }
+    for (s = 0; s < MIMIR_SHARD_COUNT; s++) {
+        if (s == first) {
+            continue;
+        }
+        mimir_shard_hint = s;
+        span = find_span_live_locked(ptr);
+        if (span != NULL) {
+            return span;
+        }
+    }
+    mimir_shard_hint = first;
+    return NULL;
+}
+/* Keeper banking composition (Z-043 banked onto the Z-039
+ * tree): the free-path twin of find_span_live_any_locked
+ * above -- same walk, strict free-path predicate. */
+static struct mimir_span_header *find_span_for_free_any_locked(void *ptr)
+{
+    size_t first = mimir_shard_hint;
+    size_t s;
+    struct mimir_span_header *span;
+
+    span = find_span_for_free_locked(ptr);
+    if (span != NULL) {
+        return span;
+    }
+    for (s = 0; s < MIMIR_SHARD_COUNT; s++) {
+        if (s == first) {
+            continue;
+        }
+        mimir_shard_hint = s;
+        span = find_span_for_free_locked(ptr);
+        if (span != NULL) {
+            return span;
+        }
+    }
+    mimir_shard_hint = first;
+    return NULL;
+}
+#endif /* MIMIR_LOCK_SHARD */
 /*
  * Serve one small object from the class path, with the
  * lock held. size is admitted by the caller (1..1024).
@@ -2240,7 +2843,14 @@ static void *small_alloc_locked(size_t size, int zero_user,
                                 struct mimir_span_header **out_span)
 {
     size_t class_index = class_index_for(size);
+#ifdef MIMIR_LOCK_SHARD
+    mimir_shard_hint = shard_of_class(class_index);
+#endif
     size_t class_size = mimir_class_sizes[class_index];
+#ifdef MIMIR_ARENA_CCD
+    /* Z-037: serve from the calling thread's arena only. */
+    size_t arena = arena_select_locked();
+#endif
     struct mimir_span_header *span = mimir_class_active[class_index];
     void *obj;
 
@@ -2249,7 +2859,11 @@ static void *small_alloc_locked(size_t size, int zero_user,
         span = mimir_span_head;
         while (span != NULL) {
             if (span->class_index == class_index &&
-                span_header_is_live(span) && span_can_serve(span)) {
+                span_header_is_live(span) && span_can_serve(span)
+#ifdef MIMIR_ARENA_CCD
+                && arena_of(span) == arena
+#endif
+                ) {
                 break;
             }
             span = span->list_next;
@@ -2347,7 +2961,11 @@ static void *small_alloc_locked(size_t size, int zero_user,
  */
 static void small_free_locked(void *ptr)
 {
+#ifdef MIMIR_LOCK_SHARD
+    struct mimir_span_header *span = find_span_for_free_any_locked(ptr);
+#else
     struct mimir_span_header *span = find_span_for_free_locked(ptr);
+#endif
 
     if (span == NULL) {
         return;
@@ -2378,6 +2996,7 @@ static void small_free_locked(void *ptr)
     debug_quarantine_insert_locked(ptr, span);
     if (span->live_count == 0 &&
         debug_span_quarantine_count_locked(span) == 0 &&
+        tls_binned_count_locked(span) == 0 &&
         empty_spans_of_class_locked(span->class_index) >
             mimir_retention_bound) {
         (void)span_release_locked(span);
@@ -2423,9 +3042,19 @@ static void small_free_locked(void *ptr)
      * counts only tally-free spans and can be satisfied by
      * OTHER spans of the class. */
     if (span->live_count == 0 &&
+#ifdef MIMIR_ARENA_CCD
+        empty_spans_of_class_arena_locked(span->class_index,
+                                          arena_of(span)) >
+            arena_retention_bound()
+#else
+        /* Z-029: never release a span a bin still holds
+         * blocks of; the class-wide empty count alone
+         * does not prove THIS span is unreferenced. */
         tls_binned_count_locked(span) == 0 &&
         empty_spans_of_class_locked(span->class_index) >
-            mimir_retention_bound) {
+            mimir_retention_bound
+#endif
+            ) {
         (void)span_release_locked(span);
     }
 #endif
@@ -2656,11 +3285,15 @@ void mimir_tls_cache_drain_thread(void)
 #define TLS_OWNER_PROBE ((size_t)256)
 #define TLS_OWNER_TOMBSTONE ((uintptr_t)1)
 
-struct tls_owner_entry {
-    uintptr_t key;
+struct tls_owner_entry { /* Z-040: one entry per 64 B line (Z-016 rule) */
+    _Alignas(64) uintptr_t key;
     uint64_t owner;
     uintptr_t span;
+    unsigned char z040_pad[40]; /* 24 B fields + 40 B pad = one 64 B line */
 };
+_Static_assert(offsetof(struct tls_owner_entry, span) == 16, "owner span offset unchanged (Z-040)");
+_Static_assert(offsetof(struct tls_owner_entry, owner) == 8, "owner owner offset unchanged (Z-040)");
+_Static_assert(sizeof(struct tls_owner_entry) == 64, "owner entry is exactly one 64 B line (Z-040)");
 static struct tls_owner_entry tls_owner_table[TLS_OWNER_SLOTS];
 
 static uint64_t tls_self_bits(void)
@@ -2684,6 +3317,17 @@ static int tls_owner_set(void *ptr, uint64_t owner,
 {
     uintptr_t key = (uintptr_t)ptr;
     size_t i;
+    size_t claim = TLS_OWNER_SLOTS;
+    /* Scan the chain for an existing record FIRST: a block
+     * has at most one record, ever. Claiming the first
+     * tombstone met without completing the scan would
+     * duplicate a record that sits further down the chain
+     * (placed there when earlier slots were occupied);
+     * after the nearer record is cleared, readers would
+     * find the stale one -- a zombie with an old owner,
+     * span, and handed flag -- and account the block a
+     * second time. An empty slot ends the search: no
+     * record can exist beyond it. */
     for (i = 0; i < TLS_OWNER_PROBE; i++) {
         struct tls_owner_entry *e =
             &tls_owner_table[(tls_owner_index(key) + i) &
@@ -2697,29 +3341,44 @@ static int tls_owner_set(void *ptr, uint64_t owner,
                              __ATOMIC_RELEASE);
             return 1;
         }
-        if (seen == 0 || seen == TLS_OWNER_TOMBSTONE) {
-            uintptr_t expected = seen;
-            if (!__atomic_compare_exchange_n(
-                    &e->key, &expected, key, 0,
-                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                if (expected == key) {
-                    __atomic_store_n(&e->span,
-                                     (uintptr_t)span,
-                                     __ATOMIC_RELAXED);
-                    __atomic_store_n(&e->owner, owner,
-                                     __ATOMIC_RELEASE);
-                    return 1;
-                }
-                continue;
+        if (seen == TLS_OWNER_TOMBSTONE) {
+            if (claim == TLS_OWNER_SLOTS) {
+                claim = i;
             }
-            __atomic_store_n(&e->span, (uintptr_t)span,
-                             __ATOMIC_RELAXED);
-            __atomic_store_n(&e->owner, owner,
-                             __ATOMIC_RELEASE);
-            return 1;
+            continue;
+        }
+        if (seen == 0) {
+            break;
         }
     }
-    return 0; /* probe exhausted: unrecorded block (S7) */
+    if (claim == TLS_OWNER_SLOTS) {
+        if (i >= TLS_OWNER_PROBE) {
+            return 0; /* probe exhausted (S7) */
+        }
+        claim = i; /* the empty slot that ended the scan */
+    }
+    {
+        struct tls_owner_entry *e =
+            &tls_owner_table[(tls_owner_index(key) + claim) &
+                             (TLS_OWNER_SLOTS - 1)];
+        uintptr_t expected =
+            __atomic_load_n(&e->key, __ATOMIC_RELAXED);
+        if (expected != 0 && expected != TLS_OWNER_TOMBSTONE &&
+            expected != key) {
+            return 0;
+        }
+        if (!__atomic_compare_exchange_n(
+                &e->key, &expected, key, 0,
+                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) &&
+            expected != key) {
+            return 0;
+        }
+        __atomic_store_n(&e->span, (uintptr_t)span,
+                         __ATOMIC_RELAXED);
+        __atomic_store_n(&e->owner, owner,
+                         __ATOMIC_RELEASE);
+        return 1;
+    }
 }
 
 static int tls_owner_get(const void *ptr, uint64_t *out_owner,
@@ -2740,7 +3399,8 @@ static int tls_owner_get(const void *ptr, uint64_t *out_owner,
             *out_owner =
                 __atomic_load_n(&e->owner, __ATOMIC_RELAXED);
             *out_span = (struct mimir_span_header *)
-                __atomic_load_n(&e->span, __ATOMIC_RELAXED);
+                (__atomic_load_n(&e->span, __ATOMIC_RELAXED) &
+                 ~(uintptr_t)1);
             return 1;
         }
     }
@@ -2770,6 +3430,62 @@ static void tls_owner_clear(const void *ptr)
     }
 }
 
+/* The handed flag: bit 0 of the record's span word (span
+ * headers are page-aligned, so the bit is free). It marks
+ * a block handed out by a cache HIT whose live accounting
+ * is still listed in the owner's handed list: the binned
+ * tally still counts the block and the locked live count
+ * does not yet. The flag has exactly one writer per
+ * lifecycle phase -- the owner sets it at the hit and
+ * clears it when the block is binned, retired or flushed;
+ * a cross-thread freer clears the whole record when it
+ * returns the block against the tally. */
+static int tls_owner_is_handed(const void *ptr)
+{
+    uintptr_t key = (uintptr_t)ptr;
+    size_t i;
+    for (i = 0; i < TLS_OWNER_PROBE; i++) {
+        struct tls_owner_entry *e =
+            &tls_owner_table[(tls_owner_index(key) + i) &
+                             (TLS_OWNER_SLOTS - 1)];
+        uintptr_t seen =
+            __atomic_load_n(&e->key, __ATOMIC_ACQUIRE);
+        if (seen == 0) {
+            return 0;
+        }
+        if (seen == key) {
+            return (__atomic_load_n(&e->span,
+                                    __ATOMIC_RELAXED) &
+                    (uintptr_t)1) != 0;
+        }
+    }
+    return 0;
+}
+
+static void tls_owner_set_handed(void *ptr, int handed)
+{
+    uintptr_t key = (uintptr_t)ptr;
+    size_t i;
+    for (i = 0; i < TLS_OWNER_PROBE; i++) {
+        struct tls_owner_entry *e =
+            &tls_owner_table[(tls_owner_index(key) + i) &
+                             (TLS_OWNER_SLOTS - 1)];
+        uintptr_t seen =
+            __atomic_load_n(&e->key, __ATOMIC_ACQUIRE);
+        if (seen == 0) {
+            return;
+        }
+        if (seen == key) {
+            uintptr_t raw =
+                __atomic_load_n(&e->span, __ATOMIC_RELAXED);
+            raw = (raw & ~(uintptr_t)1) |
+                  (handed ? (uintptr_t)1 : (uintptr_t)0);
+            __atomic_store_n(&e->span, raw, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
 /* ---- per-thread cache state -----------------------------
  * Static _Thread_local storage only (contract S9): no
  * allocation, no tid-indexed shared array (a recycled tid
@@ -2780,12 +3496,36 @@ static void tls_owner_clear(const void *ptr)
 
 struct tls_pending_entry {
     struct mimir_span_header *span;
-    int32_t delta; /* + hits pending, - frees-to-bin pending */
+    int32_t delta; /* - frees-to-bin of settled blocks */
+};
+
+/* One unconverted cache-hit handout. The flush converts
+ * exactly the listed blocks whose records still carry the
+ * handed flag; entries whose flag was cleared meanwhile
+ * (binned, retired, or returned by a cross-thread freer)
+ * are already accounted and are skipped. */
+#define TLS_HANDED_CAP ((size_t)64)
+struct tls_handed_entry {
+    void *ptr;
+    struct mimir_span_header *span;
+    uint32_t req;
+    uint32_t alloc;
 };
 
 struct tls_state {
     void *bins[MIMIR_TLS_CLASS_COUNT][MIMIR_TLS_BIN_CAPACITY];
     uint8_t bin_len[MIMIR_TLS_CLASS_COUNT];
+    /* Per-slot settled bit: 1 while the binned block's
+     * accounting unit still sits in its span's live count
+     * with a pending -1 in this thread's pending list (a
+     * settled free-to-bin not yet flushed). A hit that
+     * pops a bit-1 block cancels the pending unit and
+     * leaves the block live-counted; a hit that pops a
+     * bit-0 block takes the handed path (its unit sits in
+     * the binned tally). The flush clears the bit on the
+     * blocks whose pending units it converts. */
+    uint8_t bin_settled[MIMIR_TLS_CLASS_COUNT]
+                       [MIMIR_TLS_BIN_CAPACITY];
     uint64_t hits;
     uint64_t misses;
     uint64_t refills;
@@ -2798,6 +3538,8 @@ struct tls_state {
     uint64_t calloc_served;
     struct tls_pending_entry pending[TLS_PENDING_SPANS];
     size_t pending_len;
+    struct tls_handed_entry handed[TLS_HANDED_CAP];
+    size_t handed_len;
     uint64_t pending_req;
     uint64_t pending_alloc;
     int initialized;
@@ -2835,10 +3577,23 @@ static void tls_ensure_init(void)
  * true at every instant (block heading), and a span with
  * a nonzero tally is never released. */
 #define TLS_TALLY_SLOTS ((size_t)4096)
+#ifndef MIMIR_LOCK_SHARD
 static struct {
     struct mimir_span_header *span;
     uint32_t count;
 } tls_tally[TLS_TALLY_SLOTS];
+#endif
+#ifdef MIMIR_LOCK_SHARD
+/* Z-039: one tally table per shard. The macro selects by
+ * the span argument's own class, so every tally call site
+ * (parameter named span in both tally functions) lands in
+ * its span's shard table under its span's shard lock. */
+static struct {
+    struct mimir_span_header *span;
+    uint32_t count;
+} tls_shard_tally[MIMIR_SHARD_COUNT][TLS_TALLY_SLOTS];
+#define tls_tally (tls_shard_tally[shard_of_class((size_t)span->class_index)])
+#endif
 
 static void tally_add(struct mimir_span_header *span,
                       int32_t delta)
@@ -2916,7 +3671,7 @@ static void tls_flush_locked(void)
 {
     size_t i;
     if (tls.pending_len == 0 && tls.pending_req == 0 &&
-        tls.pending_alloc == 0) {
+        tls.pending_alloc == 0 && tls.handed_len == 0) {
         return;
     }
     for (i = 0; i < tls.pending_len; i++) {
@@ -2931,13 +3686,136 @@ static void tls_flush_locked(void)
             (size_t)((int64_t)mimir_live_small_objects +
                      delta);
         tally_add(span, -delta);
+        if (delta < 0) {
+            /* The converted units are tally-counted now:
+             * clear the settled bit on that many of this
+             * span's binned blocks (pending units are
+             * fungible across the bin). */
+            size_t ci = (size_t)span->class_index;
+            int32_t left = -delta;
+            size_t j;
+            for (j = 0; j < tls.bin_len[ci] && left > 0;
+                 j++) {
+                uint64_t bo;
+                struct mimir_span_header *bs = NULL;
+                if (!tls.bin_settled[ci][j]) {
+                    continue;
+                }
+                if (tls_owner_get(tls.bins[ci][j], &bo,
+                                  &bs) &&
+                    bs == span) {
+                    tls.bin_settled[ci][j] = 0;
+                    left--;
+                }
+            }
+        }
     }
     tls.pending_len = 0;
     mimir_stats_bytes_requested += tls.pending_req;
     mimir_stats_bytes_allocated += tls.pending_alloc;
     tls.pending_req = 0;
     tls.pending_alloc = 0;
+    /* Convert this thread's unconverted hit handouts:
+     * each block still flagged handed moves one unit from
+     * its span's binned tally to its live count, with its
+     * byte pair. Blocks whose flag was cleared meanwhile
+     * were accounted at that moment and are skipped. */
+    for (i = 0; i < tls.handed_len; i++) {
+        void *block = tls.handed[i].ptr;
+        uint64_t o;
+        struct mimir_span_header *s = NULL;
+        if (block == NULL) {
+            continue;
+        }
+        if (tls_owner_get(block, &o, &s) &&
+            o == tls_self_bits() &&
+            tls_owner_is_handed(block)) {
+            struct mimir_span_header *span =
+                tls.handed[i].span;
+            span->live_count += 1;
+            mimir_live_small_objects += 1;
+            tally_add(span, -1);
+            mimir_stats_bytes_requested +=
+                (uint64_t)tls.handed[i].req;
+            mimir_stats_bytes_allocated +=
+                (uint64_t)tls.handed[i].alloc;
+            tls_owner_set_handed(block, 0);
+        }
+    }
+    tls.handed_len = 0;
 }
+
+#ifdef MIMIR_LOCK_SHARD
+/* Z-039: convert the calling thread's pending/handed TLS
+ * accounting, if any. The pending and handed lists are
+ * thread-local, so the emptiness check needs no lock; a
+ * non-empty conversion spans classes and therefore takes
+ * the all-shards-then-global acquisition. Entries that
+ * take a single shard call this FIRST, so the flush call
+ * inside their locked section finds empty lists and is a
+ * no-op there. On lock failure the lists stay pending --
+ * the next central entry retries the conversion, exactly
+ * the banked posture for a failed flush. */
+static void shard_flush_phase(void)
+{
+    if (tls.pending_len == 0 && tls.pending_req == 0 &&
+        tls.pending_alloc == 0 && tls.handed_len == 0) {
+        return;
+    }
+    if (shard_lock_global_all() != MIMIR_PLATFORM_OK) {
+        return;
+    }
+    tls_flush_locked();
+    (void)shard_unlock_global_all();
+}
+
+/* Z-039: search the shard lists in ascending order for a
+ * live span containing ptr, keeping ONLY the found span's
+ * shard locked (the caller unlocks it via *out_shard).
+ * Returns NULL with *out_shard == SIZE_MAX when no list
+ * holds the pointer, and NULL with *out_shard == (size_t)-2
+ * when a shard lock failed (the F-07 posture: the caller
+ * leaves the block LIVE). */
+static struct mimir_span_header *shard_find_span_live(
+    void *ptr, size_t *out_shard)
+{
+    size_t s;
+
+    *out_shard = SIZE_MAX;
+    for (s = 0; s < MIMIR_SHARD_COUNT; s++) {
+        struct mimir_span_header *span;
+
+        if (mimir_platform_shard_lock(s) != MIMIR_PLATFORM_OK) {
+            *out_shard = (size_t)-2;
+            return NULL;
+        }
+        mimir_shard_hint = s;
+        span = find_span_live_locked(ptr);
+        if (span != NULL) {
+            *out_shard = s;
+            return span;
+        }
+        (void)mimir_platform_shard_unlock(s);
+    }
+    return NULL;
+}
+
+/* The unlock matching a one-class central section: the
+ * class's shard in a shard build, the global lock in a
+ * production build (the #else body is the only one a
+ * production build compiles, and vice versa). */
+static void core_central_unlock(size_t class_index)
+{
+    (void)mimir_platform_shard_unlock(
+        shard_of_class(class_index));
+}
+#else
+static void core_central_unlock(size_t class_index)
+{
+    (void)class_index;
+    (void)mimir_platform_global_unlock();
+}
+#endif /* MIMIR_LOCK_SHARD */
 /* ---- locked core helpers --------------------------------
  * Everything in this section runs with the central lock
  * held and uses only this file's internal locked machinery.
@@ -2949,6 +3827,9 @@ static void tls_flush_locked(void)
 static struct mimir_span_header *tls_find_span_locked(
     const void *ptr, size_t class_index)
 {
+#ifdef MIMIR_LOCK_SHARD
+    mimir_shard_hint = shard_of_class(class_index);
+#endif
     struct mimir_span_header *span = mimir_span_head;
     size_t steps = 0;
     while (span != NULL) {
@@ -2974,6 +3855,15 @@ static struct mimir_span_header *tls_find_span_locked(
 static void *tls_take_one_locked(
     size_t class_index, struct mimir_span_header **out_span)
 {
+#ifdef MIMIR_ARENA_CCD
+    /* Z-037: the Wave-4 cache refills from the calling
+     * thread's arena only (the partition is shared with
+     * the direct small path by construction). */
+    size_t arena = arena_select_locked();
+#endif
+#ifdef MIMIR_LOCK_SHARD
+    mimir_shard_hint = shard_of_class(class_index);
+#endif
     struct mimir_span_header *span =
         mimir_class_active[class_index];
     void *obj;
@@ -2983,7 +3873,11 @@ static void *tls_take_one_locked(
         while (span != NULL) {
             if (span->class_index == class_index &&
                 span_header_is_live(span) &&
-                span_can_serve(span)) {
+                span_can_serve(span)
+#ifdef MIMIR_ARENA_CCD
+                && arena_of(span) == arena
+#endif
+                ) {
                 break;
             }
             span = span->list_next;
@@ -3032,8 +3926,11 @@ static size_t tls_refill_locked(size_t class_index)
         taken[moved++] = obj;
     }
     for (i = moved; i-- > 0;) {
-        tls.bins[class_index][tls.bin_len[class_index]++] =
+        tls.bins[class_index][tls.bin_len[class_index]] =
             taken[i];
+        tls.bin_settled[class_index]
+                       [tls.bin_len[class_index]] = 0;
+        tls.bin_len[class_index]++;
     }
     if (moved > 0) {
         tls.refills += 1;
@@ -3078,8 +3975,15 @@ static void tls_retention_sweep_locked(
         if (span_header_is_live(span) &&
             span->live_count == 0 &&
             tls_binned_count_locked(span) == 0 &&
+#ifdef MIMIR_ARENA_CCD
+            empty_spans_of_class_arena_locked(span->class_index,
+                                              arena_of(span)) >
+                arena_retention_bound()
+#else
             empty_spans_of_class_locked(span->class_index) >
-                mimir_retention_bound) {
+                mimir_retention_bound
+#endif
+                ) {
             (void)span_release_locked(span);
         }
     }
@@ -3111,6 +4015,11 @@ static void tls_drain_batch_locked(size_t class_index)
             (size_t)(tls.bin_len[class_index] -
                      (uint8_t)MIMIR_TLS_BATCH) *
                 sizeof(void *));
+    memmove(&tls.bin_settled[class_index][0],
+            &tls.bin_settled[class_index][MIMIR_TLS_BATCH],
+            (size_t)(tls.bin_len[class_index] -
+                     (uint8_t)MIMIR_TLS_BATCH) *
+                sizeof(uint8_t));
     tls.bin_len[class_index] -= (uint8_t)MIMIR_TLS_BATCH;
     tls.drains += 1;
     tls.drain_blocks += (uint64_t)MIMIR_TLS_BATCH;
@@ -3173,6 +4082,47 @@ static void tls_account_publication_locked(
     tally_add(span, -1);
 }
 
+/* Return one HANDED block to its span's free list, with
+ * the lock held: the block's live accounting still sits
+ * in the owner's handed list, so the unit comes out of
+ * the binned tally (which counts unconverted handouts),
+ * never out of the live count. Used by the cross-thread
+ * free and realloc paths for blocks whose owner record
+ * carries the handed flag. Mirrors small_free_locked's
+ * non-debug tail otherwise (audit, retention release
+ * additionally requires an empty tally). */
+static void small_free_tally_locked(void *ptr)
+{
+#ifdef MIMIR_LOCK_SHARD
+    struct mimir_span_header *span =
+        find_span_live_any_locked(ptr);
+#else
+    struct mimir_span_header *span =
+        find_span_live_locked(ptr);
+#endif
+    if (span == NULL) {
+        return;
+    }
+    *(void **)ptr = span->free_head;
+    span->free_head = ptr;
+    tally_add(span, -1);
+    __atomic_fetch_add(&mimir_audit_small_free, 1UL,
+                       __ATOMIC_RELAXED);
+    if (span->live_count == 0 &&
+        tls_binned_count_locked(span) == 0 &&
+#ifdef MIMIR_ARENA_CCD
+        empty_spans_of_class_arena_locked(span->class_index,
+                                          arena_of(span)) >
+            arena_retention_bound()
+#else
+        empty_spans_of_class_locked(span->class_index) >
+            mimir_retention_bound
+#endif
+            ) {
+        (void)span_release_locked(span);
+    }
+}
+
 /* Realloc's construction step, with the lock held: serve
  * the new block from the calling thread's bin (refilling
  * once if empty), accounting it exactly as
@@ -3193,16 +4143,39 @@ static void *tls_take_locked(size_t size, int zero_user)
     }
     block = tls.bins[class_index]
                    [--tls.bin_len[class_index]];
-    if (!tls_owner_get(block, &owner, &span) || span == NULL) {
-        span = tls_find_span_locked(block, class_index);
+    {
+        int was_settled =
+            tls.bin_settled[class_index]
+                           [tls.bin_len[class_index]];
+        if (!tls_owner_get(block, &owner, &span) ||
+            span == NULL) {
+            span = tls_find_span_locked(block, class_index);
+        }
+        if (span == NULL) {
+            tls.bins[class_index]
+                [tls.bin_len[class_index]++] = block;
+            return NULL;
+        }
+        if (was_settled &&
+            tls_pending_add(span, 1) == 0) {
+            /* The block's unit never left the live count;
+             * cancel its pending -1 and book only the
+             * byte pair (the lock is held). */
+            mimir_stats_bytes_requested += (uint64_t)size;
+            mimir_stats_bytes_allocated +=
+                (uint64_t)mimir_class_sizes[class_index];
+        } else {
+            if (was_settled) {
+                /* Defensive (the cancel cannot fail while
+                 * the bit invariant holds): settle the
+                 * pending unit into the tally first, then
+                 * publish against it. */
+                tls_flush_locked();
+            }
+            tls_account_publication_locked(
+                span, size, mimir_class_sizes[class_index]);
+        }
     }
-    if (span == NULL) {
-        tls.bins[class_index][tls.bin_len[class_index]++] =
-            block;
-        return NULL;
-    }
-    tls_account_publication_locked(span, size,
-                                   mimir_class_sizes[class_index]);
     __atomic_fetch_add(&mimir_audit_small_alloc, 1UL,
                        __ATOMIC_RELAXED);
     if (zero_user) {
@@ -3222,10 +4195,20 @@ static void tls_retire_locked(
     void *ptr, struct mimir_span_header *span)
 {
     size_t class_index = (size_t)span->class_index;
+    /* Settle this thread's pending and handed accounting
+     * first (the caller holds the central lock): after
+     * the flush, a hit handout being retired is a settled
+     * live block, and every binned block is tally-
+     * counted, so the batch drain and the direct
+     * accounting below are exact. */
+    tls_flush_locked();
     if (tls.bin_len[class_index] >= MIMIR_TLS_BIN_CAPACITY) {
         tls_drain_batch_locked(class_index);
     }
-    tls.bins[class_index][tls.bin_len[class_index]++] = ptr;
+    tls.bins[class_index][tls.bin_len[class_index]] = ptr;
+    tls.bin_settled[class_index][tls.bin_len[class_index]] =
+        0;
+    tls.bin_len[class_index] += 1;
     span->live_count -= 1;
     mimir_live_small_objects -= 1;
     tally_add(span, 1);
@@ -3286,6 +4269,9 @@ static void *tls_alloc(size_t size, int zero_user,
         void *block =
             tls.bins[class_index]
                     [--tls.bin_len[class_index]];
+        int was_settled =
+            tls.bin_settled[class_index]
+                           [tls.bin_len[class_index]];
         struct mimir_span_header *span = NULL;
         uint64_t owner;
         tls.hits += 1;
@@ -3296,13 +4282,32 @@ static void *tls_alloc(size_t size, int zero_user,
             tls.calloc_served += 1;
         }
         (void)tls_owner_get(block, &owner, &span);
-        if (span != NULL &&
+        if (span != NULL && was_settled &&
             tls_pending_add(span, 1) == 0) {
+            /* The block's unit never left the live count:
+             * the pending -1 from its free-to-bin is
+             * cancelled by this handout, so the block is
+             * simply live again -- no handed flag, no
+             * entry; the byte pair rides the pending
+             * scalars to the next flush. */
             tls.pending_req += (uint64_t)size;
             tls.pending_alloc += (uint64_t)class_size;
+        } else if (span != NULL && !was_settled &&
+                   tls.handed_len < TLS_HANDED_CAP) {
+            /* Fast path: flag the block handed in its
+             * owner record and list the handout; the
+             * tally keeps counting it until this thread's
+             * next flush converts the listing. */
+            tls_owner_set_handed(block, 1);
+            tls.handed[tls.handed_len].ptr = block;
+            tls.handed[tls.handed_len].span = span;
+            tls.handed[tls.handed_len].req = (uint32_t)size;
+            tls.handed[tls.handed_len].alloc =
+                (uint32_t)class_size;
+            tls.handed_len += 1;
         } else if (mimir_platform_global_lock() ==
                    MIMIR_PLATFORM_OK) {
-            /* Cold path (owner record lost or the pending
+            /* Cold path (owner record lost or the handed
              * list full): flush, then account directly. */
             tls_flush_locked();
             if (span == NULL) {
@@ -3325,6 +4330,7 @@ static void *tls_alloc(size_t size, int zero_user,
                            __ATOMIC_RELAXED);
         return block;
     }
+#ifndef MIMIR_LOCK_SHARD
     /* Cache miss: one locked refill, then the handout is
      * accounted under the same lock. */
     if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
@@ -3335,10 +4341,27 @@ static void *tls_alloc(size_t size, int zero_user,
     }
     mimir_diag_last_cause = MIMIR_DIAG_CAUSE_INTERNAL;
     tls_flush_locked();
+#else /* MIMIR_LOCK_SHARD */
+    /* Z-039: the caller's pending accounting converts
+     * first (all shards, briefly, only when non-empty);
+     * the refill itself runs under this class's shard
+     * alone. */
+    shard_flush_phase();
+    if (mimir_platform_shard_lock(
+            shard_of_class(class_index)) != MIMIR_PLATFORM_OK) {
+        mimir_stats_note_failure();
+        mimir_core_diag_report(op, MIMIR_DIAG_CAUSE_LOCK,
+                               (uint64_t)size);
+        return NULL;
+    }
+    mimir_shard_hint = shard_of_class(class_index);
+    mimir_diag_last_cause = MIMIR_DIAG_CAUSE_INTERNAL;
+    tls_flush_locked();
+#endif /* MIMIR_LOCK_SHARD */
     if (tls_refill_locked(class_index) == 0) {
         int cause = mimir_diag_last_cause;
         mimir_stats_note_failure();
-        (void)mimir_platform_global_unlock();
+        (void)core_central_unlock(class_index);
         mimir_core_diag_report(op, cause, (uint64_t)size);
         return NULL;
     }
@@ -3370,7 +4393,7 @@ static void *tls_alloc(size_t size, int zero_user,
         if (is_calloc) {
             tls.calloc_served += 1;
         }
-        (void)mimir_platform_global_unlock();
+        (void)core_central_unlock(class_index);
         return block;
     }
 }
@@ -3386,7 +4409,29 @@ static void tls_free_local(void *ptr,
                            struct mimir_span_header *span)
 {
     size_t class_index = (size_t)span->class_index;
+    int handed = tls_owner_is_handed(ptr);
     tls_ensure_init();
+    if (handed) {
+        /* A hit handout returning before its conversion:
+         * the tally already counts the block and the live
+         * count never did, so binning it moves no locked
+         * counter. Clear the flag, move its byte pair to
+         * the pending scalars, and void its handed entry
+         * so the flush skips it. */
+        size_t i;
+        tls_owner_set_handed(ptr, 0);
+        for (i = 0; i < tls.handed_len; i++) {
+            if (tls.handed[i].ptr == ptr) {
+                tls.pending_req +=
+                    (uint64_t)tls.handed[i].req;
+                tls.pending_alloc +=
+                    (uint64_t)tls.handed[i].alloc;
+                tls.handed[i].ptr = NULL;
+                break;
+            }
+        }
+    }
+#ifndef MIMIR_LOCK_SHARD
     if (tls.bin_len[class_index] >= MIMIR_TLS_BIN_CAPACITY) {
         if (mimir_platform_global_lock() !=
             MIMIR_PLATFORM_OK) {
@@ -3397,18 +4442,64 @@ static void tls_free_local(void *ptr,
         (void)mimir_platform_global_unlock();
         tls.local_frees_to_core += 1;
     }
-    tls.bins[class_index][tls.bin_len[class_index]++] = ptr;
-    tls.local_frees += 1;
-    if (tls_pending_add(span, -1) != 0) {
-        if (mimir_platform_global_lock() ==
+#else /* MIMIR_LOCK_SHARD */
+    if (tls.bin_len[class_index] >= MIMIR_TLS_BIN_CAPACITY) {
+        shard_flush_phase();
+        if (mimir_platform_shard_lock(
+                shard_of_class(class_index)) !=
             MIMIR_PLATFORM_OK) {
-            tls_flush_locked();
-            span->live_count -= 1;
-            mimir_live_small_objects -= 1;
-            tally_add(span, 1);
-            (void)mimir_platform_global_unlock();
+            return;
         }
+        mimir_shard_hint = shard_of_class(class_index);
+        tls_flush_locked();
+        tls_drain_batch_locked(class_index);
+        (void)mimir_platform_shard_unlock(
+            shard_of_class(class_index));
+        tls.local_frees_to_core += 1;
     }
+#endif /* MIMIR_LOCK_SHARD */
+    {
+        int settled_pend = 0;
+        if (!handed) {
+            if (tls_pending_add(span, -1) == 0) {
+                settled_pend = 1;
+#ifndef MIMIR_LOCK_SHARD
+            } else if (mimir_platform_global_lock() ==
+                       MIMIR_PLATFORM_OK) {
+                /* Pending list full: account directly; the
+                 * block is tally-counted from this moment. */
+                tls_flush_locked();
+                span->live_count -= 1;
+                mimir_live_small_objects -= 1;
+                tally_add(span, 1);
+                (void)mimir_platform_global_unlock();
+            }
+#else /* MIMIR_LOCK_SHARD */
+            } else {
+                shard_flush_phase();
+                if (mimir_platform_shard_lock(
+                        shard_of_class(class_index)) ==
+                    MIMIR_PLATFORM_OK) {
+                    mimir_shard_hint =
+                        shard_of_class(class_index);
+                    tls_flush_locked();
+                    span->live_count -= 1;
+                    mimir_live_small_objects -= 1;
+                    tally_add(span, 1);
+                    (void)mimir_platform_shard_unlock(
+                        shard_of_class(class_index));
+                }
+            }
+#endif /* MIMIR_LOCK_SHARD */
+        }
+        tls.bins[class_index][tls.bin_len[class_index]] =
+            ptr;
+        tls.bin_settled[class_index]
+                       [tls.bin_len[class_index]] =
+            (uint8_t)settled_pend;
+        tls.bin_len[class_index] += 1;
+    }
+    tls.local_frees += 1;
     __atomic_fetch_add(&mimir_audit_small_free, 1UL,
                        __ATOMIC_RELAXED);
 }
@@ -3536,6 +4627,9 @@ static size_t trim_some_locked(size_t max_spans)
              class_index < MIMIR_SMALL_CLASS_COUNT &&
              released < max_spans;
              class_index++) {
+#ifdef MIMIR_LOCK_SHARD
+            mimir_shard_hint = shard_of_class(class_index);
+#endif
             struct mimir_span_header *span = mimir_span_head;
             struct mimir_span_header *victim = NULL;
 
@@ -3574,9 +4668,16 @@ static size_t trim_some_locked(size_t max_spans)
 static void retained_snapshot_locked(size_t *out_spans,
                                      size_t *out_bytes)
 {
-    struct mimir_span_header *span = mimir_span_head;
+    struct mimir_span_header *span;
     size_t spans = 0;
     size_t bytes = 0;
+
+#ifdef MIMIR_LOCK_SHARD
+    size_t sh;
+    for (sh = 0; sh < MIMIR_SHARD_COUNT; sh++) {
+        mimir_shard_hint = sh;
+#endif
+    span = mimir_span_head;
 
     while (span != NULL) {
         if (span->live_count == 0
@@ -3592,6 +4693,9 @@ static void retained_snapshot_locked(size_t *out_spans,
         }
         span = span->list_next;
     }
+#ifdef MIMIR_LOCK_SHARD
+    } /* for sh */
+#endif
     if (out_spans != NULL) {
         *out_spans = spans;
     }
@@ -3844,6 +4948,9 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
     for (i = 0; i < MIMIR_SMALL_CLASS_COUNT; i++) {
         out->span_class_size[i] = (uint64_t)mimir_class_sizes[i];
     }
+#ifdef MIMIR_LOCK_SHARD
+    { size_t sh; for (sh = 0; sh < MIMIR_SHARD_COUNT; sh++) { mimir_shard_hint = sh;
+#endif
     span = mimir_span_head;
     while (span != NULL) {
         size_t idx = (size_t)span->class_index;
@@ -3868,6 +4975,9 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
         }
         span = span->list_next;
     }
+#ifdef MIMIR_LOCK_SHARD
+    } }
+#endif
     (void)mimir_platform_global_unlock();
     return 0;
 }
@@ -3956,9 +5066,16 @@ int mimir_core_metadata_check(void)
     if (bytes != mimir_live_bytes) {
         violations++;
     }
+#ifndef MIMIR_LOCK_SHARD
     span = mimir_span_head;
     count = 0;
     bytes = 0;
+#else
+    count = 0;
+    bytes = 0;
+    { size_t sh; for (sh = 0; sh < MIMIR_SHARD_COUNT; sh++) { mimir_shard_hint = sh; sprev = NULL;
+    span = mimir_span_head;
+#endif
     while (span != NULL) {
         count++;
         if (count > mimir_live_spans) {
@@ -3966,6 +5083,15 @@ int mimir_core_metadata_check(void)
             break;
         }
         if (span_header_is_live(span)) {
+#ifdef MIMIR_ARENA_CCD
+            /* Z-037: every live span must carry exactly
+             * one owner entry; an unregistered live span
+             * means the arena table drifted from the
+             * registry, which no other check would see. */
+            if (!arena_registered(span)) {
+                violations++;
+            }
+#endif
 #ifdef MIMIR_OOL_META
             /* Z-034: a trial span's free structure is its
              * bitmap: free_head must stay NULL and the set
@@ -4013,6 +5139,9 @@ int mimir_core_metadata_check(void)
         sprev = span;
         span = span->list_next;
     }
+#ifdef MIMIR_LOCK_SHARD
+    } }
+#endif
     if (count != mimir_live_spans) {
         violations++;
     }
@@ -4023,7 +5152,38 @@ int mimir_core_metadata_check(void)
         violations++;
     }
     for (i = 0; i < MIMIR_SMALL_CLASS_COUNT; i++) {
+#ifdef MIMIR_ARENA_CCD
+      /* Z-037: every arena's active hint must name a
+       * registered span of this class OWNED by that arena. */
+      size_t arena_i;
+      for (arena_i = 0; arena_i < MIMIR_ARENA_COUNT; arena_i++) {
+        struct mimir_span_header *want =
+            mimir_arena_active[arena_i][i];
+        struct mimir_span_header *walk = mimir_span_head;
+        size_t steps = 0;
+        int found = 0;
+
+        if (want == NULL) {
+            continue;
+        }
+        while (walk != NULL && ++steps <= mimir_live_spans) {
+            if (walk == want) {
+                found =
+                    (size_t)walk->class_index == i &&
+                    arena_of(walk) == arena_i;
+                break;
+            }
+            walk = walk->list_next;
+        }
+        if (!found) {
+            violations++;
+        }
+      }
+#else
         struct mimir_span_header *want = mimir_class_active[i];
+#ifdef MIMIR_LOCK_SHARD
+        mimir_shard_hint = shard_of_class(i);
+#endif
         struct mimir_span_header *walk = mimir_span_head;
         size_t steps = 0;
         int found = 0;
@@ -4042,6 +5202,7 @@ int mimir_core_metadata_check(void)
         if (!found) {
             violations++;
         }
+#endif
     }
     (void)mimir_platform_global_unlock();
     return violations;
@@ -4416,7 +5577,11 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
      * observably (small_free_locked), so no rollback
      * branch exists on this path. */
     {
+#ifdef MIMIR_LOCK_SHARD
+        struct mimir_span_header *span = find_span_live_any_locked(ptr);
+#else
         struct mimir_span_header *span = find_span_live_locked(ptr);
+#endif
         struct mimir_span_header *new_span = NULL;
         size_t span_class;
 
@@ -4480,8 +5645,15 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
             uint64_t ob;
             struct mimir_span_header *ospan = NULL;
             if (tls_owner_get(ptr, &ob, &ospan) &&
-                ob == tls_self_bits() && ospan != NULL) {
-                tls_retire_locked(ptr, ospan);
+                ospan != NULL) {
+                if (ob == tls_self_bits()) {
+                    tls_retire_locked(ptr, ospan);
+                } else if (tls_owner_is_handed(ptr)) {
+                    small_free_tally_locked(ptr);
+                    tls_owner_clear(ptr);
+                } else {
+                    small_free_locked(ptr);
+                }
             } else {
                 small_free_locked(ptr);
             }
@@ -4522,11 +5694,16 @@ void mimir_core_free(void *ptr)
                 tls_free_local(ptr, ospan);
                 return;
             }
+#ifndef MIMIR_LOCK_SHARD
             if (mimir_platform_global_lock() ==
                 MIMIR_PLATFORM_OK) {
                 tls_flush_locked();
                 if (find_span_for_free_locked(ptr) != NULL) {
-                    small_free_locked(ptr);
+                    if (tls_owner_is_handed(ptr)) {
+                        small_free_tally_locked(ptr);
+                    } else {
+                        small_free_locked(ptr);
+                    }
                     tls_owner_clear(ptr);
                     (void)mimir_platform_global_unlock();
                     tls.remote_frees_out += 1;
@@ -4536,6 +5713,32 @@ void mimir_core_free(void *ptr)
             } else {
                 return; /* F-07: the block stays LIVE */
             }
+#else /* MIMIR_LOCK_SHARD */
+            {
+                size_t fshard = 0;
+                struct mimir_span_header *fspan;
+
+                shard_flush_phase();
+                fspan = shard_find_span_live(ptr, &fshard);
+                if (fshard == (size_t)-2) {
+                    return; /* F-07: the block stays LIVE */
+                }
+                if (fspan != NULL) {
+                    if (tls_owner_is_handed(ptr)) {
+                        small_free_tally_locked(ptr);
+                    } else {
+                        small_free_locked(ptr);
+                    }
+                    tls_owner_clear(ptr);
+                    (void)mimir_platform_shard_unlock(fshard);
+                    tls.remote_frees_out += 1;
+                    return;
+                }
+                /* Not a live span object: fall through to
+                 * the legacy path below (a mapping block,
+                 * or a free with no defined behaviour). */
+            }
+#endif /* MIMIR_LOCK_SHARD */
         }
     }
 #endif
@@ -4576,6 +5779,7 @@ void mimir_core_free(void *ptr)
          * live span object is retired exactly once onto
          * its span's free list (small_free_locked); any
          * other pointer keeps the S8.3 posture below. */
+#ifndef MIMIR_LOCK_SHARD
         if (find_span_for_free_locked(ptr) != NULL) {
             small_free_locked(ptr);
 #ifndef MIMIR_DEBUG
@@ -4588,6 +5792,24 @@ void mimir_core_free(void *ptr)
         }
         (void)mimir_platform_global_unlock();
         return;
+#else /* MIMIR_LOCK_SHARD */
+        {
+            size_t sh;
+            int found = 0;
+
+            for (sh = 0; sh < MIMIR_SHARD_COUNT && !found;
+                 sh++) {
+                mimir_shard_hint = sh;
+                if (find_span_for_free_locked(ptr) != NULL) {
+                    small_free_locked(ptr);
+                    tls.remote_frees_out += 1;
+                    found = 1;
+                }
+            }
+        }
+        (void)mimir_platform_global_unlock();
+        return;
+#endif /* MIMIR_LOCK_SHARD */
     }
 
     /* Retire exactly once (B-006 S11.2 steps 5-7) via the
