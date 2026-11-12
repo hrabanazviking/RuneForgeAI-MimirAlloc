@@ -79,12 +79,14 @@
  * No allocation, no constructor, no init step is needed or
  * performed before the first call.
  *
- * Zero-size (U-09 UNRESOLVED): B-006 F-05 and B-007 A1/A4 give
- * mimir_malloc(0) NO behaviour, and B-008 prescribes none for
- * it either. This implementation returns NULL for size == 0
- * as an implementation posture only, continuous with the
- * C-001 stub's posture. It does NOT settle U-09 and no caller
- * or test may cite it as doing so.
+ * Zero-size (U-09 SETTLED by Z-078, decision D-013): B-006
+ * F-05 and B-007 A1/A4 gave mimir_malloc(0) no behaviour
+ * and B-008 prescribed none; the implementation's NULL
+ * answer, continuous with the C-001 stub's posture, is
+ * adopted by D-013 as this target's contract: size == 0
+ * is a defined, non-failure refusal (exactly NULL,
+ * counted as a posture null, never a failure), stated in
+ * the public header and proven by tests/abi/test_z078.c.
  *
  * C-004 addendum (B-007 completeness audit): two literal gaps
  * in this file were closed -- the B-007 A9 pointer-range check
@@ -105,8 +107,10 @@
  * adds the B-008 S4 cases (NULL / zero posture / same-size /
  * shrink-in-place bookkeeping / grow-by-move with the
  * original preserved on any failure). Zero cases remain
- * postures only (U-09 / U-12 unresolved). The slice record
- * is tests/core/NOTES_C005.md.
+ * contract since Z-078 (D-013), behaviour unchanged --
+ * they began as postures only (U-09 / U-12 then
+ * unresolved). The slice record is
+ * tests/core/NOTES_C005.md.
  *
  * G-003 addendum (Phase 7 small-object path, per the
  * banked G-002 design): requests of 1..1024 bytes are
@@ -548,6 +552,13 @@ _Alignas(64) static uint64_t mimir_stats_drain_lock_failures; /* Z-065: own 64 B
 _Alignas(64) static uint64_t mimir_stats_trim_lock_failures; /* Z-065: own 64 B line - pre-lock atomic (Z-016 rule) */
 _Alignas(64) static uint64_t mimir_stats_free_lock_failures; /* Z-065: own 64 B line - pre-lock atomic (Z-016 rule) */
 static uint64_t mimir_stats_cross_thread_frees;
+/* Z-076: small-path cross-thread half (INC-J002-01) and
+ * the unrecorded residual. Both move only under the one
+ * global lock, at the mimir_core_free courses named in
+ * mimir_core.h; the snapshot sums the small half into
+ * cross_thread_frees and reports both verbatim. */
+static uint64_t mimir_stats_cross_thread_small;
+static uint64_t mimir_stats_small_unrecorded;
 
 static void mimir_stats_peak_update_locked(void);
 
@@ -6033,6 +6044,62 @@ size_t mimir_core_trim_retained_some(size_t max_spans)
     return released;
 }
 
+/*
+ * Z-077 public-trim core (roadmap Z-077; the composition
+ * behind public mimir_trim in include/mimir_alloc.h, over
+ * the I-003 machinery above and the Z-048 pool). One lock,
+ * the same steps as mimir_core_trim_retained (TLS flush and
+ * drain, Z-065 lock-failure tally, Z-067 release report):
+ * the retained-span snapshot is taken under the lock, pad
+ * is priced in whole spans (pad rounded UP -- a partial
+ * span cannot be kept, and the rounding never keeps less
+ * than pad), and trim_some_locked releases exactly the
+ * surplus. pad == 0 keeps nothing and additionally
+ * releases the whole mapping pool (the full-trim
+ * composition of mimir_core_trim_retained); pad > 0 never
+ * touches the pool (the _some contract). If the page size
+ * cannot be read, pad cannot be priced and nothing is
+ * released -- fail-calm, never fail-trim. Returns 1 iff at
+ * least one span or pooled mapping was actually released.
+ */
+int mimir_core_trim(size_t pad)
+{
+    size_t spans;
+    size_t keep;
+    size_t released;
+    size_t pool_released = 0;
+    size_t page_size;
+
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        /* Z-065 (D-02): counted, as in the forms above. */
+        __atomic_fetch_add(&mimir_stats_trim_lock_failures,
+                           1ULL, __ATOMIC_RELAXED);
+        return 0;
+    }
+    tls_flush_locked(); /* Z-029 */
+#ifndef MIMIR_DEBUG
+    (void)tls_drain_all_locked(1);
+#endif
+    retained_snapshot_locked(&spans, NULL);
+    if (pad == 0) {
+        keep = 0;
+    } else if (mimir_platform_page_size(&page_size) !=
+                   MIMIR_PLATFORM_OK ||
+               page_size == 0) {
+        keep = spans; /* unpriceable pad: release nothing */
+    } else {
+        keep = pad / page_size + (pad % page_size != 0);
+    }
+    released = (spans > keep) ? trim_some_locked(spans - keep)
+                              : 0;
+    if (pad == 0) {
+        pool_released = pool_release_all_locked(); /* Z-048 */
+    }
+    (void)core_global_unlock();
+    z067_release_report(MIMIR_DIAG_OP_TRIM); /* Z-067 */
+    return (released > 0 || pool_released > 0) ? 1 : 0;
+}
+
 size_t mimir_core_retained_spans(void)
 {
     size_t spans;
@@ -6361,11 +6428,18 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
         &mimir_stats_trim_lock_failures, __ATOMIC_RELAXED);
     out->free_lock_failures = __atomic_load_n(
         &mimir_stats_free_lock_failures, __ATOMIC_RELAXED);
-    out->cross_thread_frees = mimir_stats_cross_thread_frees;
+    out->cross_thread_frees = mimir_stats_cross_thread_frees +
+        mimir_stats_cross_thread_small; /* Z-076: both paths */
+    out->cross_thread_small_frees =
+        mimir_stats_cross_thread_small;
+    out->small_frees_unrecorded = mimir_stats_small_unrecorded;
+    out->live_requested_bytes = 0;     /* PRICED: INC-J002-05 */
+    out->live_requested_measured = 0;  /* PRICED: INC-J002-05 */
     out->unlock_failures = __atomic_load_n(
         &mimir_stats_unlock_failures, __ATOMIC_RELAXED);
-    out->lock_contention = 0;          /* ABSENT: INC-J002-02 */
-    out->lock_contention_measured = 0; /* ABSENT: INC-J002-02 */
+    out->lock_contention =
+        mimir_platform_lock_contention(); /* Z-076: INC-J002-02 */
+    out->lock_contention_measured = 1;    /* Z-076: INC-J002-02 */
     out->live_mappings = (uint64_t)mimir_live_mappings;
     out->live_spans = (uint64_t)mimir_live_spans;
     out->live_small_objects = (uint64_t)mimir_live_small_objects;
@@ -6435,6 +6509,20 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
  * tests/core/mimir_stats_j002.h's inclusion of
  * src/core/mimir_core.h; bound local in the shared library
  * (nm -D stays exactly 4). */
+/* Z-076: lock-free reads of the two small-free tallies
+ * (single atomic loads, the Z-064 getter pattern). */
+uint64_t mimir_core_cross_thread_small_frees(void)
+{
+    return __atomic_load_n(&mimir_stats_cross_thread_small,
+                           __ATOMIC_RELAXED);
+}
+
+uint64_t mimir_core_small_frees_unrecorded(void)
+{
+    return __atomic_load_n(&mimir_stats_small_unrecorded,
+                           __ATOMIC_RELAXED);
+}
+
 uint64_t mimir_core_drain_lock_failures(void)
 {
     return __atomic_load_n(&mimir_stats_drain_lock_failures,
@@ -6794,7 +6882,8 @@ static void retire_any_locked(void *ptr,
 
 /* L2 admission (B-007 A1) + L4 lock wrapper over
  * alloc_locked: zero-size is not admitted as a supported
- * call (posture only: NULL, U-09 unresolved). On lock
+ * call (contract NULL since Z-078: U-09 settled by
+ * D-013). On lock
  * failure fail with no ownership passing (F-07). The lock
  * is never held across the return (S9.4 item 1); if unlock
  * itself fails there is no safe report channel under the
@@ -6852,12 +6941,12 @@ void *mimir_core_alloc(size_t size)
  *
  * Order of operations is B-008 S3.2 exactly:
  *   step 0: zero-factor gate before any arithmetic -- a
- *     zero factor is [UNRESOLVED: U-09] (MA-6.1-CALLOC-04)
- *     and is NOT routed through admission as a product of
- *     zero. This implementation returns NULL as a posture
- *     only, continuous with mimir_core_alloc(0); it does
- *     not settle U-09 and no caller or test may cite it as
- *     doing so (tests/core/NOTES_C005.md, INC-C005-01).
+ *     zero factor is the D-013 contract null (MA-6.1-
+ *     CALLOC-04; U-09 settled by Z-078) and is NOT routed
+ *     through admission as a product of zero. The NULL
+ *     answer is continuous with mimir_core_alloc(0); it
+ *     began as a C-005 posture (tests/core/NOTES_C005.md,
+ *     INC-C005-01) and is contract since Z-078.
  *   step 1: the product is checked before the
  *     multiplication is relied on (MA-6.1-CALLOC-02;
  *     B-007 A6 multiply form: nmemb <= SIZE_MAX / size,
@@ -6944,10 +7033,10 @@ void *mimir_core_calloc(size_t nmemb, size_t size)
  * ENOMEM), never an invalidity. The size need NOT be a
  * multiple of the alignment (a recorded deviation from
  * C11 aligned_alloc, in the glibc posture). Zero size is
- * the family posture (U-09 unresolved): NULL from
- * mimir_core_aligned_alloc; the posix shape is pinned
- * by the Z-073 contract's interim posture to ENOMEM
- * with *memptr unchanged (final closure is Z-078's).
+ * the family contract null (U-09 settled by D-013 at
+ * Z-078): NULL from mimir_core_aligned_alloc; the posix
+ * shape is ENOMEM with *memptr unchanged -- the Z-073
+ * contract's interim posture, made final by D-013.
  *
  * Routing (over the core's machinery, by measurement):
  *   - alignment <= _Alignof(max_align_t) (16 on this
@@ -7065,11 +7154,11 @@ int mimir_core_posix_memalign(void **memptr, size_t alignment,
         return EINVAL;
     }
     if (size == 0) {
-        /* Z-073 interim posture (contract P3, pinned
-         * until Z-078 closes U-09): a zero-size
-         * posix-shaped request is ENOMEM with *memptr
-         * left unchanged -- NOT the 0/NULL outcome an
-         * earlier draft of this slice used; reconciled
+        /* D-013 contract (Z-078 closed U-09, making the
+         * Z-073 contract P3 interim posture final): a
+         * zero-size posix-shaped request is ENOMEM with
+         * *memptr left unchanged -- NOT the 0/NULL outcome
+         * an earlier draft of this slice used; reconciled
          * to the landed Z-073 contract before banking. */
         return ENOMEM;
     }
@@ -7230,17 +7319,17 @@ static void *grow_mremap_locked(struct mimir_descriptor *desc,
  *     (MA-6.1-REALLOC-03), including its failure cases and
  *     its zero-size posture (new_size == 0 inherits the
  *     U-09 posture by inheritance, B-008 S4.7).
- *   - new_size == 0 with a non-null ptr: [UNRESOLVED:
- *     U-12] (MA-6.1-REALLOC-04). Like the calloc
- *     zero-factor gate it is decided before any allocator
- *     state is touched: zero is not admitted at L2 (B-007
- *     A1), so this implementation returns NULL and leaves
- *     the original block LIVE, unchanged and caller-owned,
- *     exactly as an admission failure would. Posture only
- *     -- it does not settle U-12, it is outside the B-008
- *     S7.2 supported list, and no caller or test may cite
- *     it as passing hook C-006 (tests/core/NOTES_C005.md,
- *     INC-C005-01).
+ *   - new_size == 0 with a non-null ptr: the D-013
+ *     contract case (MA-6.1-REALLOC-04; U-12 settled by
+ *     Z-078). Like the calloc zero-factor gate it is
+ *     decided before any allocator state is touched: zero
+ *     is not admitted at L2 (B-007 A1), so the call
+ *     returns NULL and leaves the original block LIVE,
+ *     unchanged and caller-owned, exactly as an admission
+ *     failure would -- the block is NOT freed. It began
+ *     as a C-005 posture outside the B-008 S7.2 supported
+ *     list (tests/core/NOTES_C005.md, INC-C005-01); hook
+ *     C-006's per-target policy for this target is D-013.
  *   - invalid ptr (not a live in-scope block): UB
  *     (MA-6.1-REALLOC-05). This baseline takes the same
  *     non-destructive course as free: nothing is allocated,
@@ -7507,6 +7596,59 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
     }
 }
 
+/*
+ * mimir_core_reallocarray -- Z-077 (Wave 9; roadmap Z-077),
+ * per the contracts.md S2.8 conditional rows
+ * MA-COND-REALLOCARRAY-01/-02/-03 (the namespaced surface
+ * under U-03 takes them up directly, as Z-073/Z-074 did for
+ * the aligned rows). The requested size is the product
+ * nmemb * size, contracted exactly as in
+ * mimir_core_calloc:
+ *   step 0: zero-factor gate before any arithmetic -- a
+ *     zero factor makes the product zero, which is the
+ *     U-09 case with a null ptr and the U-12 case with a
+ *     live one; BOTH are the D-013 contract null since
+ *     Z-078 (NULL, original block live and untouched,
+ *     counted as a posture null, never routed into
+ *     mimir_core_realloc).
+ *   step 1: the product is checked before the
+ *     multiplication is relied on (nmemb <= SIZE_MAX / size,
+ *     with size > 0 guaranteed by step 0).
+ *   step 2: overflow is a Defined genuine failure -- NULL,
+ *     no wrapped allocation, nothing published, the
+ *     original block (if any) live, unchanged in contents
+ *     and ownership and freeable exactly as before
+ *     (MA-COND-REALLOCARRAY-02/-03 with MA-6.1-REALLOC-02).
+ *     It is counted as a genuine failure (Q-FAILED-OS) and
+ *     reported on the J-007 channel as op REALLOC / cause
+ *     ARITHMETIC with req = SIZE_MAX, the calloc overflow
+ *     shape verbatim (no product value exists to report).
+ *   step 3: any other call is exactly
+ *     mimir_core_realloc(ptr, product): NULL ptr as alloc,
+ *     same-size / shrink / grow, and failure preservation
+ *     all inherit the realloc case order above.
+ * errno is not promised (U-10).
+ */
+void *mimir_core_reallocarray(void *ptr, size_t nmemb,
+                              size_t size)
+{
+#ifdef MIMIR_LOCK_HIST
+    z19_set_op(MIMIR_LH_OP_REALLOC);
+#endif
+    if (nmemb == 0 || size == 0) {
+        mimir_stats_note_posture(); /* J-002: U-09/U-12 */
+        return NULL;
+    }
+    if (nmemb > SIZE_MAX / size) {
+        mimir_stats_note_failure(); /* J-002: Q-FAILED-OS */
+        mimir_core_diag_report(MIMIR_DIAG_OP_REALLOC,
+                               MIMIR_DIAG_CAUSE_ARITHMETIC,
+                               (uint64_t)SIZE_MAX);
+        return NULL;
+    }
+    return mimir_core_realloc(ptr, nmemb * size);
+}
+
 void mimir_core_free(void *ptr)
 {
 #ifdef MIMIR_LOCK_HIST
@@ -7556,6 +7698,12 @@ void mimir_core_free(void *ptr)
                     } else {
                         small_free_locked(ptr);
                     }
+                    /* Z-076 (INC-J002-01): this free's
+                     * recorded owner is another thread and
+                     * the block was a live span object --
+                     * the small-path cross-thread event,
+                     * counted exactly once, under the lock. */
+                    mimir_stats_cross_thread_small += 1;
                     tls_owner_clear(ptr);
                     (void)core_global_unlock();
                     z067_release_report(MIMIR_DIAG_OP_FREE);
@@ -7593,6 +7741,9 @@ void mimir_core_free(void *ptr)
                     } else {
                         small_free_locked(ptr);
                     }
+                    /* Z-076 (INC-J002-01): as the
+                     * non-shard course above. */
+                    mimir_stats_cross_thread_small += 1;
                     tls_owner_clear(ptr);
                     (void)core_shard_unlock(fshard);
                     z067_release_report(MIMIR_DIAG_OP_FREE);
@@ -7651,6 +7802,11 @@ void mimir_core_free(void *ptr)
 #ifndef MIMIR_LOCK_SHARD
         if (find_span_for_free_locked(ptr) != NULL) {
             small_free_locked(ptr);
+            /* Z-076 (INC-J002-01 residual): no owner
+             * record classified this free, so its thread
+             * relation is unknown -- counted as unrecorded,
+             * never as cross-thread. */
+            mimir_stats_small_unrecorded += 1;
 #ifndef MIMIR_DEBUG
             /* Z-029 fallback accounting: a small block
              * with no owner record (table pressure; slice
@@ -7676,6 +7832,9 @@ void mimir_core_free(void *ptr)
                 mimir_shard_hint = sh;
                 if (find_span_for_free_locked(ptr) != NULL) {
                     small_free_locked(ptr);
+                    /* Z-076: unrecorded residual, as the
+                     * non-shard course above. */
+                    mimir_stats_small_unrecorded += 1;
                     tls.remote_frees_out += 1;
                     found = 1;
                 }
@@ -7702,8 +7861,9 @@ void mimir_core_free(void *ptr)
      * bookkeeping still describes actual memory
      * (Invariant 2), and this call simply returns with the
      * block still LIVE. */
-    {   /* J-002 cross_thread_frees (PARTIAL, INC-J002-01):
-         * mapping-path blocks only -- the reserve page
+    {   /* J-002 cross_thread_frees, mapping half (the
+         * small half is counted at the Z-076 courses above;
+         * INC-J002-01) -- the reserve page
          * past the descriptor recorded the allocating
          * thread at publication; the realloc transfer retire does NOT
          * pass through here and is never counted as a free. */

@@ -19,6 +19,14 @@
  * else is declared: no standard-name malloc/free
  * replacement, no statistics, trim, or
  * reallocarray entry point. Absent symbols are the
+ * replacement, no usable-size, trim, or reallocarray
+ * entry point -- plus, from Z-076 (Wave 9), the public
+ * statistics entry point mimir_stats_snapshot below,
+ * which promotes the J-002 internal snapshot. Absent symbols are the
+ * from Z-077 (Wave 9), mimir_trim and mimir_reallocarray.
+ * Nothing else is declared: no standard-name malloc/free
+ * replacement, no usable-size or statistics entry point.
+ * Absent symbols are the
  * documented unsupported behaviour for those facilities
  * (B-008 S6.1: not present - absence at link time, never a
  * runtime refusal and never a silent fallback to another
@@ -85,23 +93,62 @@
  *   the mapping, as design facts only -- callers must
  *   always use the returned pointer.
  *
+ * Settled cases (Z-078, decision D-013 in
+ * docs/DECISION_LEDGER.md) - these ARE contract for this
+ * target, stated here in full; the evidence is
+ * docs/Z13_Z078_ZERO_SIZE_ERRNO.md:
+ * - U-09 SETTLED: a zero-size request is a defined,
+ *   non-failure refusal. mimir_malloc(0), mimir_calloc
+ *   with a zero factor (either or both),
+ *   mimir_realloc(NULL, 0), mimir_reallocarray with a
+ *   zero factor and a null ptr, and mimir_aligned_alloc
+ *   with a valid alignment and size 0 each return
+ *   exactly null; no storage is allocated, no ownership
+ *   passes, and the result owns nothing (there is
+ *   nothing to free; mimir_free(null) is the defined
+ *   no-op above). mimir_posix_memalign with a valid
+ *   alignment and size 0 returns ENOMEM and leaves
+ *   *memptr unchanged. A zero-size refusal is NOT a
+ *   failure: it is counted separately
+ *   (alloc_posture_nulls in the statistics surface, a
+ *   field name kept from its posture era) and never in
+ *   alloc_failures. This target deliberately does NOT
+ *   adopt the glibc unique-freeable-pointer outcome
+ *   (measured on this host, slice doc S2): a live block
+ *   of this allocator always has a non-zero usable
+ *   extent (D-012), so a zero-size live block could
+ *   not be represented honestly.
+ * - U-12 SETTLED: mimir_realloc(ptr, 0) for a live
+ *   ptr, and mimir_reallocarray with a live ptr and a
+ *   zero factor, return exactly null and leave the
+ *   original block live, unchanged in contents and
+ *   ownership, and freeable exactly as before -- the
+ *   block is NOT freed. Every null return of the
+ *   realloc family therefore has one uniform meaning:
+ *   the original block, if any, remains caller-owned.
+ *   Use mimir_free(ptr) to release a block. (glibc
+ *   frees the block in this case; this target does
+ *   not -- the deviation is recorded in D-013.)
+ * - U-10 / V-02 SETTLED: errno is NOT promised, on
+ *   any entry point, in either direction: the
+ *   allocator never sets errno as a contract channel,
+ *   and no caller may rely on its value after any
+ *   call (B-007 S D.1.1). The caller-observable
+ *   channels are exactly the return values (null / 0
+ *   / 1 / -1, and for mimir_posix_memalign the
+ *   returned EINVAL / ENOMEM number, which is a
+ *   return value, not errno). One refinement IS
+ *   promised: on the zero-size paths above and on
+ *   every checked refusal that never reaches the
+ *   operating system (arithmetic overflow, invalid
+ *   alignment, a size refused by arithmetic alone),
+ *   errno is left exactly as it was on entry. On a
+ *   genuine operating-system failure errno is
+ *   unspecified -- an OS call may have set it
+ *   incidentally -- and must not be read.
+ *
  * Unresolved cases - NO behaviour is promised for these,
  * and no observed stub behaviour settles them:
- * - U-09: zero-size requests (mimir_malloc(0), a zero
- *   factor in mimir_calloc, mimir_realloc(NULL, 0)). No
- *   outcome is stated; callers must not rely on any. This
- *   implementation returns null for each of them as a
- *   posture only, which does not settle U-09.
- * - U-12: mimir_realloc(ptr, 0) for a live ptr. No outcome
- *   is stated; callers must not rely on any, and the call
- *   is outside the supported list -- use mimir_free(ptr)
- *   to release a block. This implementation returns null
- *   and leaves the original block live and unchanged, as a
- *   posture only, which does not settle U-12.
- * - U-10 / V-02: errno on failure is NOT promised. The only
- *   caller-observable failure channel of mimir_malloc is
- *   the null return; no test or caller may rely on errno
- *   from either declared function (B-007 S D.1.1).
  * - U-15 / V-07: no numeric default alignment value is
  *   claimed. Suitably aligned above is the non-numeric
  *   claim only (B-007 S B.1).
@@ -133,6 +180,7 @@
 #define MIMIR_ALLOC_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -140,7 +188,8 @@ extern "C" {
 
 /* By analogy to MA-6.1-MALLOC-01/-02/-04. See header notes:
  * failure is a null return only; errno is not promised
- * (U-10); zero-size is unresolved (U-09); no numeric
+ * (U-10, settled by D-013); zero-size is the D-013
+ * contract null (U-09, settled by Z-078); no numeric
  * alignment value is claimed (U-15). */
 void *mimir_malloc(size_t size);
 
@@ -154,10 +203,10 @@ void mimir_free(void *ptr);
  * aligned), MA-6.1-CALLOC-02 (overflow checked before the
  * multiplication is relied on: null, no wrapped
  * allocation) and MA-6.1-CALLOC-03 (other failure: null
- * only). A zero factor is [UNRESOLVED: U-09]
- * (MA-6.1-CALLOC-04): this implementation returns null as
- * a posture only (see header notes); errno is not promised
- * (U-10). */
+ * only). A zero factor is the D-013 contract null
+ * (MA-6.1-CALLOC-04; U-09 settled by Z-078: exactly
+ * null, not a failure, see header notes); errno is not
+ * promised (U-10, settled by D-013). */
 void *mimir_calloc(size_t nmemb, size_t size);
 
 /* C-005, per B-008 S4. By analogy to MA-6.1-REALLOC-01
@@ -165,14 +214,65 @@ void *mimir_calloc(size_t nmemb, size_t size);
  * MA-6.1-REALLOC-06 (grow tail unspecified, not zeroed),
  * MA-6.1-REALLOC-02 (failure: null, original unchanged
  * and caller-owned) and MA-6.1-REALLOC-03 (NULL ptr acts
- * as mimir_malloc). mimir_realloc(ptr, 0) is [UNRESOLVED:
- * U-12] (MA-6.1-REALLOC-04): this implementation returns
- * null and leaves the original live, as a posture only
+ * as mimir_malloc). mimir_realloc(ptr, 0) is the D-013
+ * contract case (MA-6.1-REALLOC-04; U-12 settled by
+ * Z-078): exactly null, and the original block stays
+ * live, unchanged and caller-owned -- it is NOT freed
  * (see header notes). Invalid pointers are undefined
  * behaviour (MA-6.1-REALLOC-05). No in-place or
  * pointer-identity promise is made; errno is not promised
- * (U-10). */
+ * (U-10, settled by D-013). */
 void *mimir_realloc(void *ptr, size_t size);
+/* Z-077 (Wave 9), per the contracts.md S2.8 conditional
+ * rows MA-COND-REALLOCARRAY-01/-02/-03, taken up directly
+ * for this surface as Z-073/Z-074 took up the aligned
+ * rows. The requested size is the checked product
+ * nmemb * size: the product is checked before the
+ * multiplication is relied on, and overflow is exactly a
+ * null return -- no wrapped-around size is allocated and
+ * the original block, if any, remains valid, unchanged in
+ * contents and ownership, and freeable exactly as before
+ * (with MA-6.1-REALLOC-02 / MA-6.2-022 by analogy). On
+ * success it behaves exactly as mimir_realloc(ptr,
+ * nmemb * size), including min(old, new) preservation;
+ * a null ptr behaves as mimir_malloc(product). A zero
+ * factor makes the product zero: the case is the D-013
+ * contract null (U-09 settled for a null ptr, U-12
+ * settled for a live ptr, both by Z-078): exactly null,
+ * and a live original block stays live, unchanged and
+ * caller-owned -- it is NOT freed. errno is not
+ * promised (U-10, settled by D-013). Invalid pointers
+ * are undefined behaviour (MA-6.1-REALLOC-05 by
+ * analogy). */
+void *mimir_reallocarray(void *ptr, size_t nmemb,
+                         size_t size);
+
+/* Z-077 (Wave 9): the public trim, over the I-003
+ * on-demand trim machinery (docs/PHASE_9_TRIM_
+ * IMPLEMENTATION.md; semantics fixed by I-002 S5) and
+ * the Z-048 mapping cache. pad is a byte count the
+ * caller asks to KEEP in retained memory:
+ * - pad == 0 releases every retained empty span and
+ *   every pooled dead mapping -- the full trim.
+ * - pad > 0 retains up to pad bytes of retained EMPTY
+ *   spans: spans are exactly one page on this host, so
+ *   the kept amount is pad rounded UP to whole spans
+ *   (a partial span cannot be retained; the rounding
+ *   never keeps less than pad), and the surplus spans
+ *   are released. The mapping pool is NOT touched by a
+ *   pad > 0 call.
+ * Live spans, live small objects and live large
+ * mappings are never touched. The return is exactly
+ * 1 if any span or pooled mapping was actually
+ * released, else exactly 0 -- including when nothing
+ * was retained and when the allocator lock could not
+ * be taken (nothing is released then). The call is
+ * non-terminal and idempotent: the allocator stays
+ * fully usable, and a second identical call with
+ * nothing left to release returns 0. No errno is
+ * promised (U-10, settled by D-013). */
+int mimir_trim(size_t pad);
+
 
 /* Z-074, per the Z-073 contract (by analogy under U-03 to
  * MA-6.1-ALIGNED-01/-02). A valid alignment is a non-zero
@@ -186,9 +286,10 @@ void *mimir_realloc(void *ptr, size_t size);
  * size need NOT be a multiple of the alignment -- a
  * recorded deviation from C11 aligned_alloc, in the
  * glibc posture. A valid alignment too large to satisfy
- * is a failure (null), never an invalidity. Zero size is
- * [UNRESOLVED: U-09]: this implementation returns null as
- * a posture only. errno is not promised (U-10). A block
+ * is a failure (null), never an invalidity. Zero size
+ * with a valid alignment is the D-013 contract null
+ * (U-09 settled by Z-078): exactly null, not a failure.
+ * errno is not promised (U-10, settled by D-013). A block
  * from this entry realloc'd through mimir_realloc keeps
  * the realloc rules above; the RESULT of a realloc makes
  * no alignment promise beyond the family floor, though a
@@ -209,11 +310,10 @@ void *mimir_aligned_alloc(size_t alignment, size_t size);
  * a valid but unsatisfiable request returns ENOMEM with
  * *memptr unchanged; success returns 0 with *memptr set
  * to a pointer aligned as in mimir_aligned_alloc and
- * releasable by mimir_free. Zero size is [UNRESOLVED:
- * U-09]: this implementation returns
- * ENOMEM with *memptr unchanged, as the Z-073
- * contract's interim posture for this surface (final
- * closure is Z-078's). */
+ * releasable by mimir_free. Zero size with a valid
+ * alignment is the D-013 contract case (U-09 settled
+ * by Z-078, making the Z-073 contract's interim
+ * posture final): ENOMEM with *memptr unchanged. */
 int mimir_posix_memalign(void **memptr, size_t alignment,
                          size_t size);
 
@@ -248,6 +348,74 @@ int mimir_posix_memalign(void **memptr, size_t alignment,
  * the NULL answer, by design -- a live block's usable
  * extent is never 0. */
 size_t mimir_usable_size(const void *ptr);
+/* Z-076: public statistics (the J-002 internal snapshot
+ * promoted; docs/Z13_PUBLIC_STATISTICS.md has the full
+ * per-counter disposition table). The struct is VERSIONED:
+ * struct_version is MIMIR_STATS_VERSION (1) and
+ * struct_size is sizeof(struct mimir_stats_v1) as written
+ * by this entry point; future versions APPEND fields and
+ * bump the version, and this v1 entry point always writes
+ * exactly the v1 layout below, so a v1 caller is never
+ * overrun. Field meanings are the J-002 definitions
+ * (docs/PHASE_10_STATISTICS.md S2) carried unchanged,
+ * with the Z-076 dispositions: cross_thread_frees covers
+ * both paths for recorded blocks (its small half is
+ * cross_thread_small_frees; small frees with no owner
+ * record are counted honestly as small_frees_unrecorded,
+ * never folded in); lock_contention counts central-lock
+ * acquisitions that found the lock already held and
+ * lock_contention_measured is 1; live_requested_bytes is
+ * a PRICED gap (INC-J002-05): live_requested_measured is
+ * 0 and the value is 0 -- no truthful value exists while
+ * small objects carry no per-object requested-size
+ * record. mimir_stats_snapshot returns 0 on success and
+ * -1 (with *out untouched) when out is NULL or the
+ * snapshot lock cannot be taken. By analogy under U-03,
+ * like every entry point in this header. */
+#define MIMIR_STATS_VERSION 1u
+#define MIMIR_PUBLIC_STATS_CLASS_COUNT 20u
+struct mimir_stats_v1 {
+    uint32_t struct_version;
+    uint32_t struct_size;
+    uint64_t bytes_requested;
+    uint64_t bytes_allocated;
+    uint64_t bytes_cached;
+    uint64_t bytes_mapped;
+    uint64_t bytes_released;
+    uint64_t peak_mapped;
+    uint64_t alloc_failures;
+    uint64_t alloc_posture_nulls;
+    uint64_t cross_thread_frees;
+    uint64_t lock_contention;
+    uint64_t lock_contention_measured;
+    uint64_t live_mappings;
+    uint64_t live_spans;
+    uint64_t live_small_objects;
+    uint64_t live_mapping_bytes;
+    uint64_t live_span_bytes;
+    uint64_t page_size_bytes;
+    uint64_t span_class_size[MIMIR_PUBLIC_STATS_CLASS_COUNT];
+    uint64_t span_live_objects[MIMIR_PUBLIC_STATS_CLASS_COUNT];
+    uint64_t span_total_spans[MIMIR_PUBLIC_STATS_CLASS_COUNT];
+    uint64_t span_empty_spans[MIMIR_PUBLIC_STATS_CLASS_COUNT];
+    uint64_t span_capacity_objects[MIMIR_PUBLIC_STATS_CLASS_COUNT];
+    uint64_t unlock_failures;
+    uint64_t drain_lock_failures;
+    uint64_t trim_lock_failures;
+    uint64_t free_lock_failures;
+    uint64_t metadata_detections;
+    uint64_t metadata_collateral_refusals;
+    uint64_t live_release_detections;
+    uint64_t live_release_collateral_refusals;
+    uint64_t double_free_detections;
+    uint64_t poison_detections;
+    /* Z-076 appends (end of struct, the house discipline): */
+    uint64_t cross_thread_small_frees;
+    uint64_t small_frees_unrecorded;
+    uint64_t live_requested_bytes;
+    uint64_t live_requested_measured;
+};
+int mimir_stats_snapshot(struct mimir_stats_v1 *out);
 
 #ifdef __cplusplus
 }

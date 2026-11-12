@@ -1,6 +1,7 @@
 /* mimir_alloc.c - MimirAlloc L1 public boundary (slice C-003;
  * calloc/realloc forwarders added by slice C-005;
- * aligned forwarders added by slice Z-074).
+ * aligned forwarders added by slice Z-074; trim and
+ * reallocarray forwarders added by slice Z-077).
  *
  * This translation unit is the L1 public boundary of the
  * Phase 3 minimal allocator (B-006 S4). It implements no
@@ -29,11 +30,11 @@
  *   (MA-6.1-MALLOC-02/-04, MA-6.2-020/-024 by analogy).
  *   errno is not promised (U-10); the null return is the only
  *   caller-observable failure channel (B-007 D.0).
- * - mimir_malloc(0): returns NULL in this implementation.
- *   Zero-size behaviour is [UNRESOLVED: U-09]: this is an
- *   implementation posture, continuous with the C-001 stub,
- *   NOT a contract claim, and no caller or test may cite it
- *   as settling U-09 (B-006 F-05; B-007 A1/A4).
+ * - mimir_malloc(0): returns NULL -- since Z-078 the
+ *   D-013 contract null (U-09 settled): a defined,
+ *   non-failure refusal, continuous with the C-001 stub's
+ *   posture, now stated as contract in the public header
+ *   (B-006 F-05; B-007 A1/A4).
  * - Allocation contents are unspecified -- NOT zero-guaranteed
  *   (B-007 C1). The allocator never touches user bytes.
  * - mimir_free(ptr) of a live pointer from this allocator
@@ -52,10 +53,10 @@
  *   /-05 by analogy) -- calloc DOES promise zeroed user
  *   contents, unlike mimir_malloc (B-007 C1); other failure
  *   is exactly a null return (MA-6.1-CALLOC-03 by analogy).
- *   A zero factor returns NULL as an implementation posture
- *   only: the case is [UNRESOLVED: U-09] (MA-6.1-CALLOC-04),
- *   NOT a contract claim (tests/core/NOTES_C005.md,
- *   INC-C005-01).
+ *   A zero factor returns NULL: the D-013 contract null
+ *   since Z-078 (MA-6.1-CALLOC-04; U-09 settled; the
+ *   C-005 posture it began as is recorded in
+ *   tests/core/NOTES_C005.md, INC-C005-01).
  * - mimir_realloc(ptr, new_size), new_size > 0 (C-005,
  *   B-008 S4 by analogy): success preserves the first
  *   min(old, new) requested bytes byte-for-byte, whether
@@ -70,10 +71,10 @@
  *   mimir_realloc(NULL, n) behaves as mimir_malloc(n) for
  *   n > 0, success and failure alike (MA-6.1-REALLOC-03 by
  *   analogy). mimir_realloc(ptr, 0) returns NULL with the
- *   original block left LIVE and unchanged, as an
- *   implementation posture only: the case is [UNRESOLVED:
- *   U-12] (MA-6.1-REALLOC-04), outside the supported list,
- *   NOT a contract claim (INC-C005-01). An invalid ptr is
+ *   original block left LIVE, unchanged and caller-owned:
+ *   since Z-078 the D-013 contract case (MA-6.1-REALLOC-
+ *   04; U-12 settled; the C-005 posture it began as is
+ *   recorded in INC-C005-01). An invalid ptr is
  *   undefined behaviour with no defined error
  *   (MA-6.1-REALLOC-05 by analogy).
  * - No async-signal-safety and no fork-safety is claimed.
@@ -155,7 +156,7 @@ void *mimir_realloc(void *ptr, size_t size)
  * declarations are appended to tests/abi/mimir_audit_e005.h),
  * and bound local in the shared library by the version
  * script's local: * -- the .so export count is exactly the
- * seven public entry points after Z-075, never these.
+ * six public entry points after Z-074, never these.
  */
 _Alignas(64) unsigned long mimir_audit_call_aligned_alloc;
 _Alignas(64) unsigned long mimir_audit_call_posix_memalign;
@@ -196,4 +197,121 @@ size_t mimir_usable_size(const void *ptr)
     __atomic_fetch_add(&mimir_audit_call_usable_size, 1UL,
                        __ATOMIC_RELAXED);
     return mimir_core_usable_size(ptr);
+}
+
+/*
+ * Z-076 audit counter: the E-005 shape carried to the
+ * statistics entry point -- counts CALLS at this L1
+ * boundary, exactly once per invocation, whatever the
+ * outcome. Appended after the Z-074 counters; declared in
+ * no installed header, read only by a test-only static
+ * build (tests/abi/mimir_audit_e005.h carries the
+ * declaration), and bound local in the shared library by
+ * the version script's local: * -- the .so export count is
+ * exactly the seven public entry points after Z-076,
+ * never this.
+ */
+_Alignas(64) unsigned long mimir_audit_call_stats_snapshot;
+
+/*
+ * Z-076: the public statistics forwarder. It owns no
+ * statistics logic: it takes the one locked internal
+ * snapshot (mimir_core_stats_snapshot, J-002) and copies
+ * it field by field into the public versioned struct,
+ * stamping the version pair first. The copy is explicit
+ * (never a struct memcpy across the boundary) so the
+ * public layout stays an independent, versioned record
+ * even as the internal struct grows by appends. On a NULL
+ * out or a failed snapshot it returns -1 and *out is
+ * untouched -- the internal snapshot already guarantees
+ * the untouched half; the NULL half is checked here
+ * before anything is written.
+ */
+int mimir_stats_snapshot(struct mimir_stats_v1 *out)
+{
+    struct mimir_stats s;
+    size_t i;
+
+    __atomic_fetch_add(&mimir_audit_call_stats_snapshot, 1UL,
+                       __ATOMIC_RELAXED);
+    if (out == NULL) {
+        return -1;
+    }
+    if (mimir_core_stats_snapshot(&s) != 0) {
+        return -1;
+    }
+    out->struct_version = MIMIR_STATS_VERSION;
+    out->struct_size = (uint32_t)sizeof(struct mimir_stats_v1);
+    out->bytes_requested = s.bytes_requested;
+    out->bytes_allocated = s.bytes_allocated;
+    out->bytes_cached = s.bytes_cached;
+    out->bytes_mapped = s.bytes_mapped;
+    out->bytes_released = s.bytes_released;
+    out->peak_mapped = s.peak_mapped;
+    out->alloc_failures = s.alloc_failures;
+    out->alloc_posture_nulls = s.alloc_posture_nulls;
+    out->cross_thread_frees = s.cross_thread_frees;
+    out->lock_contention = s.lock_contention;
+    out->lock_contention_measured = s.lock_contention_measured;
+    out->live_mappings = s.live_mappings;
+    out->live_spans = s.live_spans;
+    out->live_small_objects = s.live_small_objects;
+    out->live_mapping_bytes = s.live_mapping_bytes;
+    out->live_span_bytes = s.live_span_bytes;
+    out->page_size_bytes = s.page_size_bytes;
+    for (i = 0; i < MIMIR_PUBLIC_STATS_CLASS_COUNT; i++) {
+        out->span_class_size[i] = s.span_class_size[i];
+        out->span_live_objects[i] = s.span_live_objects[i];
+        out->span_total_spans[i] = s.span_total_spans[i];
+        out->span_empty_spans[i] = s.span_empty_spans[i];
+        out->span_capacity_objects[i] =
+            s.span_capacity_objects[i];
+    }
+    out->unlock_failures = s.unlock_failures;
+    out->drain_lock_failures = s.drain_lock_failures;
+    out->trim_lock_failures = s.trim_lock_failures;
+    out->free_lock_failures = s.free_lock_failures;
+    out->metadata_detections = s.metadata_detections;
+    out->metadata_collateral_refusals =
+        s.metadata_collateral_refusals;
+    out->live_release_detections = s.live_release_detections;
+    out->live_release_collateral_refusals =
+        s.live_release_collateral_refusals;
+    out->double_free_detections = s.double_free_detections;
+    out->poison_detections = s.poison_detections;
+    out->cross_thread_small_frees = s.cross_thread_small_frees;
+    out->small_frees_unrecorded = s.small_frees_unrecorded;
+    out->live_requested_bytes = s.live_requested_bytes;
+    out->live_requested_measured = s.live_requested_measured;
+    return 0;
+}
+
+/*
+ * Z-077 audit counters: the E-005 shape carried to the two
+ * Wave 9 trim / reallocarray entry points -- each counts
+ * CALLS at this L1 boundary, exactly once per invocation,
+ * whatever the outcome. They are APPENDED after the Z-074
+ * counters so every existing reader is undisturbed; like
+ * them they are declared in no installed header, read only
+ * by a test-only static build (the declarations are
+ * appended to tests/abi/mimir_audit_e005.h), and bound
+ * local in the shared library by the version script's
+ * local: * -- the .so export count is exactly the eight
+ * public entry points after Z-077, never these.
+ */
+_Alignas(64) unsigned long mimir_audit_call_trim;
+_Alignas(64) unsigned long mimir_audit_call_reallocarray;
+
+int mimir_trim(size_t pad)
+{
+    __atomic_fetch_add(&mimir_audit_call_trim, 1UL,
+                       __ATOMIC_RELAXED);
+    return mimir_core_trim(pad);
+}
+
+void *mimir_reallocarray(void *ptr, size_t nmemb, size_t size)
+{
+    __atomic_fetch_add(&mimir_audit_call_reallocarray, 1UL,
+                       __ATOMIC_RELAXED);
+    return mimir_core_reallocarray(ptr, nmemb, size);
 }
