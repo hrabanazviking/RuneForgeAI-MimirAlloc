@@ -548,6 +548,13 @@ _Alignas(64) static uint64_t mimir_stats_drain_lock_failures; /* Z-065: own 64 B
 _Alignas(64) static uint64_t mimir_stats_trim_lock_failures; /* Z-065: own 64 B line - pre-lock atomic (Z-016 rule) */
 _Alignas(64) static uint64_t mimir_stats_free_lock_failures; /* Z-065: own 64 B line - pre-lock atomic (Z-016 rule) */
 static uint64_t mimir_stats_cross_thread_frees;
+/* Z-076: small-path cross-thread half (INC-J002-01) and
+ * the unrecorded residual. Both move only under the one
+ * global lock, at the mimir_core_free courses named in
+ * mimir_core.h; the snapshot sums the small half into
+ * cross_thread_frees and reports both verbatim. */
+static uint64_t mimir_stats_cross_thread_small;
+static uint64_t mimir_stats_small_unrecorded;
 
 static void mimir_stats_peak_update_locked(void);
 
@@ -870,9 +877,11 @@ void mimir_core_diag_report(int op, int cause,
      * no-reporting baseline, and J-001 S5.4's default-on
      * reading cannot hold simultaneously with that banked
      * gate; the channel therefore ships in production,
-     * wired and proven, with emission explicitly enabled
-     * until the banking reconciliation rules on flipping
-     * the default (docs/PHASE_10_DIAGNOSTICS.md S5). The
+     * wired and proven, with emission explicitly enabled.
+     * The owed ruling was taken at Z-071: DECISION_LEDGER
+     * D-011 keeps this gate as the permanent production
+     * posture (INC-J007-01 discharged; evidence packet
+     * tests/perf/recorded_run_z13_z071.txt). The
      * gate itself is allocation-free: getenv performs no
      * allocation (a bounded scan of environ), takes no
      * lock and allocates no storage, so every bound proven
@@ -6031,6 +6040,62 @@ size_t mimir_core_trim_retained_some(size_t max_spans)
     return released;
 }
 
+/*
+ * Z-077 public-trim core (roadmap Z-077; the composition
+ * behind public mimir_trim in include/mimir_alloc.h, over
+ * the I-003 machinery above and the Z-048 pool). One lock,
+ * the same steps as mimir_core_trim_retained (TLS flush and
+ * drain, Z-065 lock-failure tally, Z-067 release report):
+ * the retained-span snapshot is taken under the lock, pad
+ * is priced in whole spans (pad rounded UP -- a partial
+ * span cannot be kept, and the rounding never keeps less
+ * than pad), and trim_some_locked releases exactly the
+ * surplus. pad == 0 keeps nothing and additionally
+ * releases the whole mapping pool (the full-trim
+ * composition of mimir_core_trim_retained); pad > 0 never
+ * touches the pool (the _some contract). If the page size
+ * cannot be read, pad cannot be priced and nothing is
+ * released -- fail-calm, never fail-trim. Returns 1 iff at
+ * least one span or pooled mapping was actually released.
+ */
+int mimir_core_trim(size_t pad)
+{
+    size_t spans;
+    size_t keep;
+    size_t released;
+    size_t pool_released = 0;
+    size_t page_size;
+
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        /* Z-065 (D-02): counted, as in the forms above. */
+        __atomic_fetch_add(&mimir_stats_trim_lock_failures,
+                           1ULL, __ATOMIC_RELAXED);
+        return 0;
+    }
+    tls_flush_locked(); /* Z-029 */
+#ifndef MIMIR_DEBUG
+    (void)tls_drain_all_locked(1);
+#endif
+    retained_snapshot_locked(&spans, NULL);
+    if (pad == 0) {
+        keep = 0;
+    } else if (mimir_platform_page_size(&page_size) !=
+                   MIMIR_PLATFORM_OK ||
+               page_size == 0) {
+        keep = spans; /* unpriceable pad: release nothing */
+    } else {
+        keep = pad / page_size + (pad % page_size != 0);
+    }
+    released = (spans > keep) ? trim_some_locked(spans - keep)
+                              : 0;
+    if (pad == 0) {
+        pool_released = pool_release_all_locked(); /* Z-048 */
+    }
+    (void)core_global_unlock();
+    z067_release_report(MIMIR_DIAG_OP_TRIM); /* Z-067 */
+    return (released > 0 || pool_released > 0) ? 1 : 0;
+}
+
 size_t mimir_core_retained_spans(void)
 {
     size_t spans;
@@ -6359,11 +6424,18 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
         &mimir_stats_trim_lock_failures, __ATOMIC_RELAXED);
     out->free_lock_failures = __atomic_load_n(
         &mimir_stats_free_lock_failures, __ATOMIC_RELAXED);
-    out->cross_thread_frees = mimir_stats_cross_thread_frees;
+    out->cross_thread_frees = mimir_stats_cross_thread_frees +
+        mimir_stats_cross_thread_small; /* Z-076: both paths */
+    out->cross_thread_small_frees =
+        mimir_stats_cross_thread_small;
+    out->small_frees_unrecorded = mimir_stats_small_unrecorded;
+    out->live_requested_bytes = 0;     /* PRICED: INC-J002-05 */
+    out->live_requested_measured = 0;  /* PRICED: INC-J002-05 */
     out->unlock_failures = __atomic_load_n(
         &mimir_stats_unlock_failures, __ATOMIC_RELAXED);
-    out->lock_contention = 0;          /* ABSENT: INC-J002-02 */
-    out->lock_contention_measured = 0; /* ABSENT: INC-J002-02 */
+    out->lock_contention =
+        mimir_platform_lock_contention(); /* Z-076: INC-J002-02 */
+    out->lock_contention_measured = 1;    /* Z-076: INC-J002-02 */
     out->live_mappings = (uint64_t)mimir_live_mappings;
     out->live_spans = (uint64_t)mimir_live_spans;
     out->live_small_objects = (uint64_t)mimir_live_small_objects;
@@ -6433,6 +6505,20 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
  * tests/core/mimir_stats_j002.h's inclusion of
  * src/core/mimir_core.h; bound local in the shared library
  * (nm -D stays exactly 4). */
+/* Z-076: lock-free reads of the two small-free tallies
+ * (single atomic loads, the Z-064 getter pattern). */
+uint64_t mimir_core_cross_thread_small_frees(void)
+{
+    return __atomic_load_n(&mimir_stats_cross_thread_small,
+                           __ATOMIC_RELAXED);
+}
+
+uint64_t mimir_core_small_frees_unrecorded(void)
+{
+    return __atomic_load_n(&mimir_stats_small_unrecorded,
+                           __ATOMIC_RELAXED);
+}
+
 uint64_t mimir_core_drain_lock_failures(void)
 {
     return __atomic_load_n(&mimir_stats_drain_lock_failures,
@@ -7505,6 +7591,59 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
     }
 }
 
+/*
+ * mimir_core_reallocarray -- Z-077 (Wave 9; roadmap Z-077),
+ * per the contracts.md S2.8 conditional rows
+ * MA-COND-REALLOCARRAY-01/-02/-03 (the namespaced surface
+ * under U-03 takes them up directly, as Z-073/Z-074 did for
+ * the aligned rows). The requested size is the product
+ * nmemb * size, contracted exactly as in
+ * mimir_core_calloc:
+ *   step 0: zero-factor gate before any arithmetic -- a
+ *     zero factor makes the product zero, which is the
+ *     U-09 case with a null ptr and the U-12 case with a
+ *     live one; BOTH are posture here (NULL, original
+ *     block live and untouched, counted as a posture null,
+ *     never routed into mimir_core_realloc) and NEITHER is
+ *     settled by this slice -- Z-078 owns the closure.
+ *   step 1: the product is checked before the
+ *     multiplication is relied on (nmemb <= SIZE_MAX / size,
+ *     with size > 0 guaranteed by step 0).
+ *   step 2: overflow is a Defined genuine failure -- NULL,
+ *     no wrapped allocation, nothing published, the
+ *     original block (if any) live, unchanged in contents
+ *     and ownership and freeable exactly as before
+ *     (MA-COND-REALLOCARRAY-02/-03 with MA-6.1-REALLOC-02).
+ *     It is counted as a genuine failure (Q-FAILED-OS) and
+ *     reported on the J-007 channel as op REALLOC / cause
+ *     ARITHMETIC with req = SIZE_MAX, the calloc overflow
+ *     shape verbatim (no product value exists to report).
+ *   step 3: any other call is exactly
+ *     mimir_core_realloc(ptr, product): NULL ptr as alloc,
+ *     same-size / shrink / grow, and failure preservation
+ *     all inherit the realloc case order above.
+ * errno is not promised (U-10).
+ */
+void *mimir_core_reallocarray(void *ptr, size_t nmemb,
+                              size_t size)
+{
+#ifdef MIMIR_LOCK_HIST
+    z19_set_op(MIMIR_LH_OP_REALLOC);
+#endif
+    if (nmemb == 0 || size == 0) {
+        mimir_stats_note_posture(); /* J-002: U-09/U-12 */
+        return NULL;
+    }
+    if (nmemb > SIZE_MAX / size) {
+        mimir_stats_note_failure(); /* J-002: Q-FAILED-OS */
+        mimir_core_diag_report(MIMIR_DIAG_OP_REALLOC,
+                               MIMIR_DIAG_CAUSE_ARITHMETIC,
+                               (uint64_t)SIZE_MAX);
+        return NULL;
+    }
+    return mimir_core_realloc(ptr, nmemb * size);
+}
+
 void mimir_core_free(void *ptr)
 {
 #ifdef MIMIR_LOCK_HIST
@@ -7554,6 +7693,12 @@ void mimir_core_free(void *ptr)
                     } else {
                         small_free_locked(ptr);
                     }
+                    /* Z-076 (INC-J002-01): this free's
+                     * recorded owner is another thread and
+                     * the block was a live span object --
+                     * the small-path cross-thread event,
+                     * counted exactly once, under the lock. */
+                    mimir_stats_cross_thread_small += 1;
                     tls_owner_clear(ptr);
                     (void)core_global_unlock();
                     z067_release_report(MIMIR_DIAG_OP_FREE);
@@ -7591,6 +7736,9 @@ void mimir_core_free(void *ptr)
                     } else {
                         small_free_locked(ptr);
                     }
+                    /* Z-076 (INC-J002-01): as the
+                     * non-shard course above. */
+                    mimir_stats_cross_thread_small += 1;
                     tls_owner_clear(ptr);
                     (void)core_shard_unlock(fshard);
                     z067_release_report(MIMIR_DIAG_OP_FREE);
@@ -7649,6 +7797,11 @@ void mimir_core_free(void *ptr)
 #ifndef MIMIR_LOCK_SHARD
         if (find_span_for_free_locked(ptr) != NULL) {
             small_free_locked(ptr);
+            /* Z-076 (INC-J002-01 residual): no owner
+             * record classified this free, so its thread
+             * relation is unknown -- counted as unrecorded,
+             * never as cross-thread. */
+            mimir_stats_small_unrecorded += 1;
 #ifndef MIMIR_DEBUG
             /* Z-029 fallback accounting: a small block
              * with no owner record (table pressure; slice
@@ -7674,6 +7827,9 @@ void mimir_core_free(void *ptr)
                 mimir_shard_hint = sh;
                 if (find_span_for_free_locked(ptr) != NULL) {
                     small_free_locked(ptr);
+                    /* Z-076: unrecorded residual, as the
+                     * non-shard course above. */
+                    mimir_stats_small_unrecorded += 1;
                     tls.remote_frees_out += 1;
                     found = 1;
                 }
@@ -7700,8 +7856,9 @@ void mimir_core_free(void *ptr)
      * bookkeeping still describes actual memory
      * (Invariant 2), and this call simply returns with the
      * block still LIVE. */
-    {   /* J-002 cross_thread_frees (PARTIAL, INC-J002-01):
-         * mapping-path blocks only -- the reserve page
+    {   /* J-002 cross_thread_frees, mapping half (the
+         * small half is counted at the Z-076 courses above;
+         * INC-J002-01) -- the reserve page
          * past the descriptor recorded the allocating
          * thread at publication; the realloc transfer retire does NOT
          * pass through here and is never counted as a free. */
@@ -7731,4 +7888,131 @@ void mimir_core_free(void *ptr)
      * mapping are dangling; later use is use-after-free UB
      * and a second free is double-free UB (S11.2 step 9). */
     (void)core_global_unlock();
+}
+
+/*
+ * Z-075 -- usable size (Wave 9; roadmap Z-075, decision
+ * D-012 in docs/DECISION_LEDGER.md): the exact usable
+ * extent of a live block, by analogy under U-03 to
+ * contracts.md MA-COND-USABLE-01/-02, with the V-05
+ * per-target semantics DEFINED by D-012 as follows --
+ * the answer is read from the allocator's own records,
+ * never computed from the request and never guessed:
+ *   - a span-registry block (any request the class
+ *     machinery served, 1..1024 bytes at publication):
+ *     exactly its span's class size. No per-object
+ *     requested-size record exists under the G-002 span
+ *     layout (INC-G003-03), and the class extent is the
+ *     block's whole usable extent -- every byte of it is
+ *     the caller's to use, which the slice's tests prove
+ *     by filling and re-reading the full class extent.
+ *   - a mapping-registry block (requests above the
+ *     cutoff, and every aligned block above the family
+ *     floor): exactly the descriptor's usable_size,
+ *     which publication wrote as mapping_length -
+ *     usable_offset and descriptor_is_live revalidates
+ *     on this very lookup. A realloc shrink lowers only
+ *     the requested-size record, so the answer after a
+ *     shrink is still the mapping's full usable extent
+ *     (those bytes remain the caller's; the answer is
+ *     the extent, not the last request).
+ *   - NULL: 0 (MA-COND-USABLE-02's null case, defined
+ *     for this target by D-012; glibc agrees).
+ *   - a pointer the registries can determine is not a
+ *     live block -- foreign, interior, or already freed
+ *     (on a span's free list, retired or pooled in the
+ *     mapping registry, or resident in the CALLING
+ *     thread's TLS bin): 0, by the non-destructive
+ *     course of free's S8.3 posture, with the defined
+ *     return a query can give. The lookup never
+ *     dereferences the argument: ownership is decided
+ *     by walking allocator-owned registry links and
+ *     comparing pointer values, exactly as in free
+ *     (the span walk's free-list reads are of
+ *     allocator-owned span pages, under the J-006
+ *     bounds discipline).
+ *   - lock failure at entry: 0 (the F-07 posture
+ *     carried to a query: nothing can be proven, so
+ *     nothing is claimed). This branch cannot be
+ *     triggered through the public API on a healthy
+ *     host -- no fault-injection hook is wired into
+ *     this suite -- and rests on code inspection, the
+ *     INC-C005-03 posture for such branches.
+ * The one residence no other thread can distinguish
+ * from live is a block sitting in ANOTHER thread's TLS
+ * bin: the cache holds no cross-thread identity index
+ * by design (Z-028 contract S9: no tid-indexed shared
+ * array), so such a pointer is answered from the span
+ * registry as its class extent. Asking after a block
+ * another thread has freed is use-after-free -- UB
+ * across the whole family (MA-COND-USABLE-03 states no
+ * behaviour for a released argument) -- and D-012
+ * records this boundary rather than papering over it;
+ * the calling thread's own bin IS checked by identity
+ * below, so a same-thread free is always answered 0.
+ * The call modifies nothing: no counter moves, no
+ * record changes; the only state it touches is the
+ * calling thread's own pending TLS accounting, which
+ * it flushes under the lock first, exactly as every
+ * other locked entry point does.
+ */
+#ifndef MIMIR_DEBUG
+/* Identity scan of the calling thread's own TLS bins:
+ * a block resident there has been freed by this thread
+ * and not yet drained to its span's free list, so the
+ * span registry alone would still call it live. The
+ * bins are thread-local static storage (zeroed before
+ * first use, so the scan is safe on a thread that has
+ * never allocated); no lock and no cache
+ * initialisation are needed to read them. */
+static int z075_own_bin_contains(const void *ptr)
+{
+    size_t ci;
+    size_t i;
+
+    for (ci = 0; ci < MIMIR_TLS_CLASS_COUNT; ci++) {
+        for (i = 0; i < tls.bin_len[ci]; i++) {
+            if (tls.bins[ci][i] == ptr) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+#endif /* !MIMIR_DEBUG */
+
+size_t mimir_core_usable_size(const void *ptr)
+{
+    struct mimir_descriptor *desc;
+    struct mimir_span_header *span;
+    size_t result = 0;
+
+    if (ptr == NULL) {
+        return 0;
+    }
+#ifndef MIMIR_DEBUG
+    if (z075_own_bin_contains(ptr)) {
+        return 0; /* freed into this thread's own bin */
+    }
+#endif
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return 0; /* F-07 posture: nothing can be proven */
+    }
+    tls_flush_locked(); /* Z-029: as every locked entry */
+    desc = find_candidate_locked((void *)ptr);
+    if (desc != NULL && descriptor_is_live(desc)) {
+        result = desc->usable_size;
+        (void)core_global_unlock();
+        return result;
+    }
+#ifdef MIMIR_LOCK_SHARD
+    span = find_span_live_any_locked((void *)ptr);
+#else
+    span = find_span_live_locked((void *)ptr);
+#endif
+    if (span != NULL) {
+        result = span->class_size;
+    }
+    (void)core_global_unlock();
+    return result;
 }
