@@ -29,6 +29,7 @@
     mimir_realloc;
     mimir_aligned_alloc;
     mimir_posix_memalign;
+    mimir_stats_snapshot;
   local:
     *;
 };

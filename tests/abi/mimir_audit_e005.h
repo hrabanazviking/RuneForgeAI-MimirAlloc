@@ -55,6 +55,7 @@ extern unsigned long mimir_audit_call_free;
  * original four declarations above are unchanged. */
 extern unsigned long mimir_audit_call_aligned_alloc;
 extern unsigned long mimir_audit_call_posix_memalign;
+extern unsigned long mimir_audit_call_stats_snapshot; /* Z-076 */
 extern unsigned long mimir_audit_alloc_published;
 extern unsigned long mimir_audit_mapping_retired;
 
