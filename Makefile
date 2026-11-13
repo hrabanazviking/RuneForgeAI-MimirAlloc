@@ -40,7 +40,7 @@
 #        run is tests/concurrency/recorded_run_d004.txt.
 
 CC      = cc
-CFLAGS  = -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -O2 -flto
+CFLAGS  = -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -O3
 # K-004 (Phase 11): -O2 added to the shipped CFLAGS on measured
 # evidence only (docs/PHASE_11_PERFORMANCE_K004.md; bench
 # tests/core/bench_k004.c, recorded run tests/core/
@@ -63,6 +63,28 @@ CFLAGS  = -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -O2 -flto
 # objects - link it with -flto in CFLAGS (every in-tree
 # consumer does); Z-096 re-trials the flag set on the
 # near-final core. No source or ABI change.
+# Z-096 (Z13 line): final flag matrix on the near-final core
+# (tests/perf/recorded_run_z13_z096.txt; runner tests/perf/
+# run_z096.sh, summarizer tests/perf/summarize_z096.py; bench
+# tests/perf/bench_k002.c mimir leg, allocator objects only,
+# bench TU -O2 in every leg; full 2x2x2 factorial over
+# -O2/-O3 x -march=native x -flto, 9 reps interleaved, two
+# clean runs agree; a third run under co-tenant load agrees
+# on adoption and is cited as corroboration only): -O3
+# ADOPTED (small_churn 33.72->29.55 ns/op +12.4%,
+# mixed_batch 30.79->28.68 +6.9% vs -O2 in run A2, replicated
+# +12.5%/+8.6% in run A3; large_batch and mixed_lifecycle
+# TIE; vs the old shipped -O2 -flto set -O3 is WIN on both
+# small-path workloads, +11.1%/+8.1%). -march=native NOT
+# adopted (mixed_batch -6.7% LOSS in A2, -4.8% in A3).
+# -flto NOT re-adopted: its Z-035 small-path wins are gone
+# on this core (isolated LTO leg TIE on every workload in
+# both clean runs), so CFLAGS drop -flto and the five .so
+# link lines lose -flto with it; the static archive again
+# holds plain objects. The Z-064/Z-065 leaf objects keep
+# their -fno-lto (a no-op under this set) and their
+# comments record the pre-Z-096 build fact. Shipped set:
+# -O3. No source or ABI change.
 # J-004 debug flavour (docs/PHASE_10_FOUNDATION_PLAN.md S5.1;
 # docs/PHASE_10_DEBUG_REDZONES.md): `make DEBUG=1` adds
 # -DMIMIR_DEBUG=1 and directs ALL objects to build-debug/,
@@ -267,7 +289,7 @@ $(PICDIR)/mimir_platform_pic.o: src/platform/mimir_platform.c src/platform/mimir
 	$(CC) $(CFLAGS) -fPIC -fvisibility=hidden -c src/platform/mimir_platform.c -o $@
 
 $(BUILD)/libmimiralloc.so: $(PICOBJS) $(MAPFILE) | $(BUILD)
-	$(CC) -flto -shared -Wl,--version-script=$(MAPFILE) -o $@ $(PICOBJS) -pthread
+	$(CC) -shared -Wl,--version-script=$(MAPFILE) -o $@ $(PICOBJS) -pthread
 
 lib: $(BUILD)/libmimiralloc.so
 
@@ -1459,7 +1481,7 @@ $(DPICDIR)/mimir_platform_pic.o: src/platform/mimir_platform.c src/platform/mimi
 	$(CC) $(DCFLAGS) -fPIC -fvisibility=hidden -c src/platform/mimir_platform.c -o $@
 
 $(DBUILD)/libmimiralloc.so: $(DPICOBJS) $(MAPFILE) | $(DBUILD)
-	$(CC) -flto -shared -Wl,--version-script=$(MAPFILE) -o $@ $(DPICOBJS) -pthread
+	$(CC) -shared -Wl,--version-script=$(MAPFILE) -o $@ $(DPICOBJS) -pthread
 
 lib-debug: $(DBUILD)/libmimiralloc.so
 
@@ -1543,6 +1565,24 @@ test-z070: $(BUILD)/test_z070_dfree
 
 .PHONY: test-z070
 
+# Z-103: corruption chaos evidence
+# (tests/core/test_z103_chaos.c), built against the
+# internal stats / diag / integrity / drain / trim
+# surfaces (shape (b) headers under tests/core/).
+# Standalone target `make test-z103`; NOT part of
+# `make test`.
+
+$(BUILD)/test_z103_chaos.o: tests/core/test_z103_chaos.c include/mimir_alloc.h tests/core/mimir_stats_j002.h tests/core/mimir_diag_j007.h tests/core/mimir_integrity_j006.h tests/core/mimir_drain_h001.h tests/core/mimir_trim_i003.h | $(BUILD)
+	$(CC) $(CFLAGS) -Itests/core -c tests/core/test_z103_chaos.c -o $@
+
+$(BUILD)/test_z103_chaos: $(LIBOBJS) $(BUILD)/test_z103_chaos.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_z103_chaos.o -o $@ -lpthread
+
+test-z103: $(BUILD)/test_z103_chaos
+	./$(BUILD)/test_z103_chaos
+
+.PHONY: test-z103
+
 # J-007: Phase 10 allocation-free diagnostics evidence
 # test - the test under tests/core/ (test_j007.c) verifies
 # the diagnostics channel of docs/PHASE_10_DIAGNOSTICS.md
@@ -1620,7 +1660,7 @@ $(HARD)/pic/mimir_platform_pic.o: src/platform/mimir_platform.c src/platform/mim
 	$(CC) $(HCFLAGS) -fPIC -fvisibility=hidden -c src/platform/mimir_platform.c -o $@
 
 $(HARD)/libmimiralloc.so: $(HARDPIC) $(MAPFILE) | $(HARD)
-	$(CC) -flto -shared $(HARDLINK) -Wl,--version-script=$(MAPFILE) -o $@ $(HARDPIC) -pthread
+	$(CC) -shared $(HARDLINK) -Wl,--version-script=$(MAPFILE) -o $@ $(HARDPIC) -pthread
 
 lib-hardened: $(HARD)/libmimiralloc.so
 
@@ -1811,7 +1851,7 @@ LIBDIR        = $(PREFIX)/lib
 INCLUDEDIR    = $(PREFIX)/include
 
 $(VLIB): $(PICOBJS) $(MAPFILE) VERSION | $(BUILD)
-	$(CC) -flto -shared -Wl,--version-script=$(MAPFILE) -Wl,-soname,$(VSONAME) -o $@ $(PICOBJS) -pthread
+	$(CC) -shared -Wl,--version-script=$(MAPFILE) -Wl,-soname,$(VSONAME) -o $@ $(PICOBJS) -pthread
 
 $(BUILD)/$(VSONAME): $(VLIB)
 	ln -sf libmimiralloc.so.$(MIMIR_VERSION) $@
@@ -2291,7 +2331,7 @@ $(PICDIR)/mimir_interpose_pic.o: src/api/mimir_interpose.c include/mimir_alloc.h
 	$(CC) $(CFLAGS) -fno-builtin -fPIC -fvisibility=default -c src/api/mimir_interpose.c -o $@
 
 $(IPOLIB): $(PICOBJS) $(PICDIR)/mimir_interpose_pic.o $(IPOMAP) | $(BUILD)
-	$(CC) -flto -shared -Wl,--version-script=$(IPOMAP) -o $@ $(PICOBJS) $(PICDIR)/mimir_interpose_pic.o -pthread
+	$(CC) -shared -Wl,--version-script=$(IPOMAP) -o $@ $(PICOBJS) $(PICDIR)/mimir_interpose_pic.o -pthread
 
 lib-interpose: $(IPOLIB)
 
@@ -2393,6 +2433,44 @@ test-z086: $(IPOLIB)
 .PHONY: test-z086
 
 # ------------------------------------------------------------------
+# Z-087: Aesir boundary trial (tests/abi/run_z087.sh) - the
+# Aesir CPU engine on this host (source run via the Aesir
+# seat's canonical pixi/mojo road, read-only toward the
+# Aesir forge) plain vs under the Z-082 interposing variant;
+# the script is the trial and its stdout is the recorded run
+# (tests/abi/recorded_run_z13_z087.txt). Standalone via
+# `make test-z087`; NOT part of `make test` (standing gate
+# counts untouched).
+
+test-z087: $(IPOLIB)
+	bash tests/abi/run_z087.sh
+
+.PHONY: test-z087
+# ------------------------------------------------------------------
+# Z-088 (Wave 10): failure drills under preload
+# (tests/abi/run_z088.sh) -- corruption and kill drills
+# inside processes preloaded with the Z-082 interposing
+# variant; the victim (tests/abi/drill_z088.c) is an
+# ordinary glibc consumer linked against no MimirAlloc
+# artifact (-ldl only, for the dlsym-resolved public
+# statistics snapshot), compiled -fno-builtin so no
+# builtin malloc-family assumption can rewrite the
+# drill calls. The runner is the battery and its stdout
+# is the recorded run
+# (tests/abi/recorded_run_z13_z088.txt). Standalone via
+# `make test-z088`; NOT part of `make test` (standing
+# gate counts untouched).
+# ------------------------------------------------------------------
+$(BUILD)/drill_z088.o: tests/abi/drill_z088.c | $(BUILD)
+	$(CC) $(CFLAGS) -fno-builtin -c tests/abi/drill_z088.c -o $@
+
+$(BUILD)/drill_z088: $(BUILD)/drill_z088.o
+	$(CC) $(CFLAGS) $(BUILD)/drill_z088.o -o $@ -ldl
+
+test-z088: $(IPOLIB) $(BUILD)/drill_z088
+	bash tests/abi/run_z088.sh
+
+.PHONY: test-z088
 # Z-089: rollback and never-preload packet
 # (tests/abi/run_z089.sh) - one-variable rollback proven
 # from a broken state: a harness process spawned by the
@@ -2410,3 +2488,146 @@ test-z089: $(IPOLIB)
 	bash tests/abi/run_z089.sh
 
 .PHONY: test-z089
+# ------------------------------------------------------------------
+# Z-092: batch API prototype contract
+# (tests/contract/run_z092.sh) -- bulk same-class
+# alloc/free over the Wave-4 TLS cache, shaped by
+# Z-091's F-4 verdict; contract header
+# tests/contract/mimir_batch_z092.h, slice doc
+# docs/Z13_Z092_BATCH_API_PROTOTYPE.md. The runner
+# builds the suite against the library OBJECTS
+# (test-only static link), runs it, and proves the
+# prototype is not a public symbol (nm -D: exactly
+# the 10 public exports, zero mimir_batch_* names).
+# Standalone via `make test-z092`; NOT part of
+# `make test` (standing gate counts untouched).
+# ------------------------------------------------------------------
+test-z092:
+	bash tests/contract/run_z092.sh
+
+.PHONY: test-z092
+# ------------------------------------------------------------------
+# Z-094: real workload traces
+# (tests/perf/mimir_trace_z094.c) -- audit-hook
+# LD_PRELOAD tracer shim forwarding to glibc and
+# logging every malloc-family call; canonical traces
+# in tests/perf/traces/ (python import storm, git
+# object churn, Ollama session) are captured once by
+# tests/perf/capture_z094.sh and verified by replay
+# (tests/perf/replay_z094.py) on glibc and mimir legs
+# via tests/perf/run_z094.sh. Slice doc
+# docs/Z13_Z094_REAL_WORKLOAD_TRACES.md.
+# Standalone via `make test-z094`; NOT part of
+# `make test` (standing gate counts untouched).
+# ------------------------------------------------------------------
+$(BUILD)/libmimirtrace_z094.so: tests/perf/mimir_trace_z094.c | $(BUILD)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -shared -fPIC -fno-builtin tests/perf/mimir_trace_z094.c -o $@ -ldl
+
+trace-lib-z094: $(BUILD)/libmimirtrace_z094.so
+
+.PHONY: trace-lib-z094
+
+test-z094:
+	bash tests/perf/run_z094.sh
+
+.PHONY: test-z094
+
+# ------------------------------------------------------------------
+# Z-102: memory-pressure chaos (tests/perf/probe_z102.c,
+# modes dense / small / poll / budget / heritage; runner
+# tests/perf/run_z102.sh) -- cgroup ceilings (4 GiB,
+# 16 GiB, systemd user scopes holding only the probe)
+# over allocation storms on both allocator legs
+# (probe_z102_mimir links the production LIBOBJS;
+# probe_z102_glibc is the -DLEG_GLIBC control, the
+# bench_k002 pattern). The runner is the battery and
+# its stdout is the recorded run
+# (tests/perf/recorded_run_z13_z102.txt); the slice
+# report is docs/Z13_Z102_MEMORY_PRESSURE_CHAOS.md.
+# Standalone via `make test-z102`; NOT part of
+# `make test` (standing gate counts untouched).
+# ------------------------------------------------------------------
+$(BUILD)/probe_z102.o: tests/perf/probe_z102.c include/mimir_alloc.h src/core/mimir_core.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/perf/probe_z102.c -o $@
+
+$(BUILD)/probe_z102_mimir: $(LIBOBJS) $(BUILD)/probe_z102.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/probe_z102.o -o $@
+
+$(BUILD)/probe_z102_glibc.o: tests/perf/probe_z102.c | $(BUILD)
+	$(CC) $(CFLAGS) -DLEG_GLIBC -c tests/perf/probe_z102.c -o $@
+
+$(BUILD)/probe_z102_glibc: $(BUILD)/probe_z102_glibc.o
+	$(CC) $(CFLAGS) $(BUILD)/probe_z102_glibc.o -o $@
+
+probe-z102: $(BUILD)/probe_z102_mimir $(BUILD)/probe_z102_glibc
+
+.PHONY: probe-z102
+
+test-z102: probe-z102
+	bash tests/perf/run_z102.sh
+
+.PHONY: test-z102
+
+# ------------------------------------------------------------------
+# Z-104: sanitizer and warning matrix (tests/abi/run_z104.sh)
+# -- ASan/UBSan/both builds of the full suite plus the M-003
+# extended warning gates on the three shipped flavours on
+# x86-64, with detection controls (tests/abi/probe_z104.c)
+# proving the sanitizers can see and measuring the ASan
+# coverage boundary for mimir-served spans. Slice doc
+# docs/Z13_Z104_SANITIZER_WARNING_MATRIX.md; recorded run
+# tests/abi/recorded_run_z13_z104.txt. Standalone via
+# `make test-z104`; NOT part of `make test` (standing gate
+# counts untouched).
+# ------------------------------------------------------------------------
+test-z104:
+	bash tests/abi/run_z104.sh
+
+.PHONY: test-z104
+# ------------------------------------------------------------------
+# Z-105: release engineering (tests/abi/run_z105.sh) --
+# the version-packet evidence and reproducible-build
+# proof on this host: two full clean builds staged
+# outside the tree, compared hash by hash; surface
+# proofs (13 default / 20 interpose exports, SONAME,
+# batch prototype not public); staged install + E-004
+# consumer proof; sha256sum -c from a fresh directory.
+# Slice doc docs/Z13_Z105_RELEASE_ENGINEERING.md;
+# decision D-017. Standalone via `make test-z105`;
+# NOT part of `make test` (standing gate counts
+# untouched).
+# ------------------------------------------------------------------
+test-z105:
+	bash tests/abi/run_z105.sh
+
+.PHONY: test-z105
+# ------------------------------------------------------------------
+# Z-109: Wave 13 reserve (pool choice: API fuzz at scale) --
+# libFuzzer-style harness over the FULL public surface
+# (tests/fuzz/fuzz_z109.c; slice doc
+# docs/Z13_Z109_API_FUZZ.md; recorded run
+# tests/fuzz/recorded_run_z13_z109.txt). Two binaries from
+# one source: the plain harness and an injection build
+# (-DZ109_INJECT) linked with the I-004 fault shim under
+# -Wl,--wrap on the four L6 entries, arming single-shot
+# mmap refusals (the D-09 coverage gap). The shim object
+# rule above (test-i004) is reused, not duplicated.
+# Standalone via `make test-fuzz-z109`; NOT part of
+# `make test` (standing gate counts untouched).
+# ------------------------------------------------------------------
+$(BUILD)/fuzz_z109.o: tests/fuzz/fuzz_z109.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/fuzz/fuzz_z109.c -o $@
+
+$(BUILD)/fuzz_z109: $(LIBOBJS) $(BUILD)/fuzz_z109.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/fuzz_z109.o -o $@
+
+$(BUILD)/fuzz_z109_inject.o: tests/fuzz/fuzz_z109.c include/mimir_alloc.h tests/core/mimir_fault_i004.h | $(BUILD)
+	$(CC) $(CFLAGS) -DZ109_INJECT -c tests/fuzz/fuzz_z109.c -o $@
+
+$(BUILD)/fuzz_z109_inject: $(LIBOBJS) $(BUILD)/mimir_fault_shim_i004.o $(BUILD)/fuzz_z109_inject.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/mimir_fault_shim_i004.o $(BUILD)/fuzz_z109_inject.o -Wl,--wrap=mimir_platform_map_acquire -Wl,--wrap=mimir_platform_map_release -Wl,--wrap=mimir_platform_global_lock -Wl,--wrap=mimir_platform_page_size -o $@
+
+test-fuzz-z109: $(BUILD)/fuzz_z109 $(BUILD)/fuzz_z109_inject
+	./tests/fuzz/run_fuzz_z109.sh ./$(BUILD)/fuzz_z109 ./$(BUILD)/fuzz_z109_inject
+
+.PHONY: test-fuzz-z109
