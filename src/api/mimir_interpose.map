@@ -1,6 +1,6 @@
 /* mimir_interpose.map - MimirAlloc Z-082: export contract
  * of the OPT-IN interposing library,
- * build/libmimiralloc_interpose.so (decision D-014).
+ * build/libmimiralloc_interpose.so (decision D-015).
  *
  * The defined dynamic exports are exactly twenty names:
  * the ten public namespaced entry points of

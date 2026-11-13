@@ -10,7 +10,7 @@
  * any LIBOBJS consumer: the default library keeps exactly
  * its ten namespaced mimir_* exports and interposes
  * nothing (limitation L-01 stands for the default build;
- * decision D-014 in docs/DECISION_LEDGER.md; the slice
+ * decision D-015 in docs/DECISION_LEDGER.md; the slice
  * record is docs/Z13_Z082_INTERPOSING_VARIANT.md).
  *
  * Each function below defines ONE standard malloc-family

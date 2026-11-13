@@ -23,7 +23,7 @@ chk() { if [ "$1" -eq 0 ]; then echo "  [ok] $2"; else echo "  [FAIL] $2"; FAIL=
 LIBC=/lib/x86_64-linux-gnu/libc.so.6
 
 # The audit basis: the malloc-family symbol lists for
-# THIS host's glibc, classified by disposition (D-014).
+# THIS host's glibc, classified by disposition (D-015).
 INTERPOSED="malloc free cfree calloc realloc reallocarray aligned_alloc posix_memalign malloc_usable_size malloc_trim"
 MISSING_NAMED="memalign valloc pvalloc mallopt mallinfo mallinfo2 malloc_info malloc_stats mcheck mcheck_pedantic mcheck_check_all mprobe mallwatch mtrace muntrace memalignment free_sized free_aligned_sized"
 INTERNAL_ALIASES="__libc_malloc __libc_free __libc_calloc __libc_realloc __libc_reallocarray __libc_memalign __libc_valloc __libc_pvalloc __libc_mallinfo __libc_mallopt __malloc_hook __free_hook __realloc_hook __memalign_hook __malloc_initialize_hook"

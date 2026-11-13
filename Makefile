@@ -2158,8 +2158,104 @@ test-z078: $(BUILD)/test_z078 $(BUILD)/test_z078_dyn $(BUILD)/test_z078_cpp $(BU
 
 .PHONY: test-z078
 
+# Z-079: budget enforcement evidence
+# (tests/core/test_z079_budget.c), built against the
+# internal budget / stats surfaces (shape (b) headers
+# under tests/core/). Standalone target
+# `make test-z079`; NOT part of `make test`.
+
+$(BUILD)/test_z079_budget.o: tests/core/test_z079_budget.c include/mimir_alloc.h tests/core/mimir_stats_j002.h tests/core/mimir_budget_z079.h | $(BUILD)
+	$(CC) $(CFLAGS) -Itests/core -c tests/core/test_z079_budget.c -o $@
+
+$(BUILD)/test_z079_budget: $(LIBOBJS) $(BUILD)/test_z079_budget.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_z079_budget.o -o $@
+
+test-z079: $(BUILD)/test_z079_budget
+	./$(BUILD)/test_z079_budget
+
+.PHONY: test-z079
 # ------------------------------------------------------------------
-# Z-082 (Wave 10, L-01's opt-in route; decision D-014):
+# Z-080: SONAME, versioning, install (D-07) -- the M-007
+# versioned library (above) proven on this host against the
+# current ten-symbol surface, plus the consumer route that
+# records the versioned name. The consumer under tests/abi/
+# (test_z080_dyn.c) links ONLY against the versioned library
+# file build/libmimiralloc.so.$(MIMIR_VERSION), whose SONAME
+# is libmimiralloc.so.$(ABI_EPOCH): its DT_NEEDED therefore
+# names the SONAME -- the versioned identity -- never the
+# unversioned build-tree name the E-002 route records. It
+# runs through an $ORIGIN rpath, resolving the SONAME
+# symlink the lib-versioned target lays down beside it.
+# Standalone via `make test-z080`; NOT part of `make test`
+# (standing gate counts untouched). The full recorded run
+# (staging-prefix install, the staged ldconfig proof, and
+# the staged consumer) is tests/abi/run_z080.sh, filed as
+# tests/abi/recorded_run_z13_z080.txt; the ldconfig story is
+# written down in docs/SHARED_LIBRARY_BUILD.md (Z-080
+# section).
+# ------------------------------------------------------------------
+$(BUILD)/test_z080_dyn.o: tests/abi/test_z080_dyn.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/abi/test_z080_dyn.c -o $@
+
+$(BUILD)/test_z080_dyn: $(VLIB) $(BUILD)/$(VSONAME) $(BUILD)/test_z080_dyn.o
+	$(CC) $(CFLAGS) $(BUILD)/test_z080_dyn.o $(VLIB) -Wl,-rpath,'$$ORIGIN' -o $@
+
+test-z080: $(BUILD)/test_z080_dyn
+	./$(BUILD)/test_z080_dyn
+
+.PHONY: test-z080
+
+# ------------------------------------------------------------------
+# Z-081 (Wave 9, D-10): contracts appendix and ABI audit.
+# The static audit test (tests/abi/test_z081.c, LIBOBJS
+# link so all ten E-005 audit counters are readable and
+# reconciled one-per-public-symbol), the dynamic C
+# consumer (test_z081_dyn.c) and the C++ consumer
+# (test_z081_cpp.cpp), both linked ONLY against
+# build/libmimiralloc.so in the E-002/E-007 route, and
+# the header-only self-containment objects (C and C++),
+# which take all ten prototypes by address. Standalone
+# via `make test-z081`; NOT part of `make test`
+# (standing gate counts untouched). The full ABI
+# recorded run (nm -D, three-way agreement, absence
+# proofs, and the Appendix A documentation gate) is
+# tests/abi/run_z081.sh, filed as
+# tests/abi/recorded_run_z13_z081.txt; the audit report
+# is docs/Z13_Z081_ABI_AUDIT.md.
+# ------------------------------------------------------------------
+$(BUILD)/test_z081.o: tests/abi/test_z081.c include/mimir_alloc.h tests/abi/mimir_audit_e005.h | $(BUILD)
+	$(CC) $(CFLAGS) -Itests/abi -c tests/abi/test_z081.c -o $@
+
+$(BUILD)/test_z081: $(LIBOBJS) $(BUILD)/test_z081.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_z081.o -o $@
+
+$(BUILD)/test_z081_dyn.o: tests/abi/test_z081_dyn.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/abi/test_z081_dyn.c -o $@
+
+$(BUILD)/test_z081_dyn: $(BUILD)/libmimiralloc.so $(BUILD)/test_z081_dyn.o
+	$(CC) $(CFLAGS) $(BUILD)/test_z081_dyn.o -L$(BUILD) -lmimiralloc -Wl,-rpath,'$$ORIGIN' -o $@
+
+$(BUILD)/test_z081_cpp.o: tests/abi/test_z081_cpp.cpp include/mimir_alloc.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c tests/abi/test_z081_cpp.cpp -o $@
+
+$(BUILD)/test_z081_cpp: $(BUILD)/libmimiralloc.so $(BUILD)/test_z081_cpp.o
+	$(CXX) $(CXXFLAGS) $(BUILD)/test_z081_cpp.o -L$(BUILD) -lmimiralloc -Wl,-rpath,'$$ORIGIN' -o $@
+
+$(BUILD)/header_only_z081_c.o: tests/abi/header_only_z081.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/abi/header_only_z081.c -o $@
+
+$(BUILD)/header_only_z081_cpp.o: tests/abi/header_only_z081.cpp include/mimir_alloc.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c tests/abi/header_only_z081.cpp -o $@
+
+test-z081: $(BUILD)/test_z081 $(BUILD)/test_z081_dyn $(BUILD)/test_z081_cpp $(BUILD)/header_only_z081_c.o $(BUILD)/header_only_z081_cpp.o
+	./$(BUILD)/test_z081
+	./$(BUILD)/test_z081_dyn
+	./$(BUILD)/test_z081_cpp
+
+.PHONY: test-z081
+
+# ------------------------------------------------------------------
+# Z-082 (Wave 10, L-01's opt-in route; decision D-015):
 # the interposing variant -- an OPT-IN build whose library
 # interposes the malloc family. src/api/mimir_interpose.c
 # defines the ten standard names with direct namespaced
@@ -2234,3 +2330,50 @@ test-z082: $(BUILD)/test_z082 $(BUILD)/test_z082_dyn $(BUILD)/test_z082_cpp $(BU
 	LD_PRELOAD=$(CURDIR)/$(IPOLIB) ./$(BUILD)/test_z082_pre | grep -q 'PRELOAD-VERDICT: MIMIR'
 
 .PHONY: lib-interpose test-z082
+
+# ------------------------------------------------------------------
+# Z-083: memalign-family ABI + contract evidence -- the
+# static contract test (tests/abi/test_z083.c, LIBOBJS link
+# so the appended E-005 audit counters and the internal
+# J-002 stats snapshot are readable), the dynamic C
+# consumer (test_z083_dyn.c) and the C++ consumer
+# (test_z083_cpp.cpp), both linked ONLY against
+# build/libmimiralloc.so in the E-002/E-007 route, and the
+# header-only self-containment objects (C and C++).
+# Standalone via `make test-z083`; NOT part of `make test`
+# (standing gate counts untouched). The full ABI recorded
+# run (nm -D, DT_NEEDED, undefined-symbol and absence
+# proofs, plus the host glibc allocation-symbol inventory
+# the gap list is built from) is tests/abi/run_z083.sh,
+# filed as tests/abi/recorded_run_z13_z083.txt.
+# ------------------------------------------------------------------
+$(BUILD)/test_z083.o: tests/abi/test_z083.c include/mimir_alloc.h tests/abi/mimir_audit_e005.h tests/core/mimir_stats_j002.h src/core/mimir_core.h | $(BUILD)
+	$(CC) $(CFLAGS) -Itests/abi -Itests/core -c tests/abi/test_z083.c -o $@
+
+$(BUILD)/test_z083: $(LIBOBJS) $(BUILD)/test_z083.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_z083.o -o $@
+
+$(BUILD)/test_z083_dyn.o: tests/abi/test_z083_dyn.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/abi/test_z083_dyn.c -o $@
+
+$(BUILD)/test_z083_dyn: $(BUILD)/libmimiralloc.so $(BUILD)/test_z083_dyn.o
+	$(CC) $(CFLAGS) $(BUILD)/test_z083_dyn.o -L$(BUILD) -lmimiralloc -Wl,-rpath,'$$ORIGIN' -o $@
+
+$(BUILD)/test_z083_cpp.o: tests/abi/test_z083_cpp.cpp include/mimir_alloc.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c tests/abi/test_z083_cpp.cpp -o $@
+
+$(BUILD)/test_z083_cpp: $(BUILD)/libmimiralloc.so $(BUILD)/test_z083_cpp.o
+	$(CXX) $(CXXFLAGS) $(BUILD)/test_z083_cpp.o -L$(BUILD) -lmimiralloc -Wl,-rpath,'$$ORIGIN' -o $@
+
+$(BUILD)/header_only_z083_c.o: tests/abi/header_only_z083.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/abi/header_only_z083.c -o $@
+
+$(BUILD)/header_only_z083_cpp.o: tests/abi/header_only_z083.cpp include/mimir_alloc.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c tests/abi/header_only_z083.cpp -o $@
+
+test-z083: $(BUILD)/test_z083 $(BUILD)/test_z083_dyn $(BUILD)/test_z083_cpp $(BUILD)/header_only_z083_c.o $(BUILD)/header_only_z083_cpp.o
+	./$(BUILD)/test_z083
+	./$(BUILD)/test_z083_dyn
+	./$(BUILD)/test_z083_cpp
+
+.PHONY: test-z083
