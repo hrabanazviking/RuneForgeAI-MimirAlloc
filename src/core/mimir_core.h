@@ -43,8 +43,8 @@ void *mimir_core_calloc(size_t nmemb, size_t size);
  * updates only the requested-size record; any failure
  * returns NULL with the original block LIVE, unchanged and
  * caller-owned. new_size == 0 with a live ptr: returns NULL
- * with the original preserved, as an implementation posture
- * only; U-12 remains UNRESOLVED (MA-6.1-REALLOC-04).
+ * with the original preserved -- since Z-078 the D-013
+ * contract case (MA-6.1-REALLOC-04; U-12 settled).
  * Invalid pointers are undefined behaviour with no defined
  * error (MA-6.1-REALLOC-05). */
 void *mimir_core_realloc(void *ptr, size_t new_size);
@@ -58,12 +58,12 @@ void *mimir_core_realloc(void *ptr, size_t new_size);
  * alloc_failures, reported on the J-007 channel as op
  * REALLOC / cause ARITHMETIC with req = SIZE_MAX, no wrapped
  * allocation, and the original block (if any) live,
- * unchanged and caller-owned. A zero factor is a posture
- * NULL exactly like the calloc zero-factor gate (counted in
- * alloc_posture_nulls, original untouched): [UNRESOLVED:
- * U-09] for the product-zero case and U-12 where a live ptr
- * meets a zero product -- neither is settled here; Z-078
- * owns the closure. Non-overflow calls forward to
+ * unchanged and caller-owned. A zero factor is the D-013
+ * contract NULL exactly like the calloc zero-factor gate
+ * (counted in alloc_posture_nulls, original untouched):
+ * U-09 settled for the product-zero case and U-12 settled
+ * where a live ptr meets a zero product, both by Z-078.
+ * Non-overflow calls forward to
  * mimir_core_realloc(ptr, product) unchanged, so every
  * realloc case above (NULL ptr as alloc, same-size, shrink,
  * grow, failure preservation) applies verbatim. errno is
@@ -79,9 +79,10 @@ void *mimir_core_reallocarray(void *ptr, size_t nmemb,
  * mimir_core_aligned_alloc returns a pointer aligned to a
  * valid alignment -- (uintptr_t)ptr % alignment == 0 --
  * releasable by mimir_core_free exactly once, or exactly
- * NULL on invalid alignment, on the zero-size posture
- * (U-09 unresolved) and on any unsatisfiable request;
- * errno is not promised (U-10). mimir_core_posix_memalign
+ * NULL on invalid alignment, on the zero-size contract
+ * null (U-09 settled by D-013) and on any unsatisfiable
+ * request; errno is not promised (U-10, settled by
+ * D-013). mimir_core_posix_memalign
  * returns 0 with *memptr set on success, EINVAL for a null
  * memptr or invalid alignment (*memptr unchanged), and
  * ENOMEM for a valid but unsatisfiable request (*memptr
@@ -90,6 +91,26 @@ void *mimir_core_reallocarray(void *ptr, size_t nmemb,
 void *mimir_core_aligned_alloc(size_t alignment, size_t size);
 int mimir_core_posix_memalign(void **memptr, size_t alignment,
                               size_t size);
+
+/* Memalign family (Z-083, Wave 10; roadmap Z-083 gap
+ * closure over the Z-074 construction; decision D-016):
+ * mimir_core_memalign is the historical memalign shape
+ * over mimir_core_aligned_alloc -- the SAME validity
+ * domain (a non-zero power of two), the same failure
+ * channel (exactly NULL; invalid alignment counted as a
+ * genuine failure, zero size as the D-013 contract null),
+ * and results releasable by mimir_core_free exactly once.
+ * mimir_core_valloc(size) is the page-aligned shape:
+ * aligned_alloc at this host's page size; the size is NOT
+ * rounded. mimir_core_pvalloc(size) rounds the size UP to
+ * a whole multiple of the page size first (an overflowing
+ * round-up is exactly NULL, counted as a failure), then
+ * serves it as valloc; its zero size is the D-013
+ * contract null, never a rounded allocation. Full rules
+ * in mimir_core.c. */
+void *mimir_core_memalign(size_t alignment, size_t size);
+void *mimir_core_valloc(size_t size);
+void *mimir_core_pvalloc(size_t size);
 
 /* Usable size (Z-075, Wave 9; decision D-012): the exact
  * usable extent of a live block -- the span's class size
@@ -479,6 +500,22 @@ struct mimir_stats {
     uint64_t small_frees_unrecorded;
     uint64_t live_requested_bytes;
     uint64_t live_requested_measured;
+    /* Z-079: budget enforcement tallies (D-014),
+     * appended at the END so every earlier field keeps
+     * its offset (the Z-064 append discipline; on the
+     * banked tree these sit after the Z-076 appends, in
+     * slice order). budget_failures is Q-REFUSED-BUDGET
+     * (I-002 S3.2): entry-point calls refused by the
+     * Phase-9 soft budget, monotone, disjoint from
+     * alloc_failures and alloc_posture_nulls.
+     * budget_mapped_bytes is the budget scalar itself at
+     * the snapshot instant (0 = no budget set). The
+     * public mimir_stats_v1 layout is NOT extended: its
+     * versioning rule reserves appends for a version
+     * bump, so these fields live in this internal
+     * snapshot only (docs/Z13_BUDGET_Z079.md S5). */
+    uint64_t budget_failures;
+    uint64_t budget_mapped_bytes;
 };
 int mimir_core_stats_snapshot(struct mimir_stats *out);
 
@@ -540,6 +577,27 @@ uint64_t mimir_core_double_free_poison_detections(void);
  * which reads the locked snapshot, not these getters). */
 uint64_t mimir_core_cross_thread_small_frees(void);
 uint64_t mimir_core_small_frees_unrecorded(void);
+
+/* Z-079 budget surface (roadmap Z-079; design I-002
+ * S3.6, adopted by decision D-014): the Phase-9 soft
+ * budget over Q-MAPPED, enforced by budget_admit_locked
+ * in mimir_core.c at every backing-growth point.
+ * mimir_budget_set_mapped_bytes stores the budget under
+ * the global lock (0 unsets; setting performs no
+ * release) and returns 0 on success, -2 on lock failure
+ * with nothing changed. mimir_budget_get_mapped_bytes
+ * reads it under the same lock and returns (size_t)-1
+ * only if the lock cannot be taken.
+ * mimir_core_budget_failures is the lock-free read of
+ * Q-REFUSED-BUDGET (the Z-064 getter pattern). Internal
+ * only, INC-E001-07 shape (b) exactly like the G-007
+ * tuning pair above: declared here and re-declared for
+ * tests only in tests/core/mimir_budget_z079.h; bound
+ * local in the shared library (the public surface in
+ * include/mimir_alloc.h is unchanged by this slice). */
+int mimir_budget_set_mapped_bytes(size_t value);
+size_t mimir_budget_get_mapped_bytes(void);
+uint64_t mimir_core_budget_failures(void);
 
 #ifdef MIMIR_DEBUG
 /* J-004 on-demand red-zone verification (debug builds only;

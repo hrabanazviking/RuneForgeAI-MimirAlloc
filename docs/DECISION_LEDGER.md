@@ -54,6 +54,10 @@ leaves open. Statuses in this ledger mean:
 | D-011 | Z13 diagnostics emission gate (L-07): the opt-in gate stands as the permanent posture; INC-J007-01 discharged | Adopted | Z13 roadmap Z-071; INC-J007-01 (docs/PHASE_10_DIAGNOSTICS.md S5) | Z-071 (settler) |
 | D-012 | Z13 usable size: namespaced mimir_usable_size taken (malloc_usable_size shape NOT declared/exported); exact per-class semantics defined for this target (V-05) | Adopted | Z13 roadmap Z-075; contracts.md S2.9 (MA-COND-USABLE-01..04) | Z-075 (settler) |
 | D-012 | Z13 public statistics (L-04): mimir_stats_snapshot + versioned struct mimir_stats_v1; INC-J002-01 and INC-J002-02 CLOSED, INC-J002-05 PRICED | Adopted | Z13 roadmap Z-076; INC-J002-01/-02/-05; docs/Z13_PUBLIC_STATISTICS.md | Z-076 (settler) |
+| D-013 | Z13 zero-size and errno closure (L-09): zero-size is a defined non-failure contract NULL (U-09); realloc-to-zero preserves the block (U-12); errno never promised, checked refusals leave it untouched (U-10) | Adopted | Z13 roadmap Z-078; contracts.md V-01/V-02/V-04; docs/Z13_Z078_ZERO_SIZE_ERRNO.md | Z-078 (settler) |
+| D-014 | Z13 budget enforcement adopted (L-03 / D-04): the Phase-9 soft budget over Q-MAPPED is enforced at every backing-growth point, reclaim-before-refusal, refusals counted once in Q-REFUSED-BUDGET (INC-I001-14 discharged) | Adopted | Z13 roadmap Z-079; docs/PHASE_9_BUDGET_AND_TELEMETRY_DESIGN.md S3 (I-002); docs/Z13_BUDGET_Z079.md | Z-079 (settler) |
+| D-015 | Z13 interposing variant (L-01 opt-in route): separate opt-in libmimiralloc_interpose.so interposes the ten standard names with direct mimir_* counterparts; default library unchanged (exactly ten namespaced exports, no standard name); every glibc family symbol INTERPOSED, MISSING-NAMED, or INTERNAL in the filed audit | Adopted | Z13 roadmap Z-082; L-01; D-012 reservation; D-013 contract | Z-082 (settler) |
+| D-016 | Z13 gap closure (Wave 10): namespaced mimir_memalign / mimir_valloc / mimir_pvalloc over Z-074; standard names left to Z-082's variant; strdup class assessed, not shimmed; gap remainder proven unreachable | Adopted | Z13 roadmap Z-083; Z-073/Z-074 aligned contract; D-013; docs/Z13_Z083_GAP_CLOSURE.md | Z-083 (settler) |
 
 ---
 
@@ -559,6 +563,322 @@ leaves open. Statuses in this ledger mean:
   **Status of entry:** Current.
 
 ---
+
+## D-013 - Z13 zero-size and errno closure (L-09) at Z-078: the postures adopted as contract
+
+- **Status:** Adopted
+- **Roadmap basis:** docs/MIMIRALLOC_Z13_ROADMAP.md slice
+  Z-078 (Wave 9), which requires U-09 / U-12 / U-10 to be
+  decided by recorded decision, implemented, and stated
+  in the public header as contract, with header text and
+  tests matching the decision byte for byte in behaviour.
+  The open items are docs/contracts.md variation rows
+  V-01 (zero-size), V-04 (realloc(p, 0)) and V-02 (errno),
+  carried as U-09, U-12 and U-10 in its S7 register, and
+  limitation L-09 in docs/LIMITATIONS_AND_KNOWN_DEFECTS.md.
+  This entry IS the per-target record those rows wait for
+  (the U-02 register-level decision for this target).
+- **Decision:** (1) U-09 -- zero-size is a defined,
+  non-failure refusal: mimir_malloc(0), mimir_calloc with
+  a zero factor (either or both), mimir_realloc(NULL, 0),
+  mimir_reallocarray with a zero factor and a null ptr,
+  and mimir_aligned_alloc with a valid alignment and
+  size 0 return exactly NULL; mimir_posix_memalign with
+  a valid alignment and size 0 returns ENOMEM with
+  *memptr unchanged (the Z-073 contract P3 interim
+  posture, made final). No storage is allocated and no
+  ownership passes. The refusal is counted in
+  alloc_posture_nulls -- the J-002 field keeps its name
+  (it is a field of the versioned public struct; renaming
+  would break the v1 layout) and now counts contract
+  nulls -- and never in alloc_failures (the I-002 S3.2
+  separation stands). The glibc outcome measured on this
+  host (unique freeable pointer per zero-size call;
+  docs/Z13_Z078_ZERO_SIZE_ERRNO.md S2) is NOT adopted: a
+  live block of this allocator always has a non-zero
+  usable extent (D-012), so a zero-size live block could
+  not be represented honestly, and consuming a real class
+  slot for a zero request would falsify the statistics
+  ledger this line keeps balanced. (2) U-12 --
+  mimir_realloc(ptr, 0) for a live ptr, and
+  mimir_reallocarray with a live ptr and a zero factor,
+  return exactly NULL and leave the original block live,
+  unchanged in contents and ownership, and freeable
+  exactly as before; the block is NOT freed. Grounds:
+  every NULL return of the realloc family then has one
+  uniform meaning (the original, if any, remains
+  caller-owned -- the MA-6.1-REALLOC-02 shape with no
+  exceptions to audit), and the codebase's standing
+  non-destructive course (B-006 S8.3: never retire on an
+  ambiguous call) is preserved. Recorded deviation:
+  glibc frees the block here (measured on this host), and
+  C23 made realloc(p, 0) undefined precisely because
+  implementations diverged; this target chooses the
+  non-destructive reading and says so in the header.
+  (3) U-10 -- errno is NOT promised on any entry point,
+  in either direction: the allocator's own code never
+  assigns the errno variable (inspection: the name
+  appears under src/ only in includes, in comments, and
+  as the EINVAL / ENOMEM return VALUES of the
+  posix-shaped entry, whose return value is its error
+  channel under the V-06 model). The caller-observable
+  channels are exactly the return values. One refinement
+  IS promised and is pinned by test: on the zero-size
+  paths and on every checked refusal that never reaches
+  the operating system (arithmetic overflow, invalid
+  alignment, a size refused by arithmetic alone) errno
+  is left exactly as it was on entry. On a genuine
+  operating-system failure errno is unspecified -- an OS
+  call may have set it incidentally -- and must not be
+  read. The glibc ENOMEM-on-failure convention (measured
+  on this host) is NOT adopted: several failure classes
+  here (lock refusal, arithmetic refusal, detected
+  corruption) have no honest errno value, and a partial
+  convention would be a trap.
+- **Implementation note:** no behaviour changes. The
+  implementation already exhibited exactly these
+  outcomes as postures since C-001 / C-005 / Z-074; this
+  slice changes their STATUS (posture to contract) in
+  the public header and the src/ comments, and pins them
+  as contract in tests/abi/test_z078.c. The slice adds
+  no public symbol: the export list stays exactly ten.
+- **Evidence:** docs/Z13_Z078_ZERO_SIZE_ERRNO.md;
+  tests/abi/recorded_run_z13_z078.txt (make test-z078:
+  static contract test, dynamic and C++ consumers,
+  header-only objects, export count exactly 10), with
+  the standing gate green (4988/0/77) on the final tree.
+- **Supersedes:** the posture-only statements of L-09 in
+  docs/LIMITATIONS_AND_KNOWN_DEFECTS.md and every
+  [UNRESOLVED: U-09 / U-12] / U-10-unresolved statement
+  in include/mimir_alloc.h, src/api/mimir_alloc.c,
+  src/core/mimir_core.c and src/core/mimir_core.h (the
+  contracts.md rows themselves are amended by Z-081's
+  appendix audit, which owns that file's next revision).
+  **Status of entry:** Current.
+
+---
+
+## D-014 - Z13 budget enforcement adopted (L-03 / D-04) at Z-079: the Phase-9 soft budget enforced
+
+- **Decision:** the Phase-9 soft budget of
+  docs/PHASE_9_BUDGET_AND_TELEMETRY_DESIGN.md S3
+  (I-002) is ADOPTED and ENFORCED on this target,
+  discharging INC-I001-14. (1) The budgeted quantity
+  is Q-MAPPED only: live mapping bytes + live span
+  bytes + pooled mapping-cache bytes (the Z-048
+  definition the J-002 snapshot reports as
+  bytes_mapped). The budget is one size_t scalar
+  under the global lock; 0 means no budget set (the
+  I-002 S3.2 sentinel, INC-I002-03) and is the
+  default, so unconfigured behaviour is the banked
+  behaviour unchanged. (2) Enforcement sits at every
+  backing-growth point — fresh large mapping, fresh
+  aligned mapping, fresh span, mremap growth (on the
+  delta) — judged BEFORE any backing is acquired, on
+  the exact checked length the acquire would return.
+  Reuse that grows nothing (TLS bin hits, span
+  free-list pops, mapping-pool hits) is served
+  regardless of the budget; frees are never gated.
+  (3) The procedure is I-002 S3.3 exactly: projected =
+  Q-MAPPED + new_length, overflow-saturated, equality
+  admitted; over budget, retained EMPTY spans are
+  released one at a time through the one trim walk
+  (stop-at-need, I-002 S5.2.3), then the mapping pool
+  is released whole and the projection re-judged once;
+  still over, the call is refused. Under
+  MIMIR_LOCK_SHARD the span acquire skips the reclaim
+  step (cross-class reclaim would break shard
+  discipline); refusal there is still exact. (4) A
+  refusal is exactly NULL — ENOMEM with *memptr
+  unchanged for the posix shape — counted exactly
+  once in Q-REFUSED-BUDGET (the snapshot field
+  budget_failures and the lock-free getter
+  mimir_core_budget_failures), disjoint from
+  Q-FAILED-OS and from the posture counter, with no
+  J-007 line (FC-4); a refused realloc grow leaves
+  the original block live, unchanged and caller-owned
+  (FC-2). (5) Setting the budget performs no release
+  (I-002 S3.4): a budget below current Q-MAPPED binds
+  only future acquisitions.
+- **Surface note:** internal only, INC-E001-07 shape
+  (b), the G-007 pattern: mimir_budget_set_mapped_bytes
+  / mimir_budget_get_mapped_bytes under the global
+  lock (setter -2 on lock failure, getter (size_t)-1),
+  declared in src/core/mimir_core.h and re-declared
+  for tests in tests/core/mimir_budget_z079.h, bound
+  local in the shared library — nm -D stays exactly
+  ten and no budget symbol is exported. The budget
+  pair is appended at the END of the internal struct
+  mimir_stats (the Z-064 append discipline); the
+  public mimir_stats_v1 layout is NOT extended (its
+  versioning rule reserves appends for a version
+  bump). Public promotion stays owed to a future
+  contract slice (INC-I002-03 / INC-I002-05 posture).
+- **Evidence:** docs/Z13_BUDGET_Z079.md;
+  tests/core/recorded_run_z13_z079.txt (make test-z079:
+  70 checks / 0 failed — exact-equality admission,
+  refusals counted once each on every entry-point
+  family, pool and retained-span reclaim proven before
+  refusal, counter separation, final identity of
+  exactly 8 refusals with Q-MAPPED reconciled to the
+  drained baseline), with the standing gate green
+  (4988/0/77) on the final tree.
+- **Supersedes:** the not-adopted statements of L-03
+  and defect D-04 in
+  docs/LIMITATIONS_AND_KNOWN_DEFECTS.md and the
+  0-by-absence grading of D-FAIL-BUDGET in the
+  Phase-10 records (those records stand as the history
+  of the absence; the register amendment itself is
+  left to the next audit slice, the Z-078 posture).
+  **Status of entry:** Current.
+
+---
+
+## D-015 - Z13 interposing variant (L-01) at Z-082: a separate opt-in library, the direct-counterpart set, the D-013 contract under standard names
+
+- **Status:** Adopted
+- **Roadmap basis:** docs/MIMIRALLOC_Z13_ROADMAP.md slice
+  Z-082 (Wave 10), which requires an opt-in build whose
+  library interposes the malloc family, with a
+  symbol-table audit against glibc's set in which every
+  missing symbol is a named list entry. The standing
+  posture it discharges is limitation L-01 in
+  docs/LIMITATIONS_AND_KNOWN_DEFECTS.md (no global
+  interposition by default; interposition routes are
+  opt-in only), and the reservation D-012 recorded for
+  the standard name malloc_usable_size ("standard-name
+  interposition is the Wave 10 opt-in variant's
+  business, never a surprise from the namespaced
+  surface").
+- **Decision:** (1) The variant is a SEPARATE library,
+  build/libmimiralloc_interpose.so, built only by the
+  explicit target `make lib-interpose`, under its own
+  version script (src/api/mimir_interpose.map). The
+  default libmimiralloc.so is unchanged: exactly the
+  ten namespaced exports, no standard name exported --
+  proven mechanically in the recorded run S2, so
+  interposition can never arrive as a surprise from the
+  default build. (2) The interposed set is exactly the
+  ten standard names with a direct namespaced
+  counterpart -- malloc, free, cfree (glibc's legacy
+  alias of free, forwarded identically), calloc,
+  realloc, reallocarray, aligned_alloc, posix_memalign,
+  malloc_usable_size, malloc_trim -- each a pure
+  forwarder through the L1 boundary (the E-005 counters
+  move per call), defined in src/api/mimir_interpose.c
+  and built into no other artifact. The namespaced ten
+  are exported alongside, so both surfaces in one
+  process are one allocator instance. The standard
+  names are exported unversioned (the anonymous-node
+  discipline of E-002); binding is by name at load
+  time, which is the interposition mechanism itself.
+  (3) Interposition changes names, not contract: the
+  interposed names inherit the namespaced contract
+  EXACTLY, including every D-013 divergence from glibc
+  (malloc(0) NULL; realloc(p, 0) preserves the live
+  block -- a caller relying on glibc's freeing reading
+  leaks, never corrupts; posix_memalign zero-size
+  ENOMEM; errno never promised). The divergences are
+  pinned through the standard names by
+  tests/abi/test_z082.c and restated in
+  docs/Z13_Z082_INTERPOSING_VARIANT.md S3; Z-090's
+  verdict owns restating them for preload users.
+  (4) Every other malloc-family symbol of this host's
+  glibc (2.44) is absent from the variant and carries a
+  filed disposition (recorded run S4, mechanically
+  enforced: an unnamed family symbol fails the run):
+  memalign/valloc/pvalloc are Z-083's roadmap
+  assignment; the introspection class (mallopt,
+  mallinfo, mallinfo2, malloc_info, malloc_stats) and
+  the debug-aid class (mcheck family, mprobe,
+  mallwatch, mtrace, muntrace) have no honest
+  counterpart here and are named gaps for Z-090 to
+  assign or close; memalignment and the C23 sized frees
+  (free_sized, free_aligned_sized, GLIBC_2.43) are
+  named gaps awaiting a namespaced counterpart or a
+  validating slice; the __libc_* aliases and the
+  inert-since-2.34 __*_hook objects are libc-internal
+  and not interposable by construction.
+- **Implementation note:** one new translation unit, one
+  new version script, one additive Makefile block, four
+  test files and the recorded-run script; no existing
+  source, header or export is modified. The interpose
+  and test objects are compiled -fno-builtin. The core
+  calls no public malloc-family name (inspection,
+  slice doc S1), so interposed calls cannot recurse
+  through the allocator's own work; the TLS cache's
+  zero-initialised first touch is what the filed
+  LD_PRELOAD proof (recorded run S9: plain GLIBC
+  verdict, preloaded MIMIR verdict, same binary)
+  exercises.
+- **Evidence:** docs/Z13_Z082_INTERPOSING_VARIANT.md;
+  tests/abi/recorded_run_z13_z082.txt (make test-z082:
+  static contract test 658 checks / 0 failed, dynamic
+  and C++ consumers, LD_PRELOAD probe pair, export
+  counts exactly 10 default / 20 interposing, audit
+  10 INTERPOSED / 18 MISSING-NAMED / 15 INTERNAL of 43
+  family symbols), with the standing gate green
+  (4988/0/77) on the final tree.
+- **Supersedes:** nothing. L-01's register text stands
+  until that register's next revision; D-012's
+  reservation is discharged, its usable-size semantics
+  unchanged. **Status of entry:** Current.
+
+---
+
+## D-016 - Z13 gap closure for real programs at Z-083: the memalign family shimmed namespaced, the strdup class assessed, the remainder proven unreachable
+
+- **Status:** Adopted
+- **Roadmap basis:** docs/MIMIRALLOC_Z13_ROADMAP.md slice
+  Z-083 (Wave 10), which requires shims for the symbol
+  classes real programs actually call (the memalign /
+  valloc / pvalloc family over Z-074), an honest
+  assessment of the strdup class (libc-internal users
+  cannot be interposed, and the doc must say so), and a
+  gap list shrunk to the provably-unreachable remainder.
+  Full record: docs/Z13_Z083_GAP_CLOSURE.md.
+- **Decision:** (1) The memalign family is taken in the
+  NAMESPACED shape, following the Z-074 / Z-075 / Z-077
+  surface precedent and D-012's usable-size ruling:
+  mimir_memalign, mimir_valloc and mimir_pvalloc are
+  declared, exported (the .so count goes 10 -> 13) and
+  built entirely over the Z-074 aligned construction.
+  No standard-name symbol is added by this slice:
+  standard names belong to Z-082's opt-in interposing
+  variant, which was in flight in parallel and is not on
+  this slice's base; its memalign / valloc / pvalloc are
+  one-line compositions over these entries when it banks.
+  (2) mimir_memalign carries EXACTLY the Z-074 contract:
+  validity is a non-zero power of two, invalid alignment
+  is a defined failure (NULL, counted as a failure),
+  zero size is the D-013 contract null. glibc 2.44 on
+  this host accepts non-power-of-two memalign alignments
+  and returns distinct pointers for zero sizes (measured
+  at Z-083); both divergences are recorded, not adopted.
+  (3) mimir_valloc aligns to this host's page size
+  without rounding the size; mimir_pvalloc rounds the
+  size UP to a page multiple first, the round-up
+  overflow-checked (exactly NULL, a genuine failure),
+  and its zero size is the D-013 null BEFORE rounding.
+  (4) The strdup class is ASSESSED, NOT SHIMMED: a
+  namespaced string API closes no allocator gap; the
+  standard-name composition belongs to Z-082; and
+  libc-internal users of strdup (and of every allocation
+  entry) bind inside libc and cannot be interposed by
+  any preload, which the gap doc states plainly for the
+  Z-084 / Z-085 batteries and the Z-090 verdict.
+  (5) The remaining assessed rows (memalignment,
+  free_sized / free_aligned_sized, cfree, mallopt, the
+  mallinfo class) are not shimmed, each with its reason
+  in the gap doc; the __libc_* aliases and all
+  libc-internal callers are recorded as the
+  provably-unreachable remainder -- a property of how
+  glibc is linked, not a backlog item.
+- **Supersedes / settles:** nothing banked is superseded.
+  The Z-083 gap list is the Wave 10 record the Z-090
+  verdict reads; Z-082's symbol diff, when it banks,
+  composes with S1 of the gap doc (its standard-name
+  column is this decision's SIBLING rows).
 
 ## Notes - roadmap inconsistencies discovered in the A-002 design phase
 
