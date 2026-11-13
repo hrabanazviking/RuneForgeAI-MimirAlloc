@@ -2531,3 +2531,103 @@ test-z094:
 	bash tests/perf/run_z094.sh
 
 .PHONY: test-z094
+
+# ------------------------------------------------------------------
+# Z-102: memory-pressure chaos (tests/perf/probe_z102.c,
+# modes dense / small / poll / budget / heritage; runner
+# tests/perf/run_z102.sh) -- cgroup ceilings (4 GiB,
+# 16 GiB, systemd user scopes holding only the probe)
+# over allocation storms on both allocator legs
+# (probe_z102_mimir links the production LIBOBJS;
+# probe_z102_glibc is the -DLEG_GLIBC control, the
+# bench_k002 pattern). The runner is the battery and
+# its stdout is the recorded run
+# (tests/perf/recorded_run_z13_z102.txt); the slice
+# report is docs/Z13_Z102_MEMORY_PRESSURE_CHAOS.md.
+# Standalone via `make test-z102`; NOT part of
+# `make test` (standing gate counts untouched).
+# ------------------------------------------------------------------
+$(BUILD)/probe_z102.o: tests/perf/probe_z102.c include/mimir_alloc.h src/core/mimir_core.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/perf/probe_z102.c -o $@
+
+$(BUILD)/probe_z102_mimir: $(LIBOBJS) $(BUILD)/probe_z102.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/probe_z102.o -o $@
+
+$(BUILD)/probe_z102_glibc.o: tests/perf/probe_z102.c | $(BUILD)
+	$(CC) $(CFLAGS) -DLEG_GLIBC -c tests/perf/probe_z102.c -o $@
+
+$(BUILD)/probe_z102_glibc: $(BUILD)/probe_z102_glibc.o
+	$(CC) $(CFLAGS) $(BUILD)/probe_z102_glibc.o -o $@
+
+probe-z102: $(BUILD)/probe_z102_mimir $(BUILD)/probe_z102_glibc
+
+.PHONY: probe-z102
+
+test-z102: probe-z102
+	bash tests/perf/run_z102.sh
+
+.PHONY: test-z102
+
+# ------------------------------------------------------------------
+# Z-104: sanitizer and warning matrix (tests/abi/run_z104.sh)
+# -- ASan/UBSan/both builds of the full suite plus the M-003
+# extended warning gates on the three shipped flavours on
+# x86-64, with detection controls (tests/abi/probe_z104.c)
+# proving the sanitizers can see and measuring the ASan
+# coverage boundary for mimir-served spans. Slice doc
+# docs/Z13_Z104_SANITIZER_WARNING_MATRIX.md; recorded run
+# tests/abi/recorded_run_z13_z104.txt. Standalone via
+# `make test-z104`; NOT part of `make test` (standing gate
+# counts untouched).
+# ------------------------------------------------------------------------
+test-z104:
+	bash tests/abi/run_z104.sh
+
+.PHONY: test-z104
+# ------------------------------------------------------------------
+# Z-105: release engineering (tests/abi/run_z105.sh) --
+# the version-packet evidence and reproducible-build
+# proof on this host: two full clean builds staged
+# outside the tree, compared hash by hash; surface
+# proofs (13 default / 20 interpose exports, SONAME,
+# batch prototype not public); staged install + E-004
+# consumer proof; sha256sum -c from a fresh directory.
+# Slice doc docs/Z13_Z105_RELEASE_ENGINEERING.md;
+# decision D-017. Standalone via `make test-z105`;
+# NOT part of `make test` (standing gate counts
+# untouched).
+# ------------------------------------------------------------------
+test-z105:
+	bash tests/abi/run_z105.sh
+
+.PHONY: test-z105
+# ------------------------------------------------------------------
+# Z-109: Wave 13 reserve (pool choice: API fuzz at scale) --
+# libFuzzer-style harness over the FULL public surface
+# (tests/fuzz/fuzz_z109.c; slice doc
+# docs/Z13_Z109_API_FUZZ.md; recorded run
+# tests/fuzz/recorded_run_z13_z109.txt). Two binaries from
+# one source: the plain harness and an injection build
+# (-DZ109_INJECT) linked with the I-004 fault shim under
+# -Wl,--wrap on the four L6 entries, arming single-shot
+# mmap refusals (the D-09 coverage gap). The shim object
+# rule above (test-i004) is reused, not duplicated.
+# Standalone via `make test-fuzz-z109`; NOT part of
+# `make test` (standing gate counts untouched).
+# ------------------------------------------------------------------
+$(BUILD)/fuzz_z109.o: tests/fuzz/fuzz_z109.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/fuzz/fuzz_z109.c -o $@
+
+$(BUILD)/fuzz_z109: $(LIBOBJS) $(BUILD)/fuzz_z109.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/fuzz_z109.o -o $@
+
+$(BUILD)/fuzz_z109_inject.o: tests/fuzz/fuzz_z109.c include/mimir_alloc.h tests/core/mimir_fault_i004.h | $(BUILD)
+	$(CC) $(CFLAGS) -DZ109_INJECT -c tests/fuzz/fuzz_z109.c -o $@
+
+$(BUILD)/fuzz_z109_inject: $(LIBOBJS) $(BUILD)/mimir_fault_shim_i004.o $(BUILD)/fuzz_z109_inject.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/mimir_fault_shim_i004.o $(BUILD)/fuzz_z109_inject.o -Wl,--wrap=mimir_platform_map_acquire -Wl,--wrap=mimir_platform_map_release -Wl,--wrap=mimir_platform_global_lock -Wl,--wrap=mimir_platform_page_size -o $@
+
+test-fuzz-z109: $(BUILD)/fuzz_z109 $(BUILD)/fuzz_z109_inject
+	./tests/fuzz/run_fuzz_z109.sh ./$(BUILD)/fuzz_z109 ./$(BUILD)/fuzz_z109_inject
+
+.PHONY: test-fuzz-z109
