@@ -2377,3 +2377,74 @@ test-z083: $(BUILD)/test_z083 $(BUILD)/test_z083_dyn $(BUILD)/test_z083_cpp $(BU
 	./$(BUILD)/test_z083_cpp
 
 .PHONY: test-z083
+# ------------------------------------------------------------------
+# Z-086: desktop battery (tests/abi/run_z086.sh) - KDE
+# applications under the Z-082 interposing variant inside
+# a contained session (private HOME/XDG root, private
+# dbus-run-session, headless Qt platform); the script is
+# the battery and its stdout is the recorded run
+# (tests/abi/recorded_run_z13_z086.txt). Standalone via
+# `make test-z086`; NOT part of `make test` (standing gate
+# counts untouched).
+
+test-z086: $(IPOLIB)
+	bash tests/abi/run_z086.sh
+
+.PHONY: test-z086
+
+# ------------------------------------------------------------------
+# Z-087: Aesir boundary trial (tests/abi/run_z087.sh) - the
+# Aesir CPU engine on this host (source run via the Aesir
+# seat's canonical pixi/mojo road, read-only toward the
+# Aesir forge) plain vs under the Z-082 interposing variant;
+# the script is the trial and its stdout is the recorded run
+# (tests/abi/recorded_run_z13_z087.txt). Standalone via
+# `make test-z087`; NOT part of `make test` (standing gate
+# counts untouched).
+
+test-z087: $(IPOLIB)
+	bash tests/abi/run_z087.sh
+
+.PHONY: test-z087
+# ------------------------------------------------------------------
+# Z-088 (Wave 10): failure drills under preload
+# (tests/abi/run_z088.sh) -- corruption and kill drills
+# inside processes preloaded with the Z-082 interposing
+# variant; the victim (tests/abi/drill_z088.c) is an
+# ordinary glibc consumer linked against no MimirAlloc
+# artifact (-ldl only, for the dlsym-resolved public
+# statistics snapshot), compiled -fno-builtin so no
+# builtin malloc-family assumption can rewrite the
+# drill calls. The runner is the battery and its stdout
+# is the recorded run
+# (tests/abi/recorded_run_z13_z088.txt). Standalone via
+# `make test-z088`; NOT part of `make test` (standing
+# gate counts untouched).
+# ------------------------------------------------------------------
+$(BUILD)/drill_z088.o: tests/abi/drill_z088.c | $(BUILD)
+	$(CC) $(CFLAGS) -fno-builtin -c tests/abi/drill_z088.c -o $@
+
+$(BUILD)/drill_z088: $(BUILD)/drill_z088.o
+	$(CC) $(CFLAGS) $(BUILD)/drill_z088.o -o $@ -ldl
+
+test-z088: $(IPOLIB) $(BUILD)/drill_z088
+	bash tests/abi/run_z088.sh
+
+.PHONY: test-z088
+# Z-089: rollback and never-preload packet
+# (tests/abi/run_z089.sh) - one-variable rollback proven
+# from a broken state: a harness process spawned by the
+# script, preloaded with a deliberately poisoned
+# allocator (tests/abi/poison_z089.c), fails with rc 3;
+# the identical command with LD_PRELOAD unset is healthy
+# and byte-identical to the glibc control. The script is
+# the drill and its stdout is the recorded run
+# (tests/abi/recorded_run_z13_z089.txt). The never-
+# preload ops doc is docs/Z13_Z089_ROLLBACK_NEVER_PRELOAD.md.
+# Standalone via `make test-z089`; NOT part of `make test`
+# (standing gate counts untouched).
+
+test-z089: $(IPOLIB)
+	bash tests/abi/run_z089.sh
+
+.PHONY: test-z089
