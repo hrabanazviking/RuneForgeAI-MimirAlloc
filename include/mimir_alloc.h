@@ -317,7 +317,7 @@ void *mimir_aligned_alloc(size_t alignment, size_t size);
 int mimir_posix_memalign(void **memptr, size_t alignment,
                          size_t size);
 
-/* Z-083 (Wave 10), per decision D-014 (by analogy under
+/* Z-083 (Wave 10), per decision D-016 (by analogy under
  * U-03 to MA-6.1-ALIGNED-01/-02, the Z-073/Z-074 aligned
  * rows): the historical memalign shape over the Z-074
  * construction. The validity domain is EXACTLY
@@ -337,7 +337,7 @@ int mimir_posix_memalign(void **memptr, size_t alignment,
  * by D-013). */
 void *mimir_memalign(size_t alignment, size_t size);
 
-/* Z-083 (Wave 10), per decision D-014: the page-aligned
+/* Z-083 (Wave 10), per decision D-016: the page-aligned
  * shape -- a request of the given size whose pointer is
  * aligned to this host's page size (4096, recorded at
  * Z-002). The size is NOT rounded up; only the pointer's
@@ -348,7 +348,7 @@ void *mimir_memalign(size_t alignment, size_t size);
  * errno is not promised (U-10, settled by D-013). */
 void *mimir_valloc(size_t size);
 
-/* Z-083 (Wave 10), per decision D-014: valloc with the
+/* Z-083 (Wave 10), per decision D-016: valloc with the
  * size first rounded UP to a whole multiple of this
  * host's page size -- the historical pvalloc shape, so
  * mimir_usable_size of a successful result is at least

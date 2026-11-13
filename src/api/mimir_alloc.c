@@ -332,7 +332,7 @@ _Alignas(64) unsigned long mimir_audit_call_memalign;
 _Alignas(64) unsigned long mimir_audit_call_valloc;
 _Alignas(64) unsigned long mimir_audit_call_pvalloc;
 
-/* Z-083 (Wave 10, decision D-014): the memalign-family
+/* Z-083 (Wave 10, decision D-016): the memalign-family
  * forwarders. They own no allocator logic: each forwards
  * to the core entry of the same shape, which builds over
  * the Z-074 aligned construction. Behaviour is the core's

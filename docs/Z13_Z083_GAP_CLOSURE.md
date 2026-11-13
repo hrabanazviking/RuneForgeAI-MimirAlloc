@@ -70,7 +70,7 @@ provably-unreachable remainder (plus the assessed rows,
 whose reasons are the shrinkage -- each was a candidate
 only until the reason was written).
 
-## 2. The shims (decision D-014)
+## 2. The shims (decision D-016)
 
 All three entries are L1 forwarders (src/api) over core
 entries (src/core) that build entirely on the Z-074

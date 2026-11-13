@@ -9,7 +9,7 @@
  * What is proven (the Z-083 contract as written in
  * include/mimir_alloc.h and docs/Z13_Z083_GAP_CLOSURE.md;
  * behaviour by analogy under [UNRESOLVED: U-03], decision
- * D-014):
+ * D-016):
  *  - mimir_memalign over the Z-074 domain: every non-zero
  *    power-of-two alignment succeeds at assorted sizes,
  *    the pointer satisfies the alignment exactly, the
