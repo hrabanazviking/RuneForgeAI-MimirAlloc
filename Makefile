@@ -1978,6 +1978,50 @@ test-z074: $(BUILD)/test_z074 $(BUILD)/test_z074_dyn $(BUILD)/test_z074_cpp $(BU
 .PHONY: test-z074
 
 # ------------------------------------------------------------------
+# Z-075: usable size exactness + ABI evidence -- the static
+# exactness test (tests/abi/test_z075.c, LIBOBJS link so the
+# appended E-005 audit counter is readable), the dynamic C
+# consumer (test_z075_dyn.c) and the C++ consumer
+# (test_z075_cpp.cpp), both linked ONLY against
+# build/libmimiralloc.so in the E-002/E-007 route, and the
+# header-only self-containment objects (C and C++).
+# Standalone via `make test-z075`; NOT part of `make test`
+# (standing gate counts untouched). The full ABI recorded
+# run (nm -D, DT_NEEDED, undefined-symbol and absence
+# proofs, incl. malloc_usable_size NOT exported per
+# decision D-012) is tests/abi/run_z075.sh, filed as
+# tests/abi/recorded_run_z13_z075.txt.
+# ------------------------------------------------------------------
+$(BUILD)/test_z075.o: tests/abi/test_z075.c include/mimir_alloc.h tests/abi/mimir_audit_e005.h | $(BUILD)
+	$(CC) $(CFLAGS) -Itests/abi -c tests/abi/test_z075.c -o $@
+
+$(BUILD)/test_z075: $(LIBOBJS) $(BUILD)/test_z075.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_z075.o -o $@
+
+$(BUILD)/test_z075_dyn.o: tests/abi/test_z075_dyn.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/abi/test_z075_dyn.c -o $@
+
+$(BUILD)/test_z075_dyn: $(BUILD)/libmimiralloc.so $(BUILD)/test_z075_dyn.o
+	$(CC) $(CFLAGS) $(BUILD)/test_z075_dyn.o -L$(BUILD) -lmimiralloc -Wl,-rpath,'$$ORIGIN' -o $@
+
+$(BUILD)/test_z075_cpp.o: tests/abi/test_z075_cpp.cpp include/mimir_alloc.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c tests/abi/test_z075_cpp.cpp -o $@
+
+$(BUILD)/test_z075_cpp: $(BUILD)/libmimiralloc.so $(BUILD)/test_z075_cpp.o
+	$(CXX) $(CXXFLAGS) $(BUILD)/test_z075_cpp.o -L$(BUILD) -lmimiralloc -Wl,-rpath,'$$ORIGIN' -o $@
+
+$(BUILD)/header_only_z075_c.o: tests/abi/header_only_z075.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/abi/header_only_z075.c -o $@
+
+$(BUILD)/header_only_z075_cpp.o: tests/abi/header_only_z075.cpp include/mimir_alloc.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c tests/abi/header_only_z075.cpp -o $@
+
+test-z075: $(BUILD)/test_z075 $(BUILD)/test_z075_dyn $(BUILD)/test_z075_cpp $(BUILD)/header_only_z075_c.o $(BUILD)/header_only_z075_cpp.o
+	./$(BUILD)/test_z075
+	./$(BUILD)/test_z075_dyn
+	./$(BUILD)/test_z075_cpp
+
+.PHONY: test-z075
 # Z-076: public statistics ABI + behaviour evidence -- the
 # static test (tests/abi/test_z076.c, LIBOBJS link route:
 # public surface cross-read against the internal J-002
@@ -2022,3 +2066,94 @@ test-z076: $(BUILD)/test_z076 $(BUILD)/test_z076_dyn $(BUILD)/test_z076_cpp $(BU
 	./$(BUILD)/test_z076_cpp
 
 .PHONY: test-z076
+# Z-077: trim and reallocarray ABI + contract evidence -- the
+# static contract test (tests/abi/test_z077.c, LIBOBJS link
+# so the appended E-005 audit counters and the internal
+# trim/pool/stats queries are readable), the dynamic C
+# consumer (test_z077_dyn.c) and the C++ consumer
+# (test_z077_cpp.cpp), both linked ONLY against
+# build/libmimiralloc.so in the E-002/E-007 route, and the
+# header-only self-containment objects (C and C++).
+# Standalone via `make test-z077`; NOT part of `make test`
+# (standing gate counts untouched). The full ABI recorded
+# run (nm -D, DT_NEEDED, undefined-symbol and absence
+# proofs) is tests/abi/run_z077.sh, filed as
+# tests/abi/recorded_run_z13_z077.txt.
+# ------------------------------------------------------------------
+$(BUILD)/test_z077.o: tests/abi/test_z077.c include/mimir_alloc.h tests/abi/mimir_audit_e005.h tests/core/mimir_trim_i003.h tests/core/mimir_pool_z048.h tests/core/mimir_stats_j002.h src/core/mimir_core.h | $(BUILD)
+	$(CC) $(CFLAGS) -Itests/abi -Itests/core -c tests/abi/test_z077.c -o $@
+
+$(BUILD)/test_z077: $(LIBOBJS) $(BUILD)/test_z077.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_z077.o -o $@
+
+$(BUILD)/test_z077_dyn.o: tests/abi/test_z077_dyn.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/abi/test_z077_dyn.c -o $@
+
+$(BUILD)/test_z077_dyn: $(BUILD)/libmimiralloc.so $(BUILD)/test_z077_dyn.o
+	$(CC) $(CFLAGS) $(BUILD)/test_z077_dyn.o -L$(BUILD) -lmimiralloc -Wl,-rpath,'$$ORIGIN' -o $@
+
+$(BUILD)/test_z077_cpp.o: tests/abi/test_z077_cpp.cpp include/mimir_alloc.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c tests/abi/test_z077_cpp.cpp -o $@
+
+$(BUILD)/test_z077_cpp: $(BUILD)/libmimiralloc.so $(BUILD)/test_z077_cpp.o
+	$(CXX) $(CXXFLAGS) $(BUILD)/test_z077_cpp.o -L$(BUILD) -lmimiralloc -Wl,-rpath,'$$ORIGIN' -o $@
+
+$(BUILD)/header_only_z077_c.o: tests/abi/header_only_z077.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/abi/header_only_z077.c -o $@
+
+$(BUILD)/header_only_z077_cpp.o: tests/abi/header_only_z077.cpp include/mimir_alloc.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c tests/abi/header_only_z077.cpp -o $@
+
+test-z077: $(BUILD)/test_z077 $(BUILD)/test_z077_dyn $(BUILD)/test_z077_cpp $(BUILD)/header_only_z077_c.o $(BUILD)/header_only_z077_cpp.o
+	./$(BUILD)/test_z077
+	./$(BUILD)/test_z077_dyn
+	./$(BUILD)/test_z077_cpp
+
+.PHONY: test-z077
+
+# ------------------------------------------------------------------
+# Z-078 (Wave 9, decision D-013): zero-size and errno
+# contract closure (L-09). No library code changes and
+# no new public symbol: the slice settles U-09 / U-12 /
+# U-10 in the public header and the DECISION_LEDGER, and
+# this suite pins the contract -- every zero-size form
+# (exactly NULL / ENOMEM-with-*memptr-unchanged, counted
+# as posture nulls, never failures), realloc-to-zero
+# preservation on both paths, and errno untouched on
+# every checked refusal (sentinel-pinned). Standalone
+# via `make test-z078`; NOT part of `make test`
+# (standing gate counts untouched). The full ABI
+# recorded run (nm -D, DT_NEEDED, undefined-symbol and
+# absence proofs) is tests/abi/run_z078.sh, filed as
+# tests/abi/recorded_run_z13_z078.txt.
+# ------------------------------------------------------------------
+$(BUILD)/test_z078.o: tests/abi/test_z078.c include/mimir_alloc.h tests/abi/mimir_audit_e005.h tests/core/mimir_stats_j002.h src/core/mimir_core.h | $(BUILD)
+	$(CC) $(CFLAGS) -Itests/abi -Itests/core -c tests/abi/test_z078.c -o $@
+
+$(BUILD)/test_z078: $(LIBOBJS) $(BUILD)/test_z078.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_z078.o -o $@
+
+$(BUILD)/test_z078_dyn.o: tests/abi/test_z078_dyn.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/abi/test_z078_dyn.c -o $@
+
+$(BUILD)/test_z078_dyn: $(BUILD)/libmimiralloc.so $(BUILD)/test_z078_dyn.o
+	$(CC) $(CFLAGS) $(BUILD)/test_z078_dyn.o -L$(BUILD) -lmimiralloc -Wl,-rpath,'$$ORIGIN' -o $@
+
+$(BUILD)/test_z078_cpp.o: tests/abi/test_z078_cpp.cpp include/mimir_alloc.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c tests/abi/test_z078_cpp.cpp -o $@
+
+$(BUILD)/test_z078_cpp: $(BUILD)/libmimiralloc.so $(BUILD)/test_z078_cpp.o
+	$(CXX) $(CXXFLAGS) $(BUILD)/test_z078_cpp.o -L$(BUILD) -lmimiralloc -Wl,-rpath,'$$ORIGIN' -o $@
+
+$(BUILD)/header_only_z078_c.o: tests/abi/header_only_z078.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/abi/header_only_z078.c -o $@
+
+$(BUILD)/header_only_z078_cpp.o: tests/abi/header_only_z078.cpp include/mimir_alloc.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c tests/abi/header_only_z078.cpp -o $@
+
+test-z078: $(BUILD)/test_z078 $(BUILD)/test_z078_dyn $(BUILD)/test_z078_cpp $(BUILD)/header_only_z078_c.o $(BUILD)/header_only_z078_cpp.o
+	./$(BUILD)/test_z078
+	./$(BUILD)/test_z078_dyn
+	./$(BUILD)/test_z078_cpp
+
+.PHONY: test-z078
