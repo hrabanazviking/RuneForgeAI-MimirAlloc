@@ -1565,6 +1565,24 @@ test-z070: $(BUILD)/test_z070_dfree
 
 .PHONY: test-z070
 
+# Z-103: corruption chaos evidence
+# (tests/core/test_z103_chaos.c), built against the
+# internal stats / diag / integrity / drain / trim
+# surfaces (shape (b) headers under tests/core/).
+# Standalone target `make test-z103`; NOT part of
+# `make test`.
+
+$(BUILD)/test_z103_chaos.o: tests/core/test_z103_chaos.c include/mimir_alloc.h tests/core/mimir_stats_j002.h tests/core/mimir_diag_j007.h tests/core/mimir_integrity_j006.h tests/core/mimir_drain_h001.h tests/core/mimir_trim_i003.h | $(BUILD)
+	$(CC) $(CFLAGS) -Itests/core -c tests/core/test_z103_chaos.c -o $@
+
+$(BUILD)/test_z103_chaos: $(LIBOBJS) $(BUILD)/test_z103_chaos.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_z103_chaos.o -o $@ -lpthread
+
+test-z103: $(BUILD)/test_z103_chaos
+	./$(BUILD)/test_z103_chaos
+
+.PHONY: test-z103
+
 # J-007: Phase 10 allocation-free diagnostics evidence
 # test - the test under tests/core/ (test_j007.c) verifies
 # the diagnostics channel of docs/PHASE_10_DIAGNOSTICS.md
@@ -2549,3 +2567,37 @@ test-z102: probe-z102
 	bash tests/perf/run_z102.sh
 
 .PHONY: test-z102
+
+# ------------------------------------------------------------------
+# Z-104: sanitizer and warning matrix (tests/abi/run_z104.sh)
+# -- ASan/UBSan/both builds of the full suite plus the M-003
+# extended warning gates on the three shipped flavours on
+# x86-64, with detection controls (tests/abi/probe_z104.c)
+# proving the sanitizers can see and measuring the ASan
+# coverage boundary for mimir-served spans. Slice doc
+# docs/Z13_Z104_SANITIZER_WARNING_MATRIX.md; recorded run
+# tests/abi/recorded_run_z13_z104.txt. Standalone via
+# `make test-z104`; NOT part of `make test` (standing gate
+# counts untouched).
+# ------------------------------------------------------------------------
+test-z104:
+	bash tests/abi/run_z104.sh
+
+.PHONY: test-z104
+# ------------------------------------------------------------------
+# Z-105: release engineering (tests/abi/run_z105.sh) --
+# the version-packet evidence and reproducible-build
+# proof on this host: two full clean builds staged
+# outside the tree, compared hash by hash; surface
+# proofs (13 default / 20 interpose exports, SONAME,
+# batch prototype not public); staged install + E-004
+# consumer proof; sha256sum -c from a fresh directory.
+# Slice doc docs/Z13_Z105_RELEASE_ENGINEERING.md;
+# decision D-017. Standalone via `make test-z105`;
+# NOT part of `make test` (standing gate counts
+# untouched).
+# ------------------------------------------------------------------
+test-z105:
+	bash tests/abi/run_z105.sh
+
+.PHONY: test-z105
