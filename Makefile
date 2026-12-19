@@ -102,7 +102,7 @@ BUILD   = build
 endif
 
 LIBOBJS = $(BUILD)/mimir_alloc.o $(BUILD)/mimir_core.o \
-          $(BUILD)/mimir_platform.o
+          $(BUILD)/mimir_platform.o $(BUILD)/mimir_arena.o
 
 all: $(BUILD)/test_smoke $(BUILD)/test_core $(BUILD)/test_b007 $(BUILD)/test_c005 $(BUILD)/test_c006 $(BUILD)/test_c007 $(BUILD)/test_c008 $(BUILD)/test_d004
 
@@ -111,6 +111,9 @@ $(BUILD):
 
 $(BUILD)/mimir_alloc.o: src/api/mimir_alloc.c include/mimir_alloc.h src/core/mimir_core.h | $(BUILD)
 	$(CC) $(CFLAGS) -c src/api/mimir_alloc.c -o $@
+
+$(BUILD)/mimir_arena.o: src/core/mimir_arena.c include/mimir_arena.h src/core/mimir_core.h | $(BUILD)
+	$(CC) $(CFLAGS) -c src/core/mimir_arena.c -o $@
 
 $(BUILD)/mimir_core.o: src/core/mimir_core.c src/core/mimir_core.h src/platform/mimir_platform.h | $(BUILD)
 	$(CC) $(CFLAGS) -c src/core/mimir_core.c -o $@
@@ -2669,3 +2672,16 @@ test-z115:
 	./tests/perf/run_z115.sh tests/perf/raw_z115.txt 5
 
 .PHONY: test-z115
+
+# MA4-W9: budget arena evidence test (tests/core/test_ma4_arena.c).
+# Standalone target like the other slice tests; not in `make test`.
+$(BUILD)/test_ma4_arena.o: tests/core/test_ma4_arena.c include/mimir_arena.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/core/test_ma4_arena.c -o $@
+
+$(BUILD)/test_ma4_arena: $(LIBOBJS) $(BUILD)/test_ma4_arena.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_ma4_arena.o -o $@
+
+test-ma4-arena: $(BUILD)/test_ma4_arena
+	./$(BUILD)/test_ma4_arena
+
+.PHONY: test-ma4-arena
