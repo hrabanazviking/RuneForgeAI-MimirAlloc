@@ -1,14 +1,12 @@
-# MA4 contract run: 2026-12-19T14:44:14Z
+# MA4 contract run: 2026-12-19T15:02:52Z
 # host: Linux purpleviking1 6.12.112-v8-16k-hailo+ #1 SMP PREEMPT Sat Oct 10 09:05:25 EDT 2026 aarch64 GNU/Linux
-# head: fb765f3625de26d98e9a65cad145108f3cfeb09c
-# loadavg: 1.65 1.45 1.64 2/571 2566694
-# MemAvailable:   15088176 kB
-make[1]: Entering directory '/home/pi/mimiralloc-ma10r5-wave3'
-make[1]: 'build/mimir_alloc.o' is up to date.
-make[1]: 'build/mimir_core.o' is up to date.
-make[1]: 'build/mimir_platform.o' is up to date.
-make[1]: 'build/mimir_arena.o' is up to date.
-make[1]: Leaving directory '/home/pi/mimiralloc-ma10r5-wave3'
+# head: b970a015adb3704face530b119ce960f56306f0b
+# loadavg: 1.65 1.33 1.37 2/573 2593127
+# MemAvailable:   15068960 kB
+make: 'build/mimir_alloc.o' is up to date.
+make: 'build/mimir_core.o' is up to date.
+make: 'build/mimir_platform.o' is up to date.
+make: 'build/mimir_arena.o' is up to date.
 # --- suite: arena ---
 event=arena_cap_failure arena=2 requested=16384 cap=622592 charged=622592
 event=arena_cap_failure arena=2 requested=622592 cap=622592 charged=622592
@@ -30,32 +28,30 @@ CHECKS: 83 run, 0 failed
 RESULT: PASS
 # arena exit code: 0
 # --- suite: pagepool ---
-event=mimir_pp_create pool=0x5556687952b0 floor=none-gating
-event=mimir_pp_create pool=0x555668795b20 floor=none-gating
-event=mimir_pp_create pool=0x555668795cc0 floor=none-gating
-event=mimir_pp_fail pool=0x555668795cc0 kind=over_cap requested=2097152 cap=8388608 promised=8388608 taken=0
-event=mimir_pp_create pool=0x555668795f00 floor=none-gating
-event=mimir_pp_create pool=0x5556687960a0 floor=none-gating
-event=mimir_pp_fail pool=0x5556687960a0 kind=no_page requested=2097152 cap=67108864 promised=8388608 taken=2097152
-event=mimir_pp_create pool=0x555668796220 floor=none-gating
-event=mimir_pp_create pool=0x555668796420 floor=none-gating
+event=mimir_pp_create pool=0x5555b4a752b0 floor=none-gating
+event=mimir_pp_create pool=0x5555b4a75b20 floor=none-gating
+event=mimir_pp_create pool=0x5555b4a75cc0 floor=none-gating
+event=mimir_pp_fail pool=0x5555b4a75cc0 kind=over_cap requested=2097152 cap=8388608 promised=8388608 taken=0
+event=mimir_pp_create pool=0x5555b4a75f00 floor=none-gating
+event=mimir_pp_create pool=0x5555b4a760a0 floor=none-gating
+event=mimir_pp_fail pool=0x5555b4a760a0 kind=no_page requested=2097152 cap=67108864 promised=8388608 taken=2097152
+event=mimir_pp_create pool=0x5555b4a76220 floor=none-gating
+event=mimir_pp_create pool=0x5555b4a76420 floor=none-gating
 MA4-W12 state-page pool contract suite (reconciled to landed W10 API)
 surface: present (landed include/mimir_pagepool.h)
 CHECKS: 68 run, 0 failed
 RESULT: PASS
 # pagepool exit code: 0
 # --- suite: kvspill ---
-event=mimir_arena_cap_fail arena=0x5555be7117f0 requested=2097152 cap=4194304 charged=4194304
-event=mimir_spill_evict arena=0x5555be711af0 freed_bytes=4194304 freed_blocks=2 target=20971520
-event=mimir_arena_cap_fail arena=0x5555be711f80 requested=2097152 cap=4194304 charged=4194304
+event=mimir_arena_cap_fail arena=0x5555a24097f0 requested=2097152 cap=4194304 charged=4194304
+event=mimir_spill_evict arena=0x5555a2409af0 freed_bytes=4194304 freed_blocks=2 target=20971520
+event=mimir_arena_cap_fail arena=0x5555a2409f80 requested=2097152 cap=4194304 charged=4194304
 MA4-W12 KV host-spill arena contract suite (reconciled to landed W11 API)
 surface: present (landed include/mimir_spill.h)
 CHECKS: 64 run, 0 failed
 RESULT: PASS
 # kvspill exit code: 0
-make[1]: Entering directory '/home/pi/mimiralloc-ma10r5-wave3'
-make[1]: Nothing to be done for 'lib'.
-make[1]: Leaving directory '/home/pi/mimiralloc-ma10r5-wave3'
+make: Nothing to be done for 'lib'.
 # nm -D defined T exports: 13
 # nm -D MA4-surface exports: 0 (expected 0)
 NM-PROOF: PASS (MA4 surface is not a public symbol)
