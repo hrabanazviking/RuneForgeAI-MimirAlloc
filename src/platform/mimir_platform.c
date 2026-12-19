@@ -327,3 +327,98 @@ int mimir_platform_current_cpu(size_t *out_cpu)
     return MIMIR_PLATFORM_OK;
 }
 #endif /* MIMIR_ARENA_CCD */
+
+/*
+ * MA4-W11: aligned acquire (see mimir_platform.h). The over-map
+ * and both trims happen here in L6; callers see only the aligned
+ * exact pair. All-or-nothing: any failure leaves nothing mapped.
+ */
+int mimir_platform_map_acquire_aligned(size_t requested_bytes,
+                                       size_t alignment,
+                                       void **out_base,
+                                       size_t *out_length)
+{
+    size_t page_size;
+    size_t rounded;
+    size_t total;
+    uintptr_t raw_addr, aligned_addr;
+    void *raw;
+    int status;
+
+    if (out_base == NULL || out_length == NULL) {
+        return MIMIR_PLATFORM_ERR_INVALID;
+    }
+    *out_base = NULL;
+    *out_length = 0;
+    if (requested_bytes == 0 || alignment == 0 ||
+        (alignment & (alignment - 1)) != 0) {
+        return MIMIR_PLATFORM_ERR_INVALID;
+    }
+    status = mimir_platform_page_size(&page_size);
+    if (status != MIMIR_PLATFORM_OK) {
+        return status;
+    }
+    if (alignment < page_size) {
+        return MIMIR_PLATFORM_ERR_INVALID;
+    }
+    status = page_round_up_checked(requested_bytes, page_size, &rounded);
+    if (status != MIMIR_PLATFORM_OK) {
+        return status;
+    }
+    /* Over-map by one alignment unit: enough to contain an
+     * aligned window of `rounded` bytes from any raw base. */
+    if (rounded > SIZE_MAX - alignment) {
+        return MIMIR_PLATFORM_ERR_OVERFLOW;
+    }
+    total = rounded + alignment;
+    raw = mmap(NULL, total, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
+        return MIMIR_PLATFORM_ERR_MAP;
+    }
+    raw_addr = (uintptr_t)raw;
+    aligned_addr = (raw_addr + (alignment - 1)) & ~(uintptr_t)(alignment - 1);
+    if (aligned_addr > raw_addr) { /* trim head */
+        if (munmap(raw, (size_t)(aligned_addr - raw_addr)) != 0) {
+            (void)munmap(raw, total);
+            return MIMIR_PLATFORM_ERR_MAP;
+        }
+    }
+    {
+        size_t tail_off = (size_t)(aligned_addr - raw_addr) + rounded;
+        if (tail_off < total) { /* trim tail */
+            if (munmap((void *)(raw_addr + tail_off), total - tail_off) != 0) {
+                (void)munmap((void *)aligned_addr, rounded);
+                return MIMIR_PLATFORM_ERR_MAP;
+            }
+        }
+    }
+    *out_base = (void *)aligned_addr;
+    *out_length = rounded;
+    return MIMIR_PLATFORM_OK;
+}
+
+/*
+ * MA4-W11: decommit (see mimir_platform.h). Whole-system-page
+ * granularity only; the mapping itself is never released here.
+ */
+int mimir_platform_map_decommit(void *base, size_t length)
+{
+    size_t page_size;
+    int status;
+
+    if (base == NULL || length == 0) {
+        return MIMIR_PLATFORM_ERR_INVALID;
+    }
+    status = mimir_platform_page_size(&page_size);
+    if (status != MIMIR_PLATFORM_OK) {
+        return status;
+    }
+    if (length % page_size != 0) {
+        return MIMIR_PLATFORM_ERR_INVALID;
+    }
+    if (madvise(base, length, MADV_DONTNEED) != 0) {
+        return MIMIR_PLATFORM_ERR_MAP;
+    }
+    return MIMIR_PLATFORM_OK;
+}
