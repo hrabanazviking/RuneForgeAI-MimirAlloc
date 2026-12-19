@@ -6792,6 +6792,109 @@ static size_t trim_some_locked(size_t max_spans)
 }
 
 /*
+ * MA5-W14: the shed walk -- trim_some_locked's pass
+ * structure with (a) an arena conjunct in the victim
+ * predicate (the caller arena's spans only; foreign spans
+ * are looked up via the W11 owner table and skipped,
+ * never released) and (b) a byte-denominated stop: a
+ * victim is released only while its mapping_length fits
+ * the remaining budget, checked BEFORE span_release_locked
+ * is called, so bytes_released <= max_bytes always and
+ * the undershoot is < one span (arbitration 2026-12-19
+ * 00:08 EST; no first-span exception). Class-fairness is
+ * inherited: at most one span per class per pass. An L6
+ * release failure is absorbed exactly as in the trim walk
+ * (span rolled back to retained LIVE, not counted, walk
+ * continues; a pass that releases nothing ends the walk).
+ */
+static void shed_some_locked(uint32_t arena_id, size_t max_bytes,
+                             size_t *out_spans, size_t *out_bytes)
+{
+    size_t released = 0;
+    size_t bytes = 0;
+
+    for (;;) {
+        int progress = 0;
+        size_t class_index;
+
+        for (class_index = 0;
+             class_index < MIMIR_SMALL_CLASS_COUNT;
+             class_index++) {
+#ifdef MIMIR_LOCK_SHARD
+            mimir_shard_hint = shard_of_class(class_index);
+#endif
+            struct mimir_span_header *span = mimir_span_head;
+            struct mimir_span_header *victim = NULL;
+
+            while (span != NULL) {
+                if (span->class_index == class_index &&
+                    span->live_count == 0
+#ifdef MIMIR_DEBUG
+                    && debug_span_quarantine_count_locked(span) == 0
+#endif
+                    && tls_binned_count_locked(span) == 0 &&
+                    span_live_audit_locked(span) &&
+                    uarena_of_key(span) == arena_id) {
+                    victim = span;
+                }
+                span = span->list_next;
+            }
+            if (victim != NULL &&
+                victim->mapping_length <= max_bytes - bytes) {
+                /* Capture the length BEFORE the release:
+                 * span_release_locked unmaps the span. */
+                size_t victim_length = victim->mapping_length;
+                if (span_release_locked(victim)) {
+                    bytes += victim_length;
+                    released += 1;
+                    progress = 1;
+                }
+            }
+        }
+        if (!progress) {
+            break;
+        }
+    }
+    *out_spans = released;
+    *out_bytes = bytes;
+}
+
+/* MA5-W14: retained_snapshot_locked restricted to one
+ * arena (same predicate, same locked section discipline):
+ * the named arena's retained EMPTY span bytes -- the
+ * shed's bytes_still_cached (Q-RETAINED, span-only; pooled
+ * mapping bytes are NOT counted, W10 S5.3). */
+static void retained_snapshot_arena_locked(uint32_t arena_id,
+                                           size_t *out_bytes)
+{
+    struct mimir_span_header *span;
+    size_t bytes = 0;
+
+#ifdef MIMIR_LOCK_SHARD
+    size_t sh;
+    for (sh = 0; sh < MIMIR_SHARD_COUNT; sh++) {
+        mimir_shard_hint = sh;
+#endif
+    span = mimir_span_head;
+    while (span != NULL) {
+        if (span->live_count == 0
+#ifdef MIMIR_DEBUG
+            && debug_span_quarantine_count_locked(span) == 0
+#endif
+            && uarena_of_key(span) == arena_id) {
+            bytes += span->mapping_length;
+        }
+        span = span->list_next;
+    }
+#ifdef MIMIR_LOCK_SHARD
+    } /* for sh */
+#endif
+    if (out_bytes != NULL) {
+        *out_bytes = bytes;
+    }
+}
+
+/*
  * Z-079 budget gate (roadmap Z-079; design I-002 S3.3,
  * adopted by decision D-014): the decision procedure,
  * evaluated under the allocator lock at exactly the
@@ -7433,6 +7536,130 @@ void *mimir_core_arena_alloc(uint32_t arena_id, size_t size)
         }
     }
     return result;
+}
+
+/*
+ * MA5-W14 bounded per-arena shed (W10 design; arbitration
+ * 2026-12-19 00:08 EST). Contract in mimir_core.h. The
+ * entry takes the one global lock, settles the calling
+ * thread's TLS-held blocks (Z-029 flush + the sweep-free
+ * bin settle of INC-MA5W14-01 -- NOT the trim family's
+ * drain, whose retention sweep would release foreign
+ * arenas' spans), runs
+ * the shed walk, and reads
+ * bytes_still_cached in the SAME locked section, so the
+ * reported pair can never tear. Per-arena shed counters
+ * (shed_events / shed_bytes) move inside
+ * span_release_locked under the victim's recorded owner,
+ * as for every retained release (W11 accounting points) --
+ * this entry adds no accounting of its own.
+ */
+/* MA5-W14: return the calling thread's binned blocks to
+ * their spans WITHOUT releasing anything -- the shed's
+ * settle step. tls_drain_all_locked cannot serve here
+ * (INC-MA5W14-01): its retention sweep releases every
+ * over-bound touched span of EVERY arena (the bound is a
+ * global per-class count), so a shed of arena A would
+ * release arena B's spans and free bytes the result
+ * struct never reports -- both forbidden by the arbitrated
+ * shed rules. tls_return_one_locked itself never releases
+ * (it only relinks the block and drops the tally), so
+ * this loop -- the drain's loop minus its sweep and its
+ * counters -- makes bin-held EMPTY spans walk-releasable
+ * while the shed walk below stays the ONLY release path
+ * of this entry, exactly as I-002 S5.1 requires. */
+static void shed_settle_bins_locked(void)
+{
+    size_t ci;
+    for (ci = 0; ci < MIMIR_TLS_CLASS_COUNT; ci++) {
+        while (tls.bin_len[ci] > 0) {
+            void *block =
+                tls.bins[ci][--tls.bin_len[ci]];
+            struct mimir_span_header *span = NULL;
+            uint64_t owner;
+            if (!tls_owner_get(block, &owner, &span) ||
+                span == NULL) {
+                span = tls_find_span_locked(block, ci);
+            }
+            if (span != NULL) {
+                tls_return_one_locked(block, span);
+            }
+            tls_owner_clear(block);
+        }
+    }
+}
+
+int mimir_core_shed_retained(const struct mimir_shed_request *req,
+                             struct mimir_shed_result *out)
+{
+    size_t spans_released = 0;
+    size_t bytes_released = 0;
+    size_t still_cached = 0;
+    int stop_reason;
+
+    if (req == NULL || out == NULL) {
+        return -1; /* *out untouched, nothing released */
+    }
+    if (req->arena >= MIMIR_UARENA_MAX || req->reserved != 0 ||
+        (req->flags & ~MIMIR_SHED_F_ALL) != 0) {
+        return -1; /* contract violation */
+    }
+    if ((req->flags & MIMIR_SHED_F_INCLUDE_POOL) != 0) {
+        /* W10 S5.3: the Z-048 pool in this tree is ONE
+         * global list with owner tags, not per-arena pool
+         * lists; charging the global pool to one arena
+         * would be a cross-arena lie. Refuse honestly. */
+        return -1;
+    }
+    if ((req->flags & MIMIR_SHED_F_TRY_LOCK) != 0) {
+        /* No L6 try-lock primitive exists (W5/W8/W13
+         * flag); a blocking call wearing a non-blocking
+         * flag would be a lie. Refuse honestly. */
+        return -1;
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        /* Z-065 (D-02): counted, per D-010 -- and the
+         * G-007 posture for the unknowable figure. */
+        __atomic_fetch_add(&mimir_stats_trim_lock_failures,
+                           1ULL, __ATOMIC_RELAXED);
+        out->spans_released = 0;
+        out->bytes_released = 0;
+        out->bytes_still_cached = (size_t)-1;
+        out->stop_reason = MIMIR_SHED_LOCK_UNAVAILABLE;
+        return 0;
+    }
+    if (!mimir_u_arenas[req->arena].in_use) {
+        (void)core_global_unlock();
+        return -1; /* unknown/destroyed id; *out untouched */
+    }
+    tls_flush_locked(); /* Z-029 */
+#ifndef MIMIR_DEBUG
+    shed_settle_bins_locked();
+#endif
+    shed_some_locked(req->arena, req->max_bytes,
+                     &spans_released, &bytes_released);
+    retained_snapshot_arena_locked(req->arena, &still_cached);
+    /* Stop-reason precedence (arbitrated): NEED_MET before
+     * BYTE_BUDGET_SPENT before CACHE_EXHAUSTED. */
+    if (bytes_released == req->max_bytes &&
+        (req->max_bytes > 0 || still_cached == 0)) {
+        /* NEED_MET on an exact meet -- except the degenerate
+         * zero ask against a non-empty cache, which W10
+         * S1.2/S4.2 fix as BYTE_BUDGET_SPENT (the zero ask
+         * against an EMPTY cache is NEED_MET by precedence). */
+        stop_reason = MIMIR_SHED_NEED_MET;
+    } else if (still_cached > 0) {
+        stop_reason = MIMIR_SHED_BYTE_BUDGET_SPENT;
+    } else {
+        stop_reason = MIMIR_SHED_CACHE_EXHAUSTED;
+    }
+    out->spans_released = spans_released;
+    out->bytes_released = bytes_released;
+    out->bytes_still_cached = still_cached;
+    out->stop_reason = stop_reason;
+    (void)core_global_unlock();
+    z067_release_report(MIMIR_DIAG_OP_TRIM); /* Z-067 */
+    return 0;
 }
 
 /* Counted registry walk (lock held): the EMPTY spans and

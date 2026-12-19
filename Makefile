@@ -1414,6 +1414,30 @@ bench-ma5-snapshot: $(BUILD)/bench_ma5_snapshot
 	./$(BUILD)/bench_ma5_snapshot
 
 .PHONY: bench-ma5-snapshot
+# MA5-W14: bounded per-arena shed evidence test -- the
+# test under tests/core/ (test_ma5_shed.c) proves W10's
+# T1..T10 against the 2026-12-19 00:08 arbitration:
+# bytes_released <= max_bytes always (stop BEFORE the
+# exceeding span), max_bytes == 0 is a probe, empty-cache
+# positive ask is CACHE_EXHAUSTED, stop-reason precedence,
+# G-007 lock-failure surface ((size_t)-1), foreign-arena
+# immunity, class fairness, and equivalence with the
+# Z-079 admission driver on arena 0. The I-004 fault shim
+# is linked ONLY into this binary (lock channel armed for
+# the T7 leg), with -Wl,--wrap on the four L6 platform
+# entries, exactly as test-i004 does. Standalone via
+# `make test-ma5-shed`; NOT part of `make test`, whose
+# composition is unchanged.
+$(BUILD)/test_ma5_shed.o: tests/core/test_ma5_shed.c include/mimir_alloc.h tests/core/mimir_arena_ma5.h tests/core/mimir_stats_j002.h tests/core/mimir_budget_z079.h tests/core/mimir_small_g003.h tests/core/mimir_fault_i004.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/core/test_ma5_shed.c -o $@
+
+$(BUILD)/test_ma5_shed: $(LIBOBJS) $(BUILD)/mimir_fault_shim_i004.o $(BUILD)/test_ma5_shed.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/mimir_fault_shim_i004.o $(BUILD)/test_ma5_shed.o -Wl,--wrap=mimir_platform_map_acquire -Wl,--wrap=mimir_platform_map_release -Wl,--wrap=mimir_platform_global_lock -Wl,--wrap=mimir_platform_page_size -o $@
+
+test-ma5-shed: $(BUILD)/test_ma5_shed
+	./$(BUILD)/test_ma5_shed
+
+.PHONY: test-ma5-shed
 
 # J-003: Phase 10 statistics BALANCE PROOF -- the test
 # under tests/core/ (test_j003.c) proves the J-001

@@ -968,6 +968,81 @@ int mimir_core_arena_get_thresholds(
     uint32_t *count_out);
 int mimir_core_arena_pressure_poll(uint32_t arena_id,
                                    struct mimir_arena_pressure *out);
+/* MA5-W14 (MEMORY SWARM crew MA5, slice D): bounded
+ * per-arena shed -- the governor-facing generalisation of
+ * the shipped trim_some_locked walk (W10 shed design;
+ * coordinator arbitration 2026-12-19 00:08 EST is binding).
+ * Internal only, INC-E001-07 shape (b) exactly like the
+ * arena surface above: declared here, re-declared for
+ * tests only in tests/core/mimir_arena_ma5.h, bound local
+ * in the shared library (nm -D stays exactly 13).
+ *
+ * mimir_core_shed_retained(req, out) releases ONLY the
+ * named arena's retained EMPTY spans, through the ONE
+ * existing release path (the trim walk's pass structure
+ * with an arena conjunct in the victim predicate and a
+ * byte-denominated stop), and reports actuals in *out:
+ * spans/bytes actually released and that arena's retained
+ * EMPTY span bytes still cached, all read inside the one
+ * locked section. Rules (arbitrated, no exceptions):
+ * - bytes_released <= max_bytes ALWAYS: the walk stops
+ *   BEFORE the span that would exceed max_bytes; the
+ *   undershoot is < one span (one page). There is no
+ *   first-span exception.
+ * - max_bytes == 0 releases nothing (a probe).
+ * - stop_reason precedence: LOCK_UNAVAILABLE, then
+ *   NEED_MET (bytes_released == max_bytes exactly), then
+ *   BYTE_BUDGET_SPENT (a victim remained), else
+ *   CACHE_EXHAUSTED. An empty-cache positive ask reports
+ *   CACHE_EXHAUSTED, never NEED_MET.
+ * - Lock failure: return 0 with spans/bytes 0 and
+ *   bytes_still_cached = (size_t)-1 (the G-007 posture:
+ *   no honest figure exists), stop LOCK_UNAVAILABLE, and
+ *   the Z-065 trim lock-failure tally increments.
+ * - Contract violations return -1 with *out untouched and
+ *   nothing released: NULL req/out, arena id out of range
+ *   or not in use, a non-zero unassigned flag bit, and the
+ *   two assigned-but-unsupported flags below.
+ * - Flags: MIMIR_SHED_F_INCLUDE_POOL is UNSUPPORTED in
+ *   this tree (-1): the Z-048 pool is ONE global list
+ *   (mimir_pool_head) with owner tags, not per-arena pool
+ *   lists, so a per-arena pool shed cannot be charged
+ *   honestly yet (W10 S5.3). MIMIR_SHED_F_TRY_LOCK is
+ *   UNSUPPORTED (-1): no L6 try-lock primitive exists
+ *   (the W5/W8/W13 flag); the blocking form is the only
+ *   honest one. The default shed is spans-only; pooled
+ *   mappings are never touched, exactly as
+ *   mimir_core_trim_retained_some behaves.
+ * - bytes_still_cached counts retained EMPTY SPAN bytes
+ *   only (the Q-RETAINED definition), not pooled bytes;
+ *   the W11 snapshot's cached_bytes additionally includes
+ *   the arena's pooled mapping bytes -- the two figures
+ *   differ by exactly the pooled term, by definition.
+ * Non-terminal and idempotent, inherited from the trim
+ * family: after any shed the allocator is fully usable. */
+enum mimir_shed_stop {
+    MIMIR_SHED_NEED_MET = 0,
+    MIMIR_SHED_CACHE_EXHAUSTED = 1,
+    MIMIR_SHED_BYTE_BUDGET_SPENT = 2,
+    MIMIR_SHED_LOCK_UNAVAILABLE = 3
+};
+#define MIMIR_SHED_F_INCLUDE_POOL ((uint32_t)1u << 0)
+#define MIMIR_SHED_F_TRY_LOCK ((uint32_t)1u << 1)
+#define MIMIR_SHED_F_ALL (MIMIR_SHED_F_INCLUDE_POOL |                           MIMIR_SHED_F_TRY_LOCK)
+struct mimir_shed_request {
+    uint32_t arena;    /* arena id; 0 = default arena */
+    size_t max_bytes;  /* ceiling on bytes_released */
+    uint32_t flags;    /* unassigned bits must be 0 */
+    uint32_t reserved; /* must be 0 */
+};
+struct mimir_shed_result {
+    size_t spans_released;
+    size_t bytes_released;
+    size_t bytes_still_cached; /* (size_t)-1 on lock failure */
+    int stop_reason;           /* enum mimir_shed_stop */
+};
+int mimir_core_shed_retained(const struct mimir_shed_request *req,
+                             struct mimir_shed_result *out);
 
 size_t mimir_tls_cache_bin_capacity(size_t class_index);
 size_t mimir_tls_cache_batch(size_t class_index);
