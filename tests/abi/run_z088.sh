@@ -120,9 +120,9 @@ make clean >/dev/null 2>&1
 make lib-interpose build/drill_z088 > hidden_files/z088_build.log 2>&1
 chk $? "make lib-interpose + build/drill_z088 (log hidden_files/z088_build.log)"
 ls -la build/libmimiralloc_interpose.so build/drill_z088
-echo "interpose exports: $(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l) (expect 20 = 10 namespaced + 10 standard, Z-082)"
-[ "$(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)" -eq 20 ]
-chk $? "interposing .so export set is exactly the Z-082 twenty"
+echo "interpose exports: $(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l) (expect 26 = 13 namespaced + 13 standard, Z-082 as completed by Z-083)"
+[ "$(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)" -eq 26 ]
+chk $? "interposing .so export set is exactly the twenty-six"
 sec_end
 
 echo "=== S2 mechanism proof: plain leg is a glibc world ==="

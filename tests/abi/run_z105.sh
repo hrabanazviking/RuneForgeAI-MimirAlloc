@@ -72,7 +72,7 @@ note "versioned .so defined dynamic symbols: $NDEF (expect 13)"; [ "$NDEF" = 13 
 NUNV=$(nm -D --defined-only build/libmimiralloc.so | grep -c ' T ')
 note "default .so defined dynamic symbols: $NUNV (expect 13)"; [ "$NUNV" = 13 ]; chk $? "default library exports exactly 13 (same tree state)"
 NINT=$(nm -D --defined-only "$B/libmimiralloc_interpose.so" | grep -c ' T ')
-note "interpose .so defined dynamic symbols: $NINT (expect 20 = 10 namespaced + 10 standard, Z-082 contract)"; [ "$NINT" = 20 ]; chk $? "interposing variant exports exactly 20 (Z-082 contract unchanged)"
+note "interpose .so defined dynamic symbols: $NINT (expect 26 = 13 namespaced + 13 standard, Z-082 contract as completed by Z-083)"; [ "$NINT" = 26 ]; chk $? "interposing variant exports exactly 26 (Z-082 contract as completed by Z-083)"
 SON=$(readelf -d "$B/libmimiralloc.so.0.1.0" | grep -c 'SONAME.*libmimiralloc.so.0]')
 [ "$SON" = 1 ]; chk $? "SONAME of versioned library is libmimiralloc.so.0"
 note "DT_NEEDED of versioned library:"; readelf -d "$B/libmimiralloc.so.0.1.0" | grep NEEDED | sed 's/^/   /'

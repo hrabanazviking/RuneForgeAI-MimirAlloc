@@ -57,8 +57,8 @@ make lib-interpose > hidden_files/z087_build_interpose.log 2>&1
 chk $? "make lib-interpose (log hidden_files/z087_build_interpose.log)"
 ls -la build/libmimiralloc_interpose.so
 echo "interpose defined dynamic exports: $(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)"
-[ "$(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)" -eq 20 ]
-chk $? "interpose export count == 20 (10 namespaced + 10 standard)"
+[ "$(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)" -eq 26 ]
+chk $? "interpose export count == 26 (13 namespaced + 13 standard)"
 sha256sum build/libmimiralloc_interpose.so
 
 echo "=== S2 engine and model identity (all read-only) ==="

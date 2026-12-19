@@ -57,8 +57,8 @@ make lib-interpose > hidden_files/z086_build_interpose.log 2>&1
 chk $? "make lib-interpose (log hidden_files/z086_build_interpose.log)"
 ls -la build/libmimiralloc_interpose.so
 echo "interpose defined dynamic exports: $(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)"
-[ "$(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)" -eq 20 ]
-chk $? "interpose export count == 20 (10 namespaced + 10 standard)"
+[ "$(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)" -eq 26 ]
+chk $? "interpose export count == 26 (13 namespaced + 13 standard)"
 
 echo "=== S2 neighbour evidence: Z-082 suite still green on this tree ==="
 make test-z082 > hidden_files/z086_test_z082.log 2>&1

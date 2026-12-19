@@ -56,8 +56,8 @@ echo "=== S1 build: interposing variant, harness, poison ==="
 make lib-interpose > hidden_files/z089_build_interpose.log 2>&1
 chk $? "make lib-interpose (log hidden_files/z089_build_interpose.log)"
 echo "interpose defined dynamic exports: $(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)"
-[ "$(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)" -eq 20 ]
-chk $? "interpose export count == 20 (Z-082 variant, unchanged)"
+[ "$(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)" -eq 26 ]
+chk $? "interpose export count == 26 (Z-082 variant, Z-083 memalign family completed)"
 T="$(mktemp -d /tmp/z089_drill.XXXXXX)"
 mkdir -p "$T/home"
 cc -fno-builtin -O2 -o "$T/harness" tests/abi/harness_z089.c 2> hidden_files/z089_build_harness.log
