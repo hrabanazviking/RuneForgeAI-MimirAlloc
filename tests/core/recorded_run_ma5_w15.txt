@@ -1,0 +1,14 @@
+GLOBAL-Z079 step0 baseline: page=16384 mapped0=0 refused0=0
+GLOBAL-Z079 step1 probe: req=65536 mapped=81920 block_cost=81920 headroom_probe_ok=1
+GLOBAL-Z079 step2 configure: budget=163840 (=baseline+2 blocks)
+GLOBAL-Z079 step3 governor i=0 mapped_before=0 headroom=163840 alloc=ok mapped_after=81920
+GLOBAL-Z079 step3 governor i=1 mapped_before=81920 headroom=81920 alloc=ok mapped_after=163840
+GLOBAL-Z079 step3 governor i=2 mapped_before=163840 headroom=0 alloc=NULL mapped_after=163840
+GLOBAL-Z079 step3 admitted=2 refused_seen=1
+GLOBAL-Z079 step4 cap: mapped=163840 budget=163840 refused_budget=1
+GLOBAL-Z079 step5 pressure: empty_bp~0(over baseline budget share) half_bp=5000 cap_bp=10000
+GLOBAL-Z079 step6 reuse: after_free_alloc=ok mapped=163840
+GLOBAL-Z079 step7 teardown: mapped_end=0 baseline=0 budget=0
+ARENA-MA5: NOT RUN - per-arena surface missing on origin/main and all fetchable W11-W14 branches (see NOTES_MA5_W15.md for the link error). No stub substituted.
+MA5 consumer: checks=15 failures=0 => PASS
+EXIT=0
