@@ -2669,3 +2669,27 @@ test-z115:
 	./tests/perf/run_z115.sh tests/perf/raw_z115.txt 5
 
 .PHONY: test-z115
+
+# ------------------------------------------------------------------
+# MA8-W10 (crew MA8, slice MA8-S3): arena-pattern fill-to-cap
+# workload + Z-079 budget cap probes (tests/perf/bench_ma8_wl_arena.c;
+# slice doc tests/perf/bench_ma8_wl_arena.md). One binary, CLI backend
+# select (W7 S1.2: mimir symbols are namespaced, no interposition, so
+# both legs live in one process). Bench TU at -O2 (K-002 precedent);
+# allocator objects keep shipped CFLAGS via $(LIBOBJS) -- the stats
+# and budget surfaces are internal-only and reachable only through
+# the objects. Standalone, NOT in `make test`.
+# ------------------------------------------------------------------
+$(BUILD)/bench_ma8_wl_arena.o: tests/perf/bench_ma8_wl_arena.c tests/core/mimir_stats_j002.h tests/core/mimir_budget_z079.h include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8_wl_arena.c -o $@
+
+$(BUILD)/bench_ma8_wl_arena: $(LIBOBJS) $(BUILD)/bench_ma8_wl_arena.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/bench_ma8_wl_arena.o -o $@
+
+bench-ma8-arena: $(BUILD)/bench_ma8_wl_arena
+	./$(BUILD)/bench_ma8_wl_arena --out-dir /tmp/ma8_arena_out --allocator-commit $(shell git rev-parse HEAD) --benchmark-commit $(shell git rev-parse HEAD)
+.PHONY: bench-ma8-arena
+
+test-ma8-arena: $(BUILD)/bench_ma8_wl_arena
+	./$(BUILD)/bench_ma8_wl_arena --smoke --out-dir /tmp/ma8_arena_smoke --allocator-commit $(shell git rev-parse HEAD) --benchmark-commit $(shell git rev-parse HEAD)
+.PHONY: test-ma8-arena
