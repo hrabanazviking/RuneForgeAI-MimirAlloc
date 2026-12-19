@@ -1,0 +1,5 @@
+DIV-001 | test=alloc_align | ARM64=PASS | x86-64=FAIL | class=VERDICT_CHANGED
+DIV-002 | test=alloc_class_change | ARM64=FAIL:ASSERT_ALIGNMENT | x86-64=FAIL:ASSERT_SIZE | class=FAILURE_CLASS_CHANGED
+DIV-003 | test=alloc_missing_arm | ARM64=MISSING | x86-64=PASS | class=MISSING_ON_ARM64
+DIV-004 | test=alloc_missing_x86 | ARM64=PASS | x86-64=MISSING | class=MISSING_ON_X86_64
+DIV-005 | test=alloc_realloc | ARM64=FAIL:OOM | x86-64=FAIL:OVERFLOW | class=FAILURE_CLASS_CHANGED

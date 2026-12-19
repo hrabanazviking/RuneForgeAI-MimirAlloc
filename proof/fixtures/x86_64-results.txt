@@ -1,0 +1,10 @@
+# MA3 synthetic fixture -- x86-64 run (purpleraider). Same tests except planted divergences.
+alloc_basic PASS took 987ms at 0x00007fff00001000 in /home/user/run/build/test_basic
+alloc_align FAIL class=ASSERT_ALIGNMENT at 0x00007fff00002000 in /home/user/run/y
+alloc_calloc PASS
+alloc_class_change FAIL class=ASSERT_SIZE at 0x00007fff00003000 in /home/user/run/z
+alloc_free FAIL class=NULL_DEREF at 0x00007fff99999000 in /srv/other/test_free after 812ms
+alloc_missing_arm PASS
+alloc_realloc FAIL class=OVERFLOW at 0x00007fff00004000 after 1ms
+alloc_thread PASS took 3ms
+timing_only PASS took 999ms at 0xdeadbeef in /opt/elsewhere/c
