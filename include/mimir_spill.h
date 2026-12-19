@@ -54,6 +54,30 @@ typedef enum mimir_spill_result {
     MIMIR_SPILL_WRONG_ARENA
 } mimir_spill_result_t;
 
+/* Pin ownership (FREEZE-E1-2.2, E4-AMEND implemented mechanism).
+ * A pin owner is an opaque, caller-chosen 64-bit token. The token
+ * is a capability: presenting it IS the proof of ownership -- the
+ * arena stores it verbatim, never interprets it, and compares it
+ * exactly. MIMIR_SPILL_PIN_OWNER_NONE (0) is not an owner: pin or
+ * unpin with it fails MIMIR_SPILL_INVALID and changes nothing.
+ * mimir_spill_block_pin(arena, block, owner) increments ONLY that
+ * owner's per-block sub-count; mimir_spill_block_unpin(arena,
+ * block, owner) decrements ONLY that owner's sub-count, and fails
+ * MIMIR_SPILL_INVALID (total pin count unchanged) when the named
+ * owner holds no pin on the block. A block's total pin count is
+ * the sum of its owners' sub-counts; eviction/free treat the
+ * total exactly as before (PIN-01..03 as qualified by
+ * FREEZE-E1-2.2). At most MIMIR_SPILL_MAX_PIN_OWNERS distinct
+ * owners may hold pins on one block at once; a pin by a further
+ * distinct owner fails MIMIR_SPILL_INVALID, count unchanged.
+ * The eviction callback receives no owner's token from the arena,
+ * so it cannot unpin another owner's pin; if the callback itself
+ * pinned a block earlier (outside the callback) under its own
+ * token, it may unpin exactly that pin by presenting that token. */
+typedef uint64_t mimir_spill_pin_owner_t;
+#define MIMIR_SPILL_PIN_OWNER_NONE ((mimir_spill_pin_owner_t)0)
+#define MIMIR_SPILL_MAX_PIN_OWNERS 8u
+
 typedef enum mimir_spill_hint {
     MIMIR_SPILL_HINT_NONE = 0,
     MIMIR_SPILL_HINT_COLD,
@@ -66,7 +90,8 @@ typedef enum mimir_spill_hint {
  * exists. `evictable` handles are passed oldest-first (order carries
  * recency); owner tags are reachable inside the callback via
  * mimir_spill_block_info / mimir_spill_stats (queries are permitted).
- * Mutating re-entry is free/unpin only; alloc/demote/evict_oldest/
+ * Mutating re-entry is free/unpin only (unpin only with the
+ * caller's own pin-owner token, FREEZE-E1-2.2); alloc/demote/evict_oldest/
  * set_cap/destroy/pin/map/write/read/touch/advise/promote from
  * inside the callback return MIMIR_SPILL_INVALID. Return OK to
  * request the single retry; report bytes actually freed via
@@ -112,6 +137,9 @@ typedef struct mimir_spill_block_info {
     mimir_spill_hint_t hint;
     uint64_t recency;       /* arena sequence stamp; larger = newer */
     uint64_t written_bytes; /* FR-2: arena-tracked written length */
+    uint32_t pin_owner_count; /* E4-AMEND: distinct owners holding
+                                 pins on this block (0..8) */
+    uint32_t reserved2;
 } mimir_spill_block_info_t;
 
 mimir_spill_result_t mimir_spill_arena_create(
@@ -127,9 +155,11 @@ mimir_spill_result_t mimir_spill_block_alloc(mimir_spill_arena_t *arena,
 mimir_spill_result_t mimir_spill_block_free(mimir_spill_arena_t *arena,
                                             mimir_spill_block_t block);
 mimir_spill_result_t mimir_spill_block_pin(mimir_spill_arena_t *arena,
-                                           mimir_spill_block_t block);
+                                           mimir_spill_block_t block,
+                                           mimir_spill_pin_owner_t owner);
 mimir_spill_result_t mimir_spill_block_unpin(mimir_spill_arena_t *arena,
-                                             mimir_spill_block_t block);
+                                             mimir_spill_block_t block,
+                                             mimir_spill_pin_owner_t owner);
 mimir_spill_result_t mimir_spill_block_map(mimir_spill_arena_t *arena,
                                            mimir_spill_block_t block,
                                            void **out_ptr, uint64_t *out_len);

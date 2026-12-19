@@ -66,12 +66,14 @@ mimir_spill_result_t mimir_spill_arena_create(mimir_budget_arena_t *parent, cons
 mimir_spill_result_t mimir_spill_arena_destroy(mimir_spill_arena_t *);
 mimir_spill_result_t mimir_spill_block_alloc(mimir_spill_arena_t *, uint64_t, mimir_spill_block_t *);
 mimir_spill_result_t mimir_spill_block_free(mimir_spill_arena_t *, mimir_spill_block_t);
-mimir_spill_result_t mimir_spill_block_pin(mimir_spill_arena_t *, mimir_spill_block_t);
-mimir_spill_result_t mimir_spill_block_unpin(mimir_spill_arena_t *, mimir_spill_block_t);
+typedef uint64_t mimir_spill_pin_owner_t;
+mimir_spill_result_t mimir_spill_block_pin(mimir_spill_arena_t *, mimir_spill_block_t, mimir_spill_pin_owner_t);
+mimir_spill_result_t mimir_spill_block_unpin(mimir_spill_arena_t *, mimir_spill_block_t, mimir_spill_pin_owner_t);
 mimir_spill_result_t mimir_spill_evict_oldest(mimir_spill_arena_t *, uint64_t, uint64_t *, uint64_t *);
 mimir_spill_result_t mimir_spill_set_eviction_callback(mimir_spill_arena_t *, mimir_spill_evict_fn, void *);
 mimir_spill_result_t mimir_spill_stats(mimir_spill_arena_t *, mimir_spill_stats_t *);
 #define BLOCK_BYTES (2ull * 1024 * 1024)
+#define TEST_PIN_OWNER ((mimir_spill_pin_owner_t)0x7E57ull) /* E4-AMEND migration */
 static int failures = 0;
 static int checks = 0;
 static void check(int condition, const char *label)
@@ -82,8 +84,8 @@ static void check(int condition, const char *label)
 }
 static int block_live(mimir_spill_arena_t *sp, mimir_spill_block_t blk)
 {
-    if (mimir_spill_block_pin(sp, blk) != MIMIR_SPILL_OK) return 0;
-    (void)mimir_spill_block_unpin(sp, blk);
+    if (mimir_spill_block_pin(sp, blk, TEST_PIN_OWNER) != MIMIR_SPILL_OK) return 0;
+    (void)mimir_spill_block_unpin(sp, blk, TEST_PIN_OWNER);
     return 1;
 }
 static int g_cb_calls = 0;
@@ -121,7 +123,7 @@ int main(void)
     if (!sp) { printf("checks: %d, failures: %d\n", checks, failures); printf("RESULT: FAIL\n"); return 1; }
     mimir_spill_block_t pinned_oldest, b1, b2, b3;
     check(mimir_spill_block_alloc(sp, 100, &pinned_oldest) == MIMIR_SPILL_OK, "alloc pinned-oldest block");
-    check(mimir_spill_block_pin(sp, pinned_oldest) == MIMIR_SPILL_OK, "pin the oldest block");
+    check(mimir_spill_block_pin(sp, pinned_oldest, TEST_PIN_OWNER) == MIMIR_SPILL_OK, "pin the oldest block");
     check(mimir_spill_block_alloc(sp, 1, &b1) == MIMIR_SPILL_OK, "alloc block 1 (oldest unpinned)");
     check(mimir_spill_block_alloc(sp, 2, &b2) == MIMIR_SPILL_OK, "alloc block 2");
     check(mimir_spill_block_alloc(sp, 3, &b3) == MIMIR_SPILL_OK, "alloc block 3");
@@ -155,7 +157,7 @@ int main(void)
     check(arc == MIMIR_SPILL_OK, "alloc succeeds after callback freed a block (retry once)");
     check(mimir_spill_stats(sp, &st) == MIMIR_SPILL_OK && st.charged_bytes == st.live_blocks * BLOCK_BYTES,
           "accounting identity holds after callback path");
-    check(mimir_spill_block_unpin(sp, pinned_oldest) == MIMIR_SPILL_OK, "unpin oldest before teardown");
+    check(mimir_spill_block_unpin(sp, pinned_oldest, TEST_PIN_OWNER) == MIMIR_SPILL_OK, "unpin oldest before teardown");
     check(mimir_spill_block_free(sp, pinned_oldest) == MIMIR_SPILL_OK, "free pinned-oldest at teardown");
     check(mimir_spill_block_free(sp, b2) == MIMIR_SPILL_NOT_FOUND, "block 2 was the callback-freed block (NOT_FOUND at teardown)");
     check(mimir_spill_block_free(sp, b3) == MIMIR_SPILL_OK, "free block 3 at teardown");

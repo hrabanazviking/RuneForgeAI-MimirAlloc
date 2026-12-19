@@ -29,6 +29,12 @@ static int g_checks = 0, g_failures = 0;
 
 #define BB (2ull * 1024 * 1024) /* one 2 MiB block */
 
+/* E4-AMEND pin owners (FREEZE-E1-2.2): distinct opaque tokens. */
+#define OWNER_MAIN ((mimir_spill_pin_owner_t)0x4d41494eull)
+#define OWNER_A    ((mimir_spill_pin_owner_t)0xA11CE001ull)
+#define OWNER_B    ((mimir_spill_pin_owner_t)0xB0B002ull)
+#define OWNER_CB   ((mimir_spill_pin_owner_t)0xCB003ull)
+
 static mimir_arena_t *mk_parent(uint64_t cap)
 {
     mimir_arena_t *p = NULL;
@@ -169,8 +175,8 @@ static void test_all_pinned(void)
     mimir_spill_block_t b1, b2, b3;
     CHECK(mimir_spill_block_alloc(a, 1, &b1) == MIMIR_SPILL_OK);
     CHECK(mimir_spill_block_alloc(a, 1, &b2) == MIMIR_SPILL_OK);
-    CHECK(mimir_spill_block_pin(a, b1) == MIMIR_SPILL_OK);
-    CHECK(mimir_spill_block_pin(a, b2) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_pin(a, b1, OWNER_MAIN) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_pin(a, b2, OWNER_MAIN) == MIMIR_SPILL_OK);
     mimir_spill_result_t r = mimir_spill_block_alloc(a, 1, &b3);
     CHECK(r == MIMIR_SPILL_FULL_ALL_PINNED); /* != OVER_CAP */
     mimir_spill_stats_t st;
@@ -179,13 +185,13 @@ static void test_all_pinned(void)
     CHECK(st.pinned_blocks == 2 && st.pinned_bytes == 2 * BB);
     /* free of pinned refused; unpin underflow defined */
     CHECK(mimir_spill_block_free(a, b1) == MIMIR_SPILL_PINNED);
-    CHECK(mimir_spill_block_unpin(a, b1) == MIMIR_SPILL_OK);
-    CHECK(mimir_spill_block_unpin(a, b1) == MIMIR_SPILL_INVALID);
+    CHECK(mimir_spill_block_unpin(a, b1, OWNER_MAIN) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_unpin(a, b1, OWNER_MAIN) == MIMIR_SPILL_INVALID);
     /* counted pins: pin twice, unpin once -> still pinned */
-    CHECK(mimir_spill_block_pin(a, b2) == MIMIR_SPILL_OK);
-    CHECK(mimir_spill_block_unpin(a, b2) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_pin(a, b2, OWNER_MAIN) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_unpin(a, b2, OWNER_MAIN) == MIMIR_SPILL_OK);
     CHECK(mimir_spill_block_free(a, b2) == MIMIR_SPILL_PINNED);
-    CHECK(mimir_spill_block_unpin(a, b2) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_unpin(a, b2, OWNER_MAIN) == MIMIR_SPILL_OK);
     CHECK(mimir_spill_block_free(a, b1) == MIMIR_SPILL_OK);
     CHECK(mimir_spill_block_free(a, b2) == MIMIR_SPILL_OK);
     CHECK(mimir_spill_arena_destroy(a) == MIMIR_SPILL_OK);
@@ -310,13 +316,13 @@ static void test_callback(void)
     CHECK(mimir_spill_stats(a, &st) == MIMIR_SPILL_OK);
     CHECK(st.eviction_callbacks == 1 && st.live_blocks == 2);
     /* all pinned: callback must NOT fire (CB-02) */
-    CHECK(mimir_spill_block_pin(a, b2) == MIMIR_SPILL_OK);
-    CHECK(mimir_spill_block_pin(a, b3) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_pin(a, b2, OWNER_MAIN) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_pin(a, b3, OWNER_MAIN) == MIMIR_SPILL_OK);
     mimir_spill_block_t b4;
     CHECK(mimir_spill_block_alloc(a, 1, &b4) == MIMIR_SPILL_FULL_ALL_PINNED);
     CHECK(cst.calls == 1);
-    CHECK(mimir_spill_block_unpin(a, b2) == MIMIR_SPILL_OK);
-    CHECK(mimir_spill_block_unpin(a, b3) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_unpin(a, b2, OWNER_MAIN) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_unpin(a, b3, OWNER_MAIN) == MIMIR_SPILL_OK);
     CHECK(mimir_spill_block_free(a, b2) == MIMIR_SPILL_OK);
     CHECK(mimir_spill_block_free(a, b3) == MIMIR_SPILL_OK);
     /* unregister: failure is immediate, no callback */
@@ -333,7 +339,7 @@ static void test_evict(void)
     for (int i = 0; i < 5; i++)
         CHECK(mimir_spill_block_alloc(a, (uint64_t)i, &b[i]) == MIMIR_SPILL_OK);
     /* pin the OLDEST: it must survive eviction (W13 invariant) */
-    CHECK(mimir_spill_block_pin(a, b[0]) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_pin(a, b[0], OWNER_MAIN) == MIMIR_SPILL_OK);
     uint64_t fb = 99, fn = 99;
     CHECK(mimir_spill_evict_oldest(a, 0, &fb, &fn) == MIMIR_SPILL_OK);
     CHECK(fb == 0 && fn == 0); /* EVICT-02 no-op */
@@ -355,7 +361,7 @@ static void test_evict(void)
     CHECK(mimir_spill_stats(a, &st) == MIMIR_SPILL_OK);
     CHECK(st.evicted_blocks == 4 && st.evicted_bytes == 4 * BB);
     CHECK(st.live_blocks == 1);
-    CHECK(mimir_spill_block_unpin(a, b[0]) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_unpin(a, b[0], OWNER_MAIN) == MIMIR_SPILL_OK);
     CHECK(mimir_spill_block_free(a, b[0]) == MIMIR_SPILL_OK);
     /* touch makes a block newest */
     mimir_spill_block_t t1, t2;
@@ -410,8 +416,8 @@ static void *churn(void *v)
         mimir_spill_block_t b;
         mimir_spill_result_t r = mimir_spill_block_alloc(arg->a, 3, &b);
         if (r == MIMIR_SPILL_OK) {
-            if (mimir_spill_block_pin(arg->a, b) != MIMIR_SPILL_OK) arg->bad = 1;
-            if (mimir_spill_block_unpin(arg->a, b) != MIMIR_SPILL_OK) arg->bad = 1;
+            if (mimir_spill_block_pin(arg->a, b, OWNER_MAIN) != MIMIR_SPILL_OK) arg->bad = 1;
+            if (mimir_spill_block_unpin(arg->a, b, OWNER_MAIN) != MIMIR_SPILL_OK) arg->bad = 1;
             if (mimir_spill_block_free(arg->a, b) != MIMIR_SPILL_OK) arg->bad = 1;
         } else if (r != MIMIR_SPILL_OVER_CAP
                    && r != MIMIR_SPILL_FULL_ALL_PINNED) {
@@ -441,6 +447,112 @@ static void test_churn(void)
     CHECK(mimir_arena_destroy(p) == MIMIR_ARENA_OK);
 }
 
+
+/* E4-AMEND adversarial pin-owner leg (FREEZE-E1-2.2). Owner A pins;
+ * owner B and a callback-context unpin (callback's own token) must
+ * fail MIMIR_SPILL_INVALID with the count unchanged and the block
+ * still un-evictable; only A's own unpins release A's pins. */
+typedef struct {
+    mimir_spill_block_t target;
+    mimir_spill_result_t unpin_result;
+    uint32_t pin_count_after;
+    int calls;
+} owner_cb_ctx_t;
+
+static mimir_spill_result_t owner_cb(void *vctx, mimir_spill_arena_t *arena,
+                                     uint64_t bytes_needed,
+                                     const mimir_spill_block_t *evictable,
+                                     size_t evictable_count,
+                                     uint64_t *out_freed)
+{
+    owner_cb_ctx_t *c = vctx;
+    (void)bytes_needed;
+    c->calls++;
+    /* The callback presents ONLY its own token: it never held a pin
+     * on `target`, so this must be refused (FREEZE-E1-2.2). */
+    c->unpin_result = mimir_spill_block_unpin(arena, c->target, OWNER_CB);
+    mimir_spill_block_info_t info;
+    if (mimir_spill_block_info(arena, c->target, &info) == MIMIR_SPILL_OK)
+        c->pin_count_after = info.pin_count;
+    *out_freed = 0;
+    if (evictable_count > 0 &&
+        mimir_spill_block_free(arena, evictable[0]) == MIMIR_SPILL_OK)
+        *out_freed = BB;
+    return MIMIR_SPILL_OK;
+}
+
+static void test_pin_owner(void)
+{
+    mimir_arena_t *p = mk_parent(64 * BB);
+    mimir_spill_arena_t *a = mk_spill(p, 4, 4 * BB);
+    CHECK(a != NULL);
+    mimir_spill_block_t x;
+    CHECK(mimir_spill_block_alloc(a, 7, &x) == MIMIR_SPILL_OK);
+    mimir_spill_block_info_t info;
+    /* anonymous pin/unpin are not ownership */
+    CHECK(mimir_spill_block_pin(a, x, MIMIR_SPILL_PIN_OWNER_NONE) == MIMIR_SPILL_INVALID);
+    CHECK(mimir_spill_block_unpin(a, x, MIMIR_SPILL_PIN_OWNER_NONE) == MIMIR_SPILL_INVALID);
+    /* owner A pins twice (sub-count 2) */
+    CHECK(mimir_spill_block_pin(a, x, OWNER_A) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_pin(a, x, OWNER_A) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_info(a, x, &info) == MIMIR_SPILL_OK);
+    CHECK(info.pin_count == 2 && info.pin_owner_count == 1);
+    /* owner B cannot unpin A's pin: INVALID, count unchanged */
+    CHECK(mimir_spill_block_unpin(a, x, OWNER_B) == MIMIR_SPILL_INVALID);
+    CHECK(mimir_spill_block_info(a, x, &info) == MIMIR_SPILL_OK);
+    CHECK(info.pin_count == 2 && info.pin_owner_count == 1);
+    /* block still un-evictable and un-freeable under A's pin */
+    CHECK(mimir_spill_block_free(a, x) == MIMIR_SPILL_PINNED);
+    uint64_t fb = 99, fn = 99;
+    CHECK(mimir_spill_evict_oldest(a, 4 * BB, &fb, &fn) == MIMIR_SPILL_OK);
+    CHECK(fb == 0 && fn == 0);
+    CHECK(mimir_spill_block_info(a, x, &info) == MIMIR_SPILL_OK && info.live == 1);
+    /* B may add its OWN pin; B's unpin removes only B's sub-count */
+    CHECK(mimir_spill_block_pin(a, x, OWNER_B) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_info(a, x, &info) == MIMIR_SPILL_OK);
+    CHECK(info.pin_count == 3 && info.pin_owner_count == 2);
+    CHECK(mimir_spill_block_unpin(a, x, OWNER_B) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_info(a, x, &info) == MIMIR_SPILL_OK);
+    CHECK(info.pin_count == 2 && info.pin_owner_count == 1);
+    CHECK(mimir_spill_block_unpin(a, x, OWNER_B) == MIMIR_SPILL_INVALID);
+    /* callback-context unpin: fill the arena, force a failing alloc */
+    mimir_spill_block_t z[3];
+    for (int i = 0; i < 3; i++)
+        CHECK(mimir_spill_block_alloc(a, 8, &z[i]) == MIMIR_SPILL_OK);
+    owner_cb_ctx_t cctx;
+    memset(&cctx, 0, sizeof cctx);
+    cctx.target = x;
+    cctx.unpin_result = MIMIR_SPILL_OK; /* poison: must be overwritten */
+    CHECK(mimir_spill_set_eviction_callback(a, owner_cb, &cctx) == MIMIR_SPILL_OK);
+    mimir_spill_block_t w;
+    CHECK(mimir_spill_block_alloc(a, 9, &w) == MIMIR_SPILL_OK); /* cb frees z[0], retry ok */
+    CHECK(cctx.calls == 1);
+    CHECK(cctx.unpin_result == MIMIR_SPILL_INVALID);
+    CHECK(cctx.pin_count_after == 2);
+    CHECK(mimir_spill_set_eviction_callback(a, NULL, NULL) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_info(a, x, &info) == MIMIR_SPILL_OK);
+    CHECK(info.pin_count == 2);
+    CHECK(mimir_spill_block_free(a, x) == MIMIR_SPILL_PINNED);
+    /* A's own unpins succeed, one per pin A took */
+    CHECK(mimir_spill_block_unpin(a, x, OWNER_A) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_info(a, x, &info) == MIMIR_SPILL_OK);
+    CHECK(info.pin_count == 1);
+    CHECK(mimir_spill_block_unpin(a, x, OWNER_A) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_info(a, x, &info) == MIMIR_SPILL_OK);
+    CHECK(info.pin_count == 0 && info.pin_owner_count == 0);
+    CHECK(mimir_spill_block_unpin(a, x, OWNER_A) == MIMIR_SPILL_INVALID);
+    /* now evictable: x is the oldest live block */
+    CHECK(mimir_spill_evict_oldest(a, BB, &fb, &fn) == MIMIR_SPILL_OK);
+    CHECK(fb == BB && fn == 1);
+    CHECK(mimir_spill_block_info(a, x, &info) == MIMIR_SPILL_NOT_FOUND);
+    /* teardown: z[0] was freed by the callback; free the rest */
+    CHECK(mimir_spill_block_free(a, z[1]) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_free(a, z[2]) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_block_free(a, w) == MIMIR_SPILL_OK);
+    CHECK(mimir_spill_arena_destroy(a) == MIMIR_SPILL_OK);
+    CHECK(mimir_arena_destroy(p) == MIMIR_ARENA_OK);
+}
+
 int main(void)
 {
     test_create_validation();
@@ -454,6 +566,7 @@ int main(void)
     test_evict();
     test_set_cap();
     test_churn();
+    test_pin_owner();
     printf("kvspill_w11: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

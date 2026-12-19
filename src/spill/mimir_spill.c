@@ -15,6 +15,15 @@
  * makes forbidden re-entry a defined INVALID (stronger than W6
  * CB-04's UB classification, never weaker). No lock-free state.
  *
+ * Pin ownership (FREEZE-E1-2.2, E4-AMEND): each slot carries up to
+ * MIMIR_SPILL_MAX_PIN_OWNERS per-owner pin sub-counts; the slot's
+ * pin_count is their sum. unpin decrements only the presenting
+ * owner's sub-count; any other unpin is MIMIR_SPILL_INVALID with
+ * no count change. Copy protection (FREEZE-E1-2.1): read, write
+ * and promote bump the block's map_count for the whole copy (the
+ * arena lock is also held throughout), so free/evict see the
+ * block as mapped for the entire transfer.
+ *
  * Storage (W15 R9): per-block storage is acquired lazily at alloc
  * through the L6 platform layer only (aligned acquire); freed
  * blocks are decommitted through the L6 decommit and the mapping is
@@ -38,9 +47,15 @@
 #define SPILL_TAG_MAX ((1u << SPILL_TAG_BITS) - 1u)
 
 typedef struct {
+    mimir_spill_pin_owner_t owner; /* 0 = empty entry */
+    uint32_t count;
+} spill_pin_entry_t;
+
+typedef struct {
     int live;
     uint32_t counter; /* last minted counter for this slot */
-    uint32_t pin_count;
+    uint32_t pin_count; /* sum of pin_owners[].count */
+    spill_pin_entry_t pin_owners[MIMIR_SPILL_MAX_PIN_OWNERS];
     uint32_t map_count;
     uint64_t owner_tag;
     mimir_spill_hint_t hint;
@@ -180,6 +195,7 @@ static void slot_release_locked(mimir_spill_arena_t *a, spill_slot_t *s)
         (void)mimir_platform_map_decommit_inplace(s->storage, s->storage_len);
     s->live = 0;
     s->pin_count = 0;
+    memset(s->pin_owners, 0, sizeof s->pin_owners);
     s->map_count = 0;
     s->written = 0;
     a->live_blocks--;
@@ -211,6 +227,7 @@ static int try_alloc_locked(mimir_spill_arena_t *a, uint64_t owner_tag,
     s->counter += 1;
     s->live = 1;
     s->pin_count = 0;
+    memset(s->pin_owners, 0, sizeof s->pin_owners);
     s->map_count = 0;
     s->owner_tag = owner_tag;
     s->hint = MIMIR_SPILL_HINT_NONE;
@@ -470,8 +487,18 @@ mimir_spill_result_t mimir_spill_block_free(mimir_spill_arena_t *a,
     return r;
 }
 
+/* Find the entry for `owner` (NULL when absent). Lock held. */
+static spill_pin_entry_t *pin_entry(spill_slot_t *s,
+                                    mimir_spill_pin_owner_t owner)
+{
+    for (uint32_t i = 0; i < MIMIR_SPILL_MAX_PIN_OWNERS; i++)
+        if (s->pin_owners[i].owner == owner) return &s->pin_owners[i];
+    return NULL;
+}
+
 mimir_spill_result_t mimir_spill_block_pin(mimir_spill_arena_t *a,
-                                           mimir_spill_block_t b)
+                                           mimir_spill_block_t b,
+                                           mimir_spill_pin_owner_t owner)
 {
     mimir_spill_result_t r = arena_enter(a, 0);
     if (r != MIMIR_SPILL_OK) return r;
@@ -482,23 +509,54 @@ mimir_spill_result_t mimir_spill_block_pin(mimir_spill_arena_t *a,
     spill_slot_t *s = NULL;
     r = validate(a, b, &s);
     if (r == MIMIR_SPILL_OK) {
-        if (s->pin_count == UINT32_MAX) r = MIMIR_SPILL_INVALID;
-        else s->pin_count++;
+        if (owner == MIMIR_SPILL_PIN_OWNER_NONE) {
+            r = MIMIR_SPILL_INVALID; /* no anonymous pins */
+        } else {
+            spill_pin_entry_t *e = pin_entry(s, owner);
+            if (!e) { /* first pin by this owner: needs a free entry */
+                for (uint32_t i = 0; i < MIMIR_SPILL_MAX_PIN_OWNERS; i++)
+                    if (s->pin_owners[i].owner ==
+                        MIMIR_SPILL_PIN_OWNER_NONE) {
+                        e = &s->pin_owners[i];
+                        e->owner = owner;
+                        e->count = 0;
+                        break;
+                    }
+            }
+            if (!e) r = MIMIR_SPILL_INVALID; /* owner table full */
+            else if (e->count == UINT32_MAX || s->pin_count == UINT32_MAX)
+                r = MIMIR_SPILL_INVALID;
+            else { e->count++; s->pin_count++; }
+        }
     }
     pthread_mutex_unlock(&a->lock);
     return r;
 }
 
 mimir_spill_result_t mimir_spill_block_unpin(mimir_spill_arena_t *a,
-                                             mimir_spill_block_t b)
+                                             mimir_spill_block_t b,
+                                             mimir_spill_pin_owner_t owner)
 {
     mimir_spill_result_t r = arena_enter(a, 0);
     if (r != MIMIR_SPILL_OK) return r;
     spill_slot_t *s = NULL;
     r = validate(a, b, &s);
     if (r == MIMIR_SPILL_OK) {
-        if (s->pin_count == 0) r = MIMIR_SPILL_INVALID; /* PIN-03 */
-        else s->pin_count--;
+        /* FREEZE-E1-2.2: only the owner that took a pin may release
+         * it. Any other owner (including the eviction callback
+         * presenting its own token), OWNER_NONE, or an owner with
+         * no pin on this block: INVALID, no count change. This also
+         * subsumes PIN-03 (total count 0 => no owner entry). */
+        spill_pin_entry_t *e =
+            (owner == MIMIR_SPILL_PIN_OWNER_NONE) ? NULL
+                                                  : pin_entry(s, owner);
+        if (!e || e->count == 0) {
+            r = MIMIR_SPILL_INVALID;
+        } else {
+            e->count--;
+            s->pin_count--;
+            if (e->count == 0) e->owner = MIMIR_SPILL_PIN_OWNER_NONE;
+        }
     }
     pthread_mutex_unlock(&a->lock);
     return r;
@@ -564,7 +622,9 @@ mimir_spill_result_t mimir_spill_block_write(mimir_spill_arena_t *a,
             r = MIMIR_SPILL_INVALID; /* COPY-02, all-or-nothing */
         else {
             if (len > 0) {
+                s->map_count++; /* FREEZE-E1-2.1 copy protection */
                 memcpy((char *)s->storage + offset, src, (size_t)len);
+                s->map_count--;
                 if (offset + len > s->written) s->written = offset + len;
             }
         }
@@ -590,8 +650,11 @@ mimir_spill_result_t mimir_spill_block_read(mimir_spill_arena_t *a,
         if (len > 0 && dst == NULL) r = MIMIR_SPILL_INVALID;
         else if (offset > a->block_bytes || len > a->block_bytes - offset)
             r = MIMIR_SPILL_INVALID;
-        else if (len > 0)
+        else if (len > 0) {
+            s->map_count++; /* FREEZE-E1-2.1 copy protection */
             memcpy(dst, (const char *)s->storage + offset, (size_t)len);
+            s->map_count--;
+        }
     }
     pthread_mutex_unlock(&a->lock);
     return r;
@@ -649,7 +712,9 @@ mimir_spill_result_t mimir_spill_promote(mimir_spill_arena_t *a,
         if (dst == NULL || dst_capacity < want) {
             r = MIMIR_SPILL_INVALID; /* PROMOTE-03 */
         } else {
+            s->map_count++; /* FREEZE-E1-2.1 copy protection */
             memcpy(dst, s->storage, (size_t)want);
+            s->map_count--;
             s->recency = ++a->seq; /* PROMOTE-01: re-access */
             a->promote_count++;
             a->promote_bytes += want;
@@ -813,6 +878,12 @@ mimir_spill_result_t mimir_spill_block_info(mimir_spill_arena_t *a,
         out->hint = s->hint;
         out->recency = s->recency;
         out->written_bytes = s->written;
+        uint32_t owners = 0;
+        for (uint32_t i = 0; i < MIMIR_SPILL_MAX_PIN_OWNERS; i++)
+            if (s->pin_owners[i].owner != MIMIR_SPILL_PIN_OWNER_NONE)
+                owners++;
+        out->pin_owner_count = owners;
+        out->reserved2 = 0;
     }
     pthread_mutex_unlock(&a->lock);
     return r;
