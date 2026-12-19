@@ -2815,3 +2815,11 @@ test-ma4-arena: $(BUILD)/test_ma4_arena
 	./$(BUILD)/test_ma4_arena
 
 .PHONY: test-ma4-arena
+# MA4-W10 (Surface B page pool, W5 contract): standalone target; the
+# pool is a separate integration surface, NOT part of LIBOBJS / the
+# 4-function libmimiralloc ABI (W7 Q7).
+test-pagepool: | $(BUILD)
+	$(CC) $(CFLAGS) -c src/platform/mimir_platform.c -o $(BUILD)/pp_platform.o
+	$(CC) $(CFLAGS) -c src/pagepool/mimir_pagepool.c -o $(BUILD)/pp_pool.o
+	$(CC) $(CFLAGS) tests/core/test_ma4_pagepool.c $(BUILD)/pp_pool.o $(BUILD)/pp_platform.o -o $(BUILD)/test_ma4_pagepool
+	./$(BUILD)/test_ma4_pagepool
