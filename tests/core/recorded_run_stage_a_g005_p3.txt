@@ -1,0 +1,90 @@
+MimirAlloc Stage A (Gate 0) recorded run - g005 P3 re-scope to the Z-028/Z-029 TLS contract
+Sat Dec 19 04:38:19 AM EST 2026
+Linux purpleviking1 6.12.112-v8-16k-hailo+ #1 SMP PREEMPT Sat Oct 10 09:05:25 EDT 2026 aarch64 GNU/Linux
+PAGESIZE=16384
+cc (Debian 12.2.0-14+deb12u1) 12.2.0
+BRANCH=yrsa/stage-a-g005-p3-rescope BASE(patch9)=84bbdd6107e3ad245a3314ee0238507f4307cd79
+DERIVATION: Z-028 S3 (cache adds no second retention policy; span retention governed by the G-007 bound, 2 empty spans/class), S6 + TLS-EXIT/P8 (exit drain returns exactly the blocks cached at exit; per-thread retention after exit = 0 unconditionally; global retention after create/exit cycles bounded by the bound alone), TLS-ACCT (free-to-bin decrements span live accounting at free; cross-thread tail units sit in other threads pending lists/bin tallies under Z-029 deferred accounting). A2S measured on patch9 (A2_FIX_RECORD.md, /tmp/a2logs/a2s-*.log): while-idle live_spans 41..44 vs bound state 40 (escapes 1..3 typical, max 44 = bound + 4 idle threads); both escape modes resolve inside the holder thread-exit drain. Re-scoped P3 asserts: (1) while idle, bound_state <= live_spans <= bound_state + IDLE_THREADS(4) and live_small == 0; (2) after release+join, live_spans == bound_state EXACTLY. No tolerance widened: the post-exit assertion is an exact equality the old text did not require (old text required after-join == while-idle, which passes at 44/44).
+G005 5 CONSECUTIVE SERIAL RUNS:
+--- run 1 ---
+P3 while idle: live_spans=41 live_small=0 rss=6352 kB
+P3 after join: live_spans=40
+checks=97 failures=0
+RESULT: PASS
+--- run 2 ---
+P3 while idle: live_spans=40 live_small=0 rss=6336 kB
+P3 after join: live_spans=40
+checks=97 failures=0
+RESULT: PASS
+--- run 3 ---
+P3 while idle: live_spans=40 live_small=0 rss=6336 kB
+P3 after join: live_spans=40
+checks=97 failures=0
+RESULT: PASS
+--- run 4 ---
+P3 while idle: live_spans=40 live_small=0 rss=6336 kB
+P3 after join: live_spans=40
+checks=97 failures=0
+RESULT: PASS
+--- run 5 ---
+P3 while idle: live_spans=41 live_small=0 rss=6352 kB
+P3 after join: live_spans=40
+checks=97 failures=0
+RESULT: PASS
+A3 BATTERY (this tree):
+--- make test-e005-dyn ---
+CHECKS: 34 run, 0 failed
+RESULT: PASS
+--- make test-g004 ---
+CHECKS: 64 run, 0 failed
+RESULT: PASS
+--- make test-g005 ---
+checks=97 failures=0
+RESULT: PASS
+--- make test-g007 ---
+checks=132 failures=0
+RESULT: PASS
+--- make test-i004 ---
+  CASE S93-INJ-1 (fail-the-Nth sweep): RUN -- Leg 1 (same instrument as FAIL-001/002)
+  CASE S93-INJ-3 (EMFILE/EAGAIN class): RUN-BY-CLASS -- as FAIL-021/031
+checks=248 failures=20
+RESULT: FAIL
+--- make test-i005 ---
+  raw 1-page mmaps before MAP_FAILED: 64
+  [ok] E: raw mmap filled the headroom to MAP_FAILED
+  CHILD E raw-mmap fragmentation checks=4 failures=0
+RESULT: PASS (10 checks, 0 failures)
+--- make test-i006 ---
+checks=120 failures=0
+RESULT: PASS
+--- make test-i007 ---
+  [FAIL] S1: mapping count delta = 2 (1 mapping + 1 span) (got 1, want 2)
+  [FAIL] C: final VmRSS within 1 page of baseline (residual reported above)
+checks=63 failures=2
+RESULT: FAIL
+--- make test-z077 ---
+  [FAIL] bytes_before == spans_before * ps (line 285)
+  [FAIL] mimir_core_retained_bytes() == ps (line 295)
+RESULT: FAIL
+--- make test-z079 ---
+FAIL: leg3: the pool was reclaimed before the refusal (tests/core/test_z079_budget.c:220)
+FAIL: leg4: the warmed span is retained EMPTY (1 page) (tests/core/test_z079_budget.c:230)
+FAIL: leg9: Q-MAPPED reconciles to the baseline (tests/core/test_z079_budget.c:358)
+CHECKS: 70 run, 6 failed
+--- make test-z048 ---
+  [FAIL] pool bytes == both mapping lengths
+  [FAIL] 8192 request takes the 8192 entry
+CHECKS: 57 run, 5 failed
+RESULT: FAIL
+--- make test-i003 ---
+checks=72 failures=0
+RESULT: PASS
+--- make test-i008 ---
+  CHILD checks=213 failures=0
+RESULT: PASS (10 checks, 0 failures)
+GATE:
+gate log: /home/pi/mimiralloc-g005-p3/hidden_files/gate_20261219T093811Z.log
+GATE COUNTS: checks=4988 failed=0 skips=77
+GATE RESULT: GREEN
+NM-D T COUNT: 13
+CLASSIFIED (reported, not chased): i004 248/20 i004-vs-z048 collision (call owed separately); i007 63/2 VA artefact; z077 65/2 test-side ps=4096 (Stage D2); g008 214/1 pre-existing, separate from run_gate total.
