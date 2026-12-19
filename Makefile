@@ -2669,3 +2669,22 @@ test-z115:
 	./tests/perf/run_z115.sh tests/perf/raw_z115.txt 5
 
 .PHONY: test-z115
+
+# MA8 (churn harness, slice MA8-S3): one binary, CLI backend select.
+# Bench TUs at -O2; allocator objects keep shipped CFLAGS via $(LIBOBJS).
+# Standalone, NOT in `make test`.
+MA8OBJS = $(BUILD)/bench_ma8.o $(BUILD)/bench_ma8_hist.o $(BUILD)/bench_ma8_stats.o
+$(BUILD)/bench_ma8.o: tests/perf/bench_ma8.c tests/perf/bench_ma8_core.h tests/perf/bench_ma8_hist.h tests/perf/bench_ma8_stats.h | $(BUILD)
+	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8.c -o $@
+$(BUILD)/bench_ma8_hist.o: tests/perf/bench_ma8_hist.c tests/perf/bench_ma8_hist.h | $(BUILD)
+	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8_hist.c -o $@
+$(BUILD)/bench_ma8_stats.o: tests/perf/bench_ma8_stats.c tests/perf/bench_ma8_stats.h tests/core/mimir_stats_j002.h src/core/mimir_core.h | $(BUILD)
+	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8_stats.c -o $@
+$(BUILD)/bench_ma8: $(LIBOBJS) $(MA8OBJS)
+	$(CC) $(CFLAGS) $(LIBOBJS) $(MA8OBJS) -o $@ -lm
+bench-ma8: $(BUILD)/bench_ma8
+	./tests/perf/run_bench_ma8.sh
+.PHONY: bench-ma8
+test-ma8: $(BUILD)/bench_ma8
+	./tests/perf/run_bench_ma8.sh --smoke
+.PHONY: test-ma8
