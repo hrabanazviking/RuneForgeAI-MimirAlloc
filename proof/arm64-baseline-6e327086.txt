@@ -1,0 +1,106 @@
+# MimirAlloc ARM64 baseline - MA3 x86-64 proof battery (ARM64 leg)
+# arch: aarch64
+# commit: 6e327086500ea8aa1cd0850d82373f3cd6ffab7b
+# date_utc: 2026-12-19T05:47:00Z
+# host: Linux purpleviking1 6.12.112-v8-16k-hailo+ #1 SMP PREEMPT Sat Oct 10 09:05:25 EDT 2026 aarch64 GNU/Linux
+# page_size_bytes: 16384
+# cc: cc (Debian 12.2.0-14+deb12u1) 12.2.0
+# make: GNU Make 4.3
+# ld: GNU ld (GNU Binutils for Debian) 2.40
+# python3: Python 3.11.2
+# glibc: ldd (Debian GLIBC 2.36-9+rpt2+deb12u15) 2.36
+# battery: every Makefile test target at this commit (make test plus all test-* targets), each run as `timeout 900 make <target>` in target-name order after `make clean`; verdict from make exit code (0=PASS, 124=timeout FAIL, other=FAIL).
+# format: <test> | <PASS|FAIL|SKIP> | exit=<n> [| failure: <first failure line from that target log>]
+test | PASS | exit=0
+test-c007 | PASS | exit=0
+test-d003 | PASS | exit=0
+test-d004 | PASS | exit=0
+test-d005 | PASS | exit=0
+test-d006 | PASS | exit=0
+test-d007 | PASS | exit=0
+test-d008 | PASS | exit=0
+test-debug | PASS | exit=0
+test-e002 | PASS | exit=0
+test-e003 | PASS | exit=0
+test-e004 | PASS | exit=0
+test-e005 | PASS | exit=0
+test-e005-dyn | FAIL | exit=2 | failure: CHECKS: 34 run, 1 failed
+test-e006 | PASS | exit=0
+test-e007 | PASS | exit=0
+test-e008 | PASS | exit=0
+test-f003 | PASS | exit=0
+test-f004-mojo | PASS | exit=0
+test-f005 | PASS | exit=0
+test-f006 | PASS | exit=0
+test-f007 | PASS | exit=0
+test-fuzz-m004 | PASS | exit=0
+test-fuzz-z109 | FAIL | exit=2 | failure: RESULT: FAIL
+test-g001 | PASS | exit=0
+test-g003 | PASS | exit=0
+test-g004 | FAIL | exit=2 | failure: CHECKS: 64 run, 1 failed
+test-g005 | FAIL | exit=2 | failure: checks=97 failures=24
+test-g006 | PASS | exit=0
+test-g007 | FAIL | exit=2 | failure: checks=132 failures=40
+test-g008 | FAIL | exit=2 | failure: [FAIL] anonymous rw bytes grow across cycles: retained spans orphaned by dlclose (no destructor runs)
+test-h001 | PASS | exit=0
+test-h002 | PASS | exit=0
+test-h003 | PASS | exit=0
+test-h004 | PASS | exit=0
+test-h005 | PASS | exit=0
+test-h006 | PASS | exit=0
+test-h007 | PASS | exit=0
+test-h008 | PASS | exit=0
+test-i003 | PASS | exit=0
+test-i004 | FAIL | exit=2 | failure: checks=248 failures=52
+test-i005 | FAIL | exit=2 | failure: CHILD B smaller served where headroom remains checks=3 failures=1
+test-i006 | FAIL | exit=2 | failure: checks=120 failures=18
+test-i007 | FAIL | exit=2 | failure: checks=63 failures=6
+test-i008 | PASS | exit=0
+test-j002 | FAIL | exit=2 | failure: [FAIL] legA5: bytes_mapped (got 32768, want 0)
+test-j003 | FAIL | exit=2 | failure: [FAIL] leg0 D-LOCK ABSENT marker pair intact
+test-j004 | PASS | exit=0
+test-j005 | PASS | exit=0
+test-j006 | FAIL | exit=2 | failure: [FAIL] probe 12 span-magic             exit=90 signal=0 timeout=0 (expected exit=10 signal=0)
+test-j007 | PASS | exit=0
+test-j008 | PASS | exit=0
+test-k006 | PASS | exit=0
+test-k008 | PASS | exit=0
+test-z013 | PASS | exit=0
+test-z017 | PASS | exit=0
+test-z025 | PASS | exit=0
+test-z030 | PASS | exit=0
+test-z043 | PASS | exit=0
+test-z048 | FAIL | exit=2 | failure: CHECKS: 57 run, 5 failed
+test-z050 | FAIL | exit=2 | failure: Z050 CHECKS: 60 run, 5 failed
+test-z052 | PASS | exit=0
+test-z060 | FAIL | exit=2 | failure: tests/perf/probe_z060.c:341:55: error: ‘ref.recovery_ok’ may be used uninitialized [-Werror=maybe-uninitialized]
+test-z064 | PASS | exit=0
+test-z065 | PASS | exit=0
+test-z066 | PASS | exit=0
+test-z067 | PASS | exit=0
+test-z070 | PASS | exit=0
+test-z074 | PASS | exit=0
+test-z075 | FAIL | exit=2 | failure: [FAIL] ps == 4096 (line 161)
+test-z076 | FAIL | exit=2 | failure: [FAIL] v.page_size_bytes == 4096 (line 117)
+test-z077 | FAIL | exit=2 | failure: [FAIL] bytes_before == spans_before * ps (line 285)
+test-z078 | PASS | exit=0
+test-z079 | FAIL | exit=2 | failure: CHECKS: 70 run, 6 failed
+test-z080 | FAIL | exit=2 | failure: [FAIL] st.page_size_bytes == 4096 (line 91)
+test-z081 | FAIL | exit=2 | failure: [FAIL] st.page_size_bytes == 4096 (line 183)
+test-z082 | PASS | exit=0
+test-z083 | PASS | exit=0
+test-z086 | FAIL | exit=2 | failure: [FAIL] make lib-interpose (log hidden_files/z086_build_interpose.log)
+test-z087 | FAIL | exit=2 | failure: [FAIL] hailo10h stub
+test-z088 | PASS | exit=0
+test-z089 | PASS | exit=0
+test-z092 | PASS | exit=0
+test-z094 | PASS | exit=0
+test-z102 | FAIL | exit=124 | failure: TIMEOUT after 900s (killed by timeout)
+test-z103 | PASS | exit=0
+test-z104 | PASS | exit=0
+test-z105 | PASS | exit=0
+test-z113 | FAIL | exit=2 | failure: ./tests/perf/run_z113.sh: 75: [: Illegal number:
+test-z115 | FAIL | exit=2 | failure: PROOF FAIL default
+# TOTALS: targets=90 pass=63 fail=27 skip=0
+# make-test internal: SMOKE 18/18 checks passed
+# make-test internal: CHECKS lines total run=4970 failed=0 across 7 suites; by-design SKIP lines in make test log=77
