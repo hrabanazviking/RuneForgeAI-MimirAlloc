@@ -1,0 +1,37 @@
+# format: mimiralloc-ma8-raw v1
+# hostname: purpleviking1
+# page_size_bytes: 16384
+# machine_class: pi
+# allocator_name: mimiralloc (CLI-selected in standalone smoke driver; mimir leg linked from LIBOBJS)
+# allocator_commit: 6e327086500ea8aa1cd0850d82373f3cd6ffab7b
+# workload: statepage-cycling
+# workload_params: target_sessions=4;warmup_ops=20;measured_ops_target=300;seed=1;size_profile=sp-dist-v1;blocks_profile=sp-blocks-v1;lifetime_short_ops=2000;lifetime_long_ops=20000;long_fraction=0.20;pin_fraction=0.10;grow_prob=0.10;free_order=reverse;variant=burst;frag_sample_ops=50;touch_mode=none;op_types=alloc,free;warmup_rule=statepage-v1;frag_cadence=statepage-100
+# rng_algorithm: xoshiro256**
+# rng_seed: 1
+# threads: 1
+# inuse_semantics: rounded
+# stats_sync: single-threaded
+# latency_storage: array
+# harness_alloc: prealloc-system (smoke driver)
+# notes: SINGLE-RUN SMOKE ONLY (W8 slice proof, not a campaign run); FRAG_UNSUPPORTED (no largest_free_block)
+# END HEADER
+row_type,seq,phase,op_type,timestamp_ns,latency_ns,size_bytes,ptr_class,live_blocks,live_bytes,inuse_requested_bytes,inuse_rounded_bytes,total_free_bytes,largest_free_block_bytes,rss_bytes,frag_ext,rss_gap_bytes,session_id,block_seq_in_session,size_label,phase_name,is_long_lived,is_burst,forced_departure,live_sessions
+sample,7,warmup,,66605698575022,,,,7,22020096,22020096,22134784,0,,1867776,,0,,,,warmup,0,0,,4
+sample,28,measured,,66605698610855,,,,8,23592960,23592960,23724032,0,,1949696,,0,,,,measured,0,0,,4
+sample,78,measured,,66605698666485,,,,9,22544384,22544384,20578304,0,,2015232,,0,,,,measured,0,0,,4
+sample,128,measured,,66605698700911,,,,13,30408704,30408704,28508160,0,,2031616,,0,,,,measured,0,0,,4
+sample,178,measured,,66605698723614,,,,9,16252928,16252928,14286848,0,,2048000,,0,,,,measured,0,0,,6
+sample,228,measured,,66605698750040,,,,11,17563648,17563648,18284544,0,,2080768,,0,,,,measured,0,0,,5
+sample,278,measured,,66605698785448,,,,17,39321600,39321600,43810816,0,,2146304,,0,,,,measured,0,0,,5
+sample,328,measured,,66605698826374,,,,15,26476544,26476544,25657344,0,,2146304,,0,,,,measured,0,0,,6
+sample,336,measured,,66605698852799,,,,8,15728640,15728640,15859712,0,,2080768,,0,,,,measured,0,0,,4
+sample,344,teardown,,66605698888485,,,,0,0,0,0,0,,1949696,,1949696,,,,teardown,0,0,,0
+# TRAILER
+# run_status: complete
+# measured_ops: 308
+# warmup_ops_done: 28
+# sessions_arrived: 75
+# sessions_departed: 75
+# forced_departures: 67
+# alloc_failures: 0
+# abort_reason: 
