@@ -12,13 +12,14 @@
  * W6 section 2.1 in shape; when W11's header lands, replace
  * them with the include.
  *
- * [ASSUMPTION] Parent type: W6 section 2.3 spells the parent
- * parameter mimir_budget_arena_t* and marks the name W4's
- * to fix; W4 landed mimir_arena_t. The parent type below is
- * declared as an alias of the arena handle pending the joint
- * W4/W6 ruling; the rename is mechanical. CREATE with a NULL
- * parent is itself [UNRESOLVED: U-KVS-02]; this test passes
- * NULL pending that ruling (see the note in main).
+ * Parent type: W6 section 2.3 spells the parent parameter
+ * mimir_budget_arena_t* and marks the name W4's to fix; W4
+ * landed mimir_arena_t, aliased below. CREATE with a NULL
+ * parent was [UNRESOLVED: U-KVS-02]; W11's landed code rules
+ * U-KVS-02(a): NULL parent is INVALID (mimir_spill.c), and the
+ * composition rule charges the spill cap against the parent at
+ * create. Reconciled by MA10-R5 (Wave 3 E5): this test now
+ * creates a real W9 parent arena and passes it.
  *
  * Coverage: cap==0 create reject (CREATE-02); per-block
  * charge exactness and the charged == live_blocks *
@@ -48,6 +49,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "mimir_arena.h" /* W9 real parent surface (E5 reconciliation) */
 typedef struct mimir_spill_arena mimir_spill_arena_t;
 typedef struct { uint32_t index, generation; } mimir_spill_block_t;
 typedef struct mimir_arena mimir_budget_arena_t;
@@ -109,8 +111,12 @@ int main(void)
     bad.cap_bytes = 0;
     check(mimir_spill_arena_create(NULL, &bad, &sp) == MIMIR_SPILL_INVALID && sp == NULL,
           "create with cap 0 is INVALID (CREATE-02)");
-    /* Parent==NULL is [UNRESOLVED: U-KVS-02]; passed pending the ruling. */
-    mimir_spill_result_t rc = mimir_spill_arena_create(NULL, &cfg, &sp);
+    /* U-KVS-02(a): a real parent is required; the spill cap is
+     * charged against it at create (composition rule). */
+    mimir_arena_t *parent = NULL;
+    check(mimir_arena_create(16 * BLOCK_BYTES, &parent) == MIMIR_ARENA_OK && parent != NULL,
+          "parent arena create succeeds (U-KVS-02(a))");
+    mimir_spill_result_t rc = mimir_spill_arena_create(parent, &cfg, &sp);
     check(rc == MIMIR_SPILL_OK && sp != NULL, "spill arena create succeeds (parent ruling pending)");
     if (!sp) { printf("checks: %d, failures: %d\n", checks, failures); printf("RESULT: FAIL\n"); return 1; }
     mimir_spill_block_t pinned_oldest, b1, b2, b3;
@@ -149,6 +155,14 @@ int main(void)
     check(arc == MIMIR_SPILL_OK, "alloc succeeds after callback freed a block (retry once)");
     check(mimir_spill_stats(sp, &st) == MIMIR_SPILL_OK && st.charged_bytes == st.live_blocks * BLOCK_BYTES,
           "accounting identity holds after callback path");
+    check(mimir_spill_block_unpin(sp, pinned_oldest) == MIMIR_SPILL_OK, "unpin oldest before teardown");
+    check(mimir_spill_block_free(sp, pinned_oldest) == MIMIR_SPILL_OK, "free pinned-oldest at teardown");
+    check(mimir_spill_block_free(sp, b2) == MIMIR_SPILL_NOT_FOUND, "block 2 was the callback-freed block (NOT_FOUND at teardown)");
+    check(mimir_spill_block_free(sp, b3) == MIMIR_SPILL_OK, "free block 3 at teardown");
+    check(mimir_spill_block_free(sp, via_cb) == MIMIR_SPILL_OK, "free callback-path block at teardown");
+    check(mimir_spill_block_free(sp, extra) == MIMIR_SPILL_OK, "free refill block at teardown");
+    check(mimir_spill_arena_destroy(sp) == MIMIR_SPILL_OK, "spill arena destroy succeeds");
+    check(mimir_arena_destroy(parent) == MIMIR_ARENA_OK, "parent arena destroy succeeds");
     printf("checks: %d, failures: %d\n", checks, failures);
     printf("RESULT: %s\n", failures == 0 ? "PASS" : "FAIL");
     return failures ? 1 : 0;

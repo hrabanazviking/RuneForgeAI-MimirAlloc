@@ -1,0 +1,55 @@
+# MA4 contract run: 2026-12-19T05:16:40Z
+# host: Linux purpleviking1 6.12.112-v8-16k-hailo+ #1 SMP PREEMPT Sat Oct 10 09:05:25 EDT 2026 aarch64 GNU/Linux
+# head: 6e327086500ea8aa1cd0850d82373f3cd6ffab7b
+# loadavg: 2.62 3.00 3.00 5/579 1594704
+# MemAvailable:   13646176 kB
+cc -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -O3 -c src/api/mimir_alloc.c -o build/mimir_alloc.o
+cc -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -O3 -c src/core/mimir_core.c -o build/mimir_core.o
+cc -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -O3 -c src/platform/mimir_platform.c -o build/mimir_platform.o
+# --- suite: arena ---
+MA4-W12 budget arena contract suite
+surface: absent
+FAIL: P1: 9 planned checks failed (arena surface absent)
+FAIL: P2: 14 planned checks failed (arena surface absent)
+FAIL: P3: 7 planned checks failed (arena surface absent)
+FAIL: P4: 13 planned checks failed (arena surface absent)
+FAIL: P5: 10 planned checks failed (arena surface absent)
+FAIL: P6: 6 planned checks failed (arena surface absent)
+FAIL: P7: 5 planned checks failed (arena surface absent)
+FAIL: P8: 2 planned checks failed (arena surface absent)
+CHECKS: 74 run, 66 failed
+RESULT: FAIL
+# arena exit code: 1
+# --- suite: pagepool ---
+MA4-W12 state-page pool contract suite
+surface: absent
+FAIL: P1: 8 planned checks failed (pagepool surface absent)
+FAIL: P2: 11 planned checks failed (pagepool surface absent)
+FAIL: P3: 6 planned checks failed (pagepool surface absent)
+FAIL: P4: 8 planned checks failed (pagepool surface absent)
+FAIL: P5: 10 planned checks failed (pagepool surface absent)
+FAIL: P6: 12 planned checks failed (pagepool surface absent)
+FAIL: P7: 3 planned checks failed (pagepool surface absent)
+CHECKS: 61 run, 58 failed
+RESULT: FAIL
+# pagepool exit code: 1
+# --- suite: kvspill ---
+MA4-W12 KV host-spill arena contract suite
+surface: absent
+FAIL: P1: 9 planned checks failed (kvspill surface absent)
+FAIL: P2: 6 planned checks failed (kvspill surface absent)
+FAIL: P3: 9 planned checks failed (kvspill surface absent)
+FAIL: P4: 6 planned checks failed (kvspill surface absent)
+FAIL: P5: 11 planned checks failed (kvspill surface absent)
+FAIL: P6: 9 planned checks failed (kvspill surface absent)
+CHECKS: 54 run, 50 failed
+RESULT: FAIL
+# kvspill exit code: 1
+mkdir -p build/pic
+cc -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -O3 -fPIC -fvisibility=default -c src/api/mimir_alloc.c -o build/pic/mimir_alloc_pic.o
+cc -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -O3 -fPIC -fvisibility=hidden -c src/core/mimir_core.c -o build/pic/mimir_core_pic.o
+cc -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -O3 -fPIC -fvisibility=hidden -c src/platform/mimir_platform.c -o build/pic/mimir_platform_pic.o
+cc -shared -Wl,--version-script=src/api/mimir_alloc.map -o build/libmimiralloc.so build/pic/mimir_alloc_pic.o build/pic/mimir_core_pic.o build/pic/mimir_platform_pic.o -pthread
+# nm -D defined T exports: 13
+# nm -D MA4-surface exports: 0 (expected 0)
+NM-PROOF: PASS (MA4 surface is not a public symbol)
