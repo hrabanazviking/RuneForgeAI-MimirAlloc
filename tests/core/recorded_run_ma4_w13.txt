@@ -1,0 +1,55 @@
+MA4-W13 recorded run -- 2026-12-19 (Mimir, purpleviking1, homelink-c2ba12)
+Worktree: ~/mimiralloc-ma4-w13, branch yrsa/ma4-core-tests, base origin/main 6e327086500ea8aa1cd0850d82373f3cd6ffab7b
+Gate: MemAvailable 11950496 kB at build time; builds/tests under flock ~/ma4-build.lock, one at a time.
+
+== Arena test vs W9 UNCOMMITTED snapshot (~/mimiralloc-ma4-w9 include/mimir_arena.h + src/core/mimir_arena.c, 313 lines) ==
+Build: cc -std=c11 -Wall -Wextra -pthread -I<W9>/include -Iinclude -Isrc -O2 tests/core/test_ma4_arena_core.c mimir_arena.o build/mimir_core.o build/mimir_alloc.o build/mimir_platform.o
+MA4-W13 budget arena core test
+  [ok] create(cap=0) is INVALID and yields no handle
+  [ok] create(1 MiB) succeeds
+  [ok] fresh arena: charged/high-water/cap_failures all 0
+  [ok] alloc(600000) succeeds
+  [ok] charge is exactly the requested bytes (MA-ARENA-004)
+  [ok] over-cap alloc(600000) returns NULL
+  [ok] last_error distinguishes OVER_CAP
+  [ok] over-cap: charge unchanged, cap_failures == 1
+  [ok] alloc filling exactly to cap succeeds
+  [ok] charged == cap at equality
+  [ok] realloc grow past cap returns NULL
+  [ok] failed grow: charge unchanged
+  [ok] failed grow: old block still writable/valid
+  [ok] free of exact-cap block succeeds
+  [ok] double free is a defined INVALID error
+  [ok] double free: charge unchanged
+  [ok] second arena created
+  [ok] freeing arena A block via arena B is WRONG_ARENA
+  [ok] wrong-arena free: neither charge changed
+  [ok] empty second arena destroys
+  [ok] set_cap below charged succeeds (SETCAP-02)
+  [ok] new charge blocked while charged >= lowered cap
+  [ok] high-water monotonic across cap lowering
+  [ok] destroy with live block is BUSY
+  [ok] free still works after cap lowering
+  [ok] destroy succeeds once empty
+  [ok] destroy(NULL) is a no-op success (DESTROY-03)
+  [ok] realloc/churn arena created
+  [ok] alloc 400000 charged
+  [ok] realloc grow charges exactly +100000 delta
+  [ok] realloc grow preserves contents
+  [ok] realloc shrink releases exactly the 200000 delta
+  [ok] realloc block freed
+  [ok] charged returns to 0 after free
+  [ok] 2000 alloc/free churn iterations all succeed
+  [ok] churn: charged returns to pre-churn value (no leak)
+  [ok] churn arena destroys cleanly
+checks: 37, failures: 0
+RESULT: PASS
+ARENA_EXIT=0
+
+== Pagepool / KVspill: [WAITING-IMPL] ==
+pagepool syntax-only: OK (no impl to link/run: W10 worktree at base, no impl files)
+kvspill syntax-only: OK (no impl to link/run: W11 worktree at base, no impl files)
+arena in-tree syntax-only: expected FAIL until W9 banks include/mimir_arena.h (header absent on origin/main)
+
+== Neighbour suite ==
+make test in this worktree: PASS (exit 0; final test_d004 RESULT: PASS, 4590 checks 0 failed)
