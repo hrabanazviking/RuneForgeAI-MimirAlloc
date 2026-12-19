@@ -1438,6 +1438,25 @@ test-ma5-shed: $(BUILD)/test_ma5_shed
 	./$(BUILD)/test_ma5_shed
 
 .PHONY: test-ma5-shed
+# MA5-W16R: adversarial + concurrency proof for the MA5
+# budget hooks (tests/core/test_ma5_adversarial.c):
+# GLOBAL-Z079 hammer / saturation / lowered-budget legs
+# against the shipped global gate, ARENA-MA5 concurrency,
+# isolation, destroy-under-load and torn-snapshot legs
+# against the W11 test-header surface; per-arena
+# admission/shed legs probe-and-label PENDING until the
+# W12R/W14R sibling surfaces land. Standalone via
+# `make test-ma5-adversarial`; NOT part of `make test`.
+$(BUILD)/test_ma5_adversarial.o: tests/core/test_ma5_adversarial.c include/mimir_alloc.h tests/core/mimir_arena_ma5.h tests/core/mimir_stats_j002.h tests/core/mimir_budget_z079.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/core/test_ma5_adversarial.c -o $@
+
+$(BUILD)/test_ma5_adversarial: $(LIBOBJS) $(BUILD)/test_ma5_adversarial.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_ma5_adversarial.o -o $@
+
+test-ma5-adversarial: $(BUILD)/test_ma5_adversarial
+	./$(BUILD)/test_ma5_adversarial
+
+.PHONY: test-ma5-adversarial
 
 # J-003: Phase 10 statistics BALANCE PROOF -- the test
 # under tests/core/ (test_j003.c) proves the J-001
