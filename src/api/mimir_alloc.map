@@ -3,16 +3,17 @@
  * This version script is the machine-readable record of the
  * libmimiralloc.so dynamic export contract: exactly the
  * public entry points declared in include/mimir_alloc.h are
- * exported (four through Z-073; six from Z-074; seven from
- * Z-075, which added mimir_usable_size as an explicit
- * contract change (decision D-012, recorded in
- * tests/abi/recorded_run_z13_z075.txt) after Z-074 added
- * exported (four through Z-073; eight from Z-077 (six from Z-074, which added
+ * exported. The count grew by explicit contract change
+ * only: four through Z-073; six from Z-074, which added
  * the two aligned-allocation entry points of the Z-073
- * contract as an explicit contract change, recorded in
- * tests/abi/recorded_run_z13_z074.txt, and two more from
- * Z-077 -- mimir_trim and mimir_reallocarray, recorded in
- * tests/abi/recorded_run_z13_z077.txt); every other symbol
+ * contract (recorded in tests/abi/recorded_run_z13_z074.txt);
+ * seven from Z-075, which added mimir_usable_size (decision
+ * D-012, recorded in tests/abi/recorded_run_z13_z075.txt);
+ * eight from Z-076 (mimir_stats_snapshot); ten from Z-077
+ * (mimir_trim and mimir_reallocarray, recorded in
+ * tests/abi/recorded_run_z13_z077.txt); thirteen from
+ * Z-083 (mimir_memalign, mimir_valloc, mimir_pvalloc).
+ * Every other symbol
  * defined by the library objects
  * (the internal mimir_core_* and mimir_platform_* functions) is
  * bound locally and never appears in .dynsym as an exported
@@ -21,7 +22,7 @@
  * The node is deliberately ANONYMOUS (no version name). A named
  * node such as MIMIRALLOC_1.0 would (a) add an ABS version-name
  * symbol to .dynsym, so the defined dynamic-symbol list would
- * no longer be exactly the four public symbols, and (b) imply a
+ * no longer be exactly the thirteen public symbols, and (b) imply a
  * symbol-version / ABI-stability promise that the public header
  * expressly withholds: the namespaced API is [UNRESOLVED: U-03]
  * and no symbol-version promise is made (B-008 N-10). A named

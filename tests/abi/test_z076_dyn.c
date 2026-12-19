@@ -15,6 +15,7 @@
 
 #include <pthread.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -54,7 +55,7 @@ int main(void)
     CHECK(a.lock_contention_measured == 1);
     CHECK(a.live_requested_measured == 0);
     CHECK(a.live_requested_bytes == 0);
-    CHECK(a.page_size_bytes == 4096);
+    CHECK(a.page_size_bytes == (size_t)sysconf(_SC_PAGESIZE));
     CHECK(a.span_class_size[0] == 16);
     CHECK(a.span_class_size[19] == 1024);
 

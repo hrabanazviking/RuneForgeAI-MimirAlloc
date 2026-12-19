@@ -98,7 +98,8 @@
  * posture). They are INTERNAL audit state, not a public
  * facility: they are declared in no installed header (the
  * public header include/mimir_alloc.h is unchanged and
- * still declares exactly the four entry points), they are
+ * declared exactly the four entry points at E-005; it
+ * now declares thirteen), they are
  * defined with default visibility in this object only so
  * that a test-only static build can read them (see
  * tests/abi/mimir_audit_e005.h), and in the shared library
@@ -208,7 +209,7 @@ size_t mimir_usable_size(const void *ptr)
  * build (tests/abi/mimir_audit_e005.h carries the
  * declaration), and bound local in the shared library by
  * the version script's local: * -- the .so export count is
- * exactly the seven public entry points after Z-076,
+ * exactly the eight public entry points after Z-076,
  * never this.
  */
 _Alignas(64) unsigned long mimir_audit_call_stats_snapshot;

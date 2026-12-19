@@ -35,6 +35,7 @@
 
 #include <pthread.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -114,7 +115,7 @@ int main(void)
         CHECK(v.lock_contention_measured == 1);
         CHECK(v.live_requested_measured == 0);
         CHECK(v.live_requested_bytes == 0);
-        CHECK(v.page_size_bytes == 4096);
+        CHECK(v.page_size_bytes == (size_t)sysconf(_SC_PAGESIZE));
     }
 
     /* L1: public == internal at a quiescent point. */

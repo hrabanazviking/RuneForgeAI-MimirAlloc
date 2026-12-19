@@ -21,12 +21,15 @@
  * the bound is the no-hang evidence. Per-process limit
  * ONLY -- no system-wide limit is ever touched.
  *
- * Page arithmetic (measured on this host, asserted in
- * Leg 0): page = 16384 B. A large allocation of 4096 B
- * costs 1 reserve page + 1 usable page = 2 pages =
- * 32768 B of VA (core descriptor layout, C-008). A small
- * span costs 1 page = 16384 B of VA (96 B header inside
- * the page). Small cutoff 1024 B; class sizes 16..1024.
+ * Page arithmetic (page size measured at runtime via
+ * sysconf(_SC_PAGESIZE), asserted in Leg 0 as a positive
+ * power of two; 16384 B on the Pi where this was first
+ * measured): a large allocation of 4096 B costs 1 reserve
+ * page + 1 usable page = 2 pages of VA (core descriptor
+ * layout, C-008). A small span costs 1 page of VA (96 B
+ * header inside the page). Small cutoff 1024 B; class
+ * sizes 16..1024. All arithmetic below is in pages or
+ * in multiples of the measured page size.
  *
  * Headrooms: Leg A 64 pages, Leg B 64 pages, Leg C
  * 16 pages, Leg D 128 pages (largest level, trim leg),
@@ -239,7 +242,7 @@ int main(void){
   printf("test_i005: Phase 9 constrained-memory runs (X5)\n");
   size_t pg=page_sz();
   printf("PARENT page=%zu small_cutoff=1024 large4096_va_pages=2 span_va_pages=1\n",pg);
-  check(pg==16384,"0: page size is 16384 B on this host (stated arithmetic)");
+  check(pg>0 && (pg&(pg-1))==0,"0: runtime page size is a positive power of two (stated arithmetic is in pages)");
   run_leg("A large-fill until clean NULL",leg_a);
   run_leg("B smaller served where headroom remains",leg_b);
   run_leg("C realloc failure atomic under limit",leg_c);

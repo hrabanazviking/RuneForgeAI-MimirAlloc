@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "mimir_alloc.h"
 #include "mimir_trim_policy_z050.h"
@@ -46,6 +47,22 @@ static int dbl_eq(double a, double b)
         d = -d;
     }
     return d < 0.0005;
+}
+
+/* Host page size learned at runtime: a retained span is
+ * exactly one host page (span mapping_length == page_size
+ * in the core), so byte reconciliation is spans x this. */
+static size_t host_page_size(void)
+{
+    long ps = sysconf(_SC_PAGESIZE);
+    return ps > 0 ? (size_t)ps : 0;
+}
+
+/* This host may run a kernel without PSI, in which case
+ * /proc/pressure/memory does not exist at all. */
+static int psi_present(void)
+{
+    return access("/proc/pressure/memory", F_OK) == 0;
 }
 
 /* ---- suite 1: parser ------------------------------------ */
@@ -88,10 +105,21 @@ static void test_parser(void)
     CHECK(mimir_pressure_parse("garbage", &s) == -1);
     CHECK(dbl_eq(s.some_avg10, 42.0));
 
-    /* The live file on this host must parse. */
-    CHECK(mimir_core_pressure_read(&s) == 0);
-    CHECK(s.some_avg10 >= 0.0 && s.some_avg10 <= 100.0);
-    CHECK(s.full_avg10 >= 0.0 && s.full_avg10 <= 100.0);
+    /* The live file on this host must parse where the
+     * kernel provides PSI. On a kernel without PSI the
+     * file does not exist and the read must fail-calm:
+     * -1, with *out untouched. */
+    if (psi_present()) {
+        CHECK(mimir_core_pressure_read(&s) == 0);
+        CHECK(s.some_avg10 >= 0.0 && s.some_avg10 <= 100.0);
+        CHECK(s.full_avg10 >= 0.0 && s.full_avg10 <= 100.0);
+    } else {
+        s.some_avg10 = 42.0;
+        s.full_avg10 = 43.0;
+        CHECK(mimir_core_pressure_read(&s) == -1);
+        CHECK(dbl_eq(s.some_avg10, 42.0));
+        CHECK(dbl_eq(s.full_avg10, 43.0));
+    }
 }
 
 /* ---- suite 2: decision table ---------------------------- */
@@ -203,7 +231,7 @@ static void test_apply(void)
     spans0 = mimir_core_retained_spans();
     bytes0 = mimir_core_retained_bytes();
     CHECK(spans0 >= 24); /* 6 classes, several spans each */
-    CHECK(bytes0 == spans0 * 4096);
+    CHECK(bytes0 == spans0 * host_page_size());
 
     /* CALM + young: nothing moves -- promise P-1. */
     released = mimir_core_trim_policy_apply(&calm, 0, &decision);
@@ -217,7 +245,7 @@ static void test_apply(void)
     CHECK(released == (spans0 + 1) / 2);
     spans1 = mimir_core_retained_spans();
     CHECK(spans1 == spans0 - released);
-    CHECK(mimir_core_retained_bytes() == spans1 * 4096);
+    CHECK(mimir_core_retained_bytes() == spans1 * host_page_size());
 
     /* HIGH at any idle: FULL, pool empties, bytes reconcile. */
     released = mimir_core_trim_policy_apply(&high, 0, &decision);
@@ -251,8 +279,17 @@ static void test_tick(void)
     size_t before = mimir_core_retained_spans();
 
     CHECK(mimir_core_trim_policy_tick(NULL) == -1);
-    CHECK(mimir_core_pressure_read(&now) == 0);
-    CHECK(mimir_core_trim_policy_tick(&rep) == 0);
+    if (!psi_present()) {
+        /* No PSI on this host: the read fails and the tick
+         * fails-calm with it (-1, report zeroed), after
+         * which the same invariants are checked on the
+         * zeroed report below. */
+        CHECK(mimir_core_pressure_read(&now) == -1);
+        CHECK(mimir_core_trim_policy_tick(&rep) == -1);
+    } else {
+        CHECK(mimir_core_pressure_read(&now) == 0);
+        CHECK(mimir_core_trim_policy_tick(&rep) == 0);
+    }
     /* The tick's sample is a real PSI read: same band as a
      * direct read taken alongside it (values may drift a
      * hair between reads; the DECISION must agree with the
@@ -261,7 +298,7 @@ static void test_tick(void)
           mimir_trim_decision_for(&rep.sample, rep.idle_seconds));
     CHECK(rep.retained_after <= rep.retained_before);
     CHECK(rep.retained_before - rep.retained_after ==
-          rep.released_spans * 4096);
+          rep.released_spans * host_page_size());
     if (rep.decision == MIMIR_TRIM_DECISION_NONE) {
         CHECK(rep.released_spans == 0);
         CHECK(mimir_core_retained_spans() == before);

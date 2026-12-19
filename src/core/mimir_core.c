@@ -195,6 +195,54 @@
 
 #include "../platform/mimir_platform.h"
 
+/* HASH-1 (core F-02, W4 D6 triage S2.3): runtime page shift
+ * for the pointer-hash tables in this file (uarena_hash,
+ * ool_hash under MIMIR_OOL_META, arena_hash under
+ * MIMIR_ARENA_CCD). All three tables key on page-aligned
+ * bases, so the hash discards the in-page bits before the
+ * slot mask. The discarded count was a hardcoded 12, which
+ * is log2(4096) only: on a host whose runtime page size is
+ * larger (16384 on this host, log2 = 14) it kept two page
+ * bits in the hash input and clustered distinct pages that
+ * differ only in those bits into the same slot chain (4x
+ * clustering at 16384). The shift is now derived once from
+ * mimir_platform_page_size() -- the admitted power-of-two
+ * runtime size -- and cached in the same spirit as
+ * mimir_span_page_size below (a static _Atomic written /
+ * read with RELAXED ordering; the value is a pure function
+ * of a host constant, so racing writers compute and store
+ * the same value). The cache stores shift+1 so that 0
+ * unambiguously means "not computed yet". On any platform
+ * failure the fallback is 12, the previous behaviour on a
+ * 4096 host. Cost after the first call: one RELAXED atomic
+ * load per hash. On a 4096 host the shift is 12 and the
+ * hashes are bit-identical to the pre-HASH-1 form; table
+ * sizes and probe logic are unchanged. */
+static _Atomic unsigned int mimir_page_shift_plus_one;
+
+static unsigned int mimir_page_shift(void)
+{
+    unsigned int cached = __atomic_load_n(&mimir_page_shift_plus_one,
+                                          __ATOMIC_RELAXED);
+    size_t page_size = 0;
+    unsigned int shift = 12; /* 4096 fallback = pre-HASH-1 form */
+    if (cached != 0) {
+        return cached - 1;
+    }
+    if (mimir_platform_page_size(&page_size) == MIMIR_PLATFORM_OK &&
+        page_size != 0) {
+        /* page_size is admitted power-of-two (platform A2),
+         * so this counts exactly log2(page_size). */
+        shift = 0;
+        while ((page_size >> shift) > 1) {
+            shift++;
+        }
+    }
+    __atomic_store_n(&mimir_page_shift_plus_one, shift + 1,
+                     __ATOMIC_RELAXED);
+    return shift;
+}
+
 /* ---- Z-019 lock hold/wait histograms --------------------
  * Everything in this section exists ONLY under
  * MIMIR_LOCK_HIST. A production build never defines it:
@@ -611,7 +659,8 @@ static void mimir_stats_note_posture(void)
  * (a) Attribution: the Z-037 CCD prototype's owner table
  *     (struct mimir_arena_slot above, ~line 2876): an
  *     open-addressed side table keyed by the span pointer,
- *     probed by ((uintptr_t)key >> 12) & (SLOTS-1), with
+ *     probed by ((uintptr_t)key >> mimir_page_shift()) &
+ *     (SLOTS-1), with
  *     NULL empty / (void*)-1 tombstone slots, under the one
  *     global lock. The table below generalises that exact
  *     shape: key is any allocator-owned base pointer (a
@@ -731,7 +780,8 @@ static struct mimir_uarena_slot mimir_uarena_table[MIMIR_UARENA_SLOTS];
 static _Thread_local uint32_t mimir_uarena_hint;
 static size_t uarena_hash(const void *key)
 {
-    return ((uintptr_t)key >> 12) & (MIMIR_UARENA_SLOTS - 1);
+    return ((uintptr_t)key >> mimir_page_shift()) &
+        (MIMIR_UARENA_SLOTS - 1);
 }
 static void uarena_register_key(const void *key, uint32_t arena)
 {
@@ -2834,7 +2884,8 @@ static int ool_span_is(const struct mimir_span_header *span)
 
 static size_t ool_hash(const struct mimir_span_header *span)
 {
-    return ((uintptr_t)span >> 12) & (MIMIR_OOL_SLOTS - 1);
+    return ((uintptr_t)span >> mimir_page_shift()) &
+        (MIMIR_OOL_SLOTS - 1);
 }
 
 /* Side-page bitmap for span, or NULL when unregistered. */
@@ -3469,7 +3520,8 @@ static uint64_t mimir_arena_selections[MIMIR_ARENA_COUNT];
 
 static size_t arena_hash(const struct mimir_span_header *span)
 {
-    return ((uintptr_t)span >> 12) & (MIMIR_ARENA_SLOTS - 1);
+    return ((uintptr_t)span >> mimir_page_shift()) &
+        (MIMIR_ARENA_SLOTS - 1);
 }
 
 static int arena_register(struct mimir_span_header *span,
@@ -5078,14 +5130,31 @@ void mimir_tls_cache_drain_thread(void)
  * empty slot, TLS_OWNER_TOMBSTONE for a cleared record
  * (probe chains stay intact), otherwise the block pointer
  * itself. owner / span are meaningful only while key is a
- * block pointer. Publication order on set: claim the key
- * with a CAS, then store span and owner; a reader that
- * finds its key re-reads the pair (a block's record is
- * stable from publication until its free: the allocating
- *   thread writes it before the block can be handed on). */
+ * block pointer. Publication order on set (HARDEN-1,
+ * MA2 P-04 / atomics L1): the claiming CAS first moves the
+ * key to the unpublished TLS_OWNER_CLAIMED sentinel -- a
+ * value no reader can mistake for a block pointer -- then
+ * the payload (span, then owner) is stored, and only then
+ * is the real key published with a RELEASE store; a reader
+ * that ACQUIRE-loads the key therefore synchronises with
+ * the publication and sees the whole payload. A reader
+ * that meets the sentinel waits for the publication to
+ * land (tls_owner_key_wait) instead of reading a half-
+ * published record. Updates of an existing record store
+ * span first and owner last with RELEASE; readers pair
+ * the two by loading owner with ACQUIRE before and after
+ * the span load and accepting the pair only when the two
+ * owner loads agree and the key is unchanged (a block's
+ * record is stable from publication until its free: the
+ * allocating thread writes it before the block can be
+ * handed on). */
 #define TLS_OWNER_SLOTS ((size_t)65536)
 #define TLS_OWNER_PROBE ((size_t)256)
 #define TLS_OWNER_TOMBSTONE ((uintptr_t)1)
+/* HARDEN-1: transient claim sentinel. Block pointers are
+ * at least 16-byte aligned, so 2 can never be a key; a slot
+ * holding it is claimed but not yet published. */
+#define TLS_OWNER_CLAIMED ((uintptr_t)2)
 
 struct tls_owner_entry { /* Z-040: one entry per 64 B line (Z-016 rule) */
     _Alignas(64) uintptr_t key;
@@ -5106,8 +5175,14 @@ _Alignas(65536) static struct tls_owner_entry
 
 static uint64_t tls_self_bits(void)
 {
+    /* F-05 hardening: assert thrd_t fits the uint64_t
+     * word the memcpy below fills, and zero-initialise
+     * bits so the value is fully defined before the copy
+     * (previously bits was uninitialised). */
+    _Static_assert(sizeof(thrd_t) <= sizeof(uint64_t),
+                   "thrd_t must fit in the uint64_t self-bits word (F-05)");
     thrd_t self = thrd_current();
-    uint64_t bits;
+    uint64_t bits = 0;
     memcpy(&bits, &self, sizeof bits);
     return bits;
 }
@@ -5118,6 +5193,29 @@ static size_t tls_owner_index(uintptr_t ptr)
                      UINT64_C(0x9E3779B97F4A7C15)) >>
                     48) &
            (TLS_OWNER_SLOTS - 1);
+}
+
+/* HARDEN-1: a reader that meets TLS_OWNER_CLAIMED waits
+ * for the claiming writer's RELEASE publication of the
+ * real key. The writer's window between the claim CAS and
+ * the publication store is three plain atomic stores with
+ * no lock, no call and no blocking point, so the wait is
+ * short; the bound exists only so a writer stopped inside
+ * the window can never wedge a reader forever -- on bound
+ * exhaustion the last value (still CLAIMED) is returned
+ * and every caller treats it as "no usable record", the
+ * conservative course that falls back to the locked span
+ * search. Loads stay ACQUIRE: never weaker than the key
+ * loads this wait replaces. */
+static uintptr_t tls_owner_key_wait(struct tls_owner_entry *e)
+{
+    uintptr_t seen = __atomic_load_n(&e->key, __ATOMIC_ACQUIRE);
+    unsigned long spin;
+    for (spin = 0; seen == TLS_OWNER_CLAIMED && spin < 1000000UL;
+         spin++) {
+        seen = __atomic_load_n(&e->key, __ATOMIC_ACQUIRE);
+    }
+    return seen;
 }
 
 static int tls_owner_set(void *ptr, uint64_t owner,
@@ -5140,9 +5238,13 @@ static int tls_owner_set(void *ptr, uint64_t owner,
         struct tls_owner_entry *e =
             &tls_owner_table[(tls_owner_index(key) + i) &
                              (TLS_OWNER_SLOTS - 1)];
-        uintptr_t seen =
-            __atomic_load_n(&e->key, __ATOMIC_ACQUIRE);
+        uintptr_t seen = tls_owner_key_wait(e);
         if (seen == key) {
+            /* Existing record: payload pair, span first,
+             * owner last with RELEASE; readers pair the
+             * two with the acquire discipline in
+             * tls_owner_get (HARDEN-1). Orders unchanged
+             * from the pre-fix code. */
             __atomic_store_n(&e->span, (uintptr_t)span,
                              __ATOMIC_RELAXED);
             __atomic_store_n(&e->owner, owner,
@@ -5171,20 +5273,55 @@ static int tls_owner_set(void *ptr, uint64_t owner,
                              (TLS_OWNER_SLOTS - 1)];
         uintptr_t expected =
             __atomic_load_n(&e->key, __ATOMIC_RELAXED);
+        if (expected == TLS_OWNER_CLAIMED) {
+            expected = tls_owner_key_wait(e);
+        }
         if (expected != 0 && expected != TLS_OWNER_TOMBSTONE &&
             expected != key) {
             return 0;
         }
+        if (expected == key) {
+            /* The record is already published for this key
+             * (the scan above raced a completed claim):
+             * this is the existing-record update. */
+            __atomic_store_n(&e->span, (uintptr_t)span,
+                             __ATOMIC_RELAXED);
+            __atomic_store_n(&e->owner, owner,
+                             __ATOMIC_RELEASE);
+            return 1;
+        }
+        /* HARDEN-1 claim: win the slot with the CLAIMED
+         * sentinel first (same ACQ_REL CAS order as the
+         * pre-fix key CAS), store the payload while the
+         * slot is unpublished, then publish the real key
+         * with a RELEASE store. No reader can observe the
+         * key before the payload: the only value visible
+         * during the payload stores is the sentinel, which
+         * readers wait on (tls_owner_key_wait). */
         if (!__atomic_compare_exchange_n(
-                &e->key, &expected, key, 0,
-                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) &&
-            expected != key) {
-            return 0;
+                &e->key, &expected, TLS_OWNER_CLAIMED, 0,
+                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            /* Lost the claim race. If the winner was
+             * claiming this same key, wait for its
+             * publication and take the existing-record
+             * update; anything else is a genuine clash. */
+            if (expected == TLS_OWNER_CLAIMED) {
+                expected = tls_owner_key_wait(e);
+            }
+            if (expected != key) {
+                return 0;
+            }
+            __atomic_store_n(&e->span, (uintptr_t)span,
+                             __ATOMIC_RELAXED);
+            __atomic_store_n(&e->owner, owner,
+                             __ATOMIC_RELEASE);
+            return 1;
         }
         __atomic_store_n(&e->span, (uintptr_t)span,
                          __ATOMIC_RELAXED);
         __atomic_store_n(&e->owner, owner,
                          __ATOMIC_RELEASE);
+        __atomic_store_n(&e->key, key, __ATOMIC_RELEASE);
         return 1;
     }
 }
@@ -5198,18 +5335,45 @@ static int tls_owner_get(const void *ptr, uint64_t *out_owner,
         struct tls_owner_entry *e =
             &tls_owner_table[(tls_owner_index(key) + i) &
                              (TLS_OWNER_SLOTS - 1)];
-        uintptr_t seen =
-            __atomic_load_n(&e->key, __ATOMIC_ACQUIRE);
+        uintptr_t seen = tls_owner_key_wait(e);
         if (seen == 0) {
             return 0;
         }
         if (seen == key) {
-            *out_owner =
-                __atomic_load_n(&e->owner, __ATOMIC_RELAXED);
-            *out_span = (struct mimir_span_header *)
-                (__atomic_load_n(&e->span, __ATOMIC_RELAXED) &
-                 ~(uintptr_t)1);
-            return 1;
+            /* HARDEN-1 pairing discipline: owner is loaded
+             * with ACQUIRE before and after the span load.
+             * The writer stores span before its RELEASE
+             * store of owner, so an acquire load that sees
+             * the new owner synchronises with that store
+             * and the span load that follows sees the new
+             * span; if the two owner loads disagree, an
+             * update raced the read and the pair is not
+             * trusted. The key is re-validated last: a
+             * record cleared (or cleared and reclaimed)
+             * mid-read is likewise not trusted. Either
+             * race returns 0, and callers fall back to
+             * the locked span search. */
+            int attempt;
+            for (attempt = 0; attempt < 4; attempt++) {
+                uint64_t o1 =
+                    __atomic_load_n(&e->owner, __ATOMIC_ACQUIRE);
+                uintptr_t raw =
+                    __atomic_load_n(&e->span, __ATOMIC_RELAXED);
+                uint64_t o2 =
+                    __atomic_load_n(&e->owner, __ATOMIC_ACQUIRE);
+                if (o1 != o2) {
+                    continue;
+                }
+                if (__atomic_load_n(&e->key,
+                                    __ATOMIC_ACQUIRE) != key) {
+                    return 0;
+                }
+                *out_owner = o1;
+                *out_span = (struct mimir_span_header *)
+                    (raw & ~(uintptr_t)1);
+                return 1;
+            }
+            return 0;
         }
     }
     return 0;
@@ -5223,8 +5387,7 @@ static void tls_owner_clear(const void *ptr)
         struct tls_owner_entry *e =
             &tls_owner_table[(tls_owner_index(key) + i) &
                              (TLS_OWNER_SLOTS - 1)];
-        uintptr_t seen =
-            __atomic_load_n(&e->key, __ATOMIC_ACQUIRE);
+        uintptr_t seen = tls_owner_key_wait(e);
         if (seen == 0) {
             return;
         }
@@ -5256,15 +5419,24 @@ static int tls_owner_is_handed(const void *ptr)
         struct tls_owner_entry *e =
             &tls_owner_table[(tls_owner_index(key) + i) &
                              (TLS_OWNER_SLOTS - 1)];
-        uintptr_t seen =
-            __atomic_load_n(&e->key, __ATOMIC_ACQUIRE);
+        uintptr_t seen = tls_owner_key_wait(e);
         if (seen == 0) {
             return 0;
         }
         if (seen == key) {
-            return (__atomic_load_n(&e->span,
-                                    __ATOMIC_RELAXED) &
-                    (uintptr_t)1) != 0;
+            /* HARDEN-1: span load raised RELAXED -> ACQUIRE
+             * (stronger, pairing with the RELEASE
+             * publication / RELEASE owner store), and the
+             * key is re-validated so a record cleared
+             * mid-read reports not-handed, the conservative
+             * course. */
+            uintptr_t raw =
+                __atomic_load_n(&e->span, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&e->key, __ATOMIC_ACQUIRE) !=
+                key) {
+                return 0;
+            }
+            return (raw & (uintptr_t)1) != 0;
         }
     }
     return 0;
@@ -5278,17 +5450,28 @@ static void tls_owner_set_handed(void *ptr, int handed)
         struct tls_owner_entry *e =
             &tls_owner_table[(tls_owner_index(key) + i) &
                              (TLS_OWNER_SLOTS - 1)];
-        uintptr_t seen =
-            __atomic_load_n(&e->key, __ATOMIC_ACQUIRE);
+        uintptr_t seen = tls_owner_key_wait(e);
         if (seen == 0) {
             return;
         }
         if (seen == key) {
-            uintptr_t raw =
-                __atomic_load_n(&e->span, __ATOMIC_RELAXED);
-            raw = (raw & ~(uintptr_t)1) |
-                  (handed ? (uintptr_t)1 : (uintptr_t)0);
-            __atomic_store_n(&e->span, raw, __ATOMIC_RELEASE);
+            /* HARDEN-1 (atomics L2): the handed bit is
+             * flipped with a single atomic RMW on the span
+             * word, never a separate load/store pair, so a
+             * concurrent tls_owner_set span store or
+             * tls_owner_clear zeroing can no longer be
+             * overwritten by a stale loaded value (and the
+             * bit flip can no longer be lost between a load
+             * and a store). ACQ_REL is at least as strong
+             * as the RELEASE store it replaces. */
+            if (handed) {
+                (void)__atomic_fetch_or(&e->span, (uintptr_t)1,
+                                        __ATOMIC_ACQ_REL);
+            } else {
+                (void)__atomic_fetch_and(&e->span,
+                                         ~(uintptr_t)1,
+                                         __ATOMIC_ACQ_REL);
+            }
             return;
         }
     }

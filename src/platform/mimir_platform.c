@@ -43,11 +43,21 @@ int mimir_platform_page_size(size_t *out_page_size)
     if (queried <= 0) {
         return MIMIR_PLATFORM_ERR_PAGESIZE;
     }
-    /* Admission (B-007 A2): must fit size_t and be a power of two. */
+    /* Admission (B-007 A2): must fit size_t and be a power of two.
+     * Floor (platform F-3): the value must also be at least 4096.
+     * The core's reserve page assumes a system page of at least
+     * 4096 bytes on every admitted host (the _Static_assert on
+     * the reserve-page descriptor bound in mimir_core.c), so a
+     * smaller reported page size is not admitted here; it takes
+     * the same ERR_PAGESIZE posture as every other admission
+     * failure above, with *out_page_size left at 0. */
     if ((uintmax_t)queried > (uintmax_t)SIZE_MAX) {
         return MIMIR_PLATFORM_ERR_PAGESIZE;
     }
     if ((queried & (queried - 1)) != 0) {
+        return MIMIR_PLATFORM_ERR_PAGESIZE;
+    }
+    if (queried < 4096) {
         return MIMIR_PLATFORM_ERR_PAGESIZE;
     }
     *out_page_size = (size_t)queried;

@@ -8,7 +8,7 @@
  * src/api/mimir_interpose.map). It is NEVER linked into
  * the default libmimiralloc.so, the static archive, or
  * any LIBOBJS consumer: the default library keeps exactly
- * its ten namespaced mimir_* exports and interposes
+ * its thirteen namespaced mimir_* exports and interposes
  * nothing (limitation L-01 stands for the default build;
  * decision D-015 in docs/DECISION_LEDGER.md; the slice
  * record is docs/Z13_Z082_INTERPOSING_VARIANT.md).
@@ -51,13 +51,21 @@
  *   aligned_alloc, posix_memalign, malloc_usable_size
  *   (the standard name decision D-012 expressly reserved
  *   to this opt-in variant), malloc_trim (over
- *   mimir_trim, whose 1/0 return has the same shape).
+ *   mimir_trim, whose 1/0 return has the same shape),
+ *   memalign, valloc, pvalloc (over the Z-083
+ *   namespaced family mimir_memalign, mimir_valloc,
+ *   mimir_pvalloc).
  * Every other glibc malloc-family symbol on this host is
  * ABSENT from this library and named, with its reason, in
  * the audit filed at docs/Z13_Z082_INTERPOSING_VARIANT.md
- * S4 and tests/abi/recorded_run_z13_z082.txt S4 -- the
- * memalign/valloc/pvalloc family is the roadmap's Z-083
- * assignment, never a silent gap here.
+ * S4 and tests/abi/recorded_run_z13_z082.txt S4. The
+ * memalign/valloc/pvalloc family (the roadmap's Z-083
+ * assignment, whose namespaced entries this variant
+ * previously lacked) is now complete here: the standard
+ * names memalign, valloc and pvalloc forward to
+ * mimir_memalign, mimir_valloc and mimir_pvalloc, so no
+ * member of that family silently falls back to glibc
+ * while malloc is served by this allocator.
  *
  * Recursion safety: the core and platform layers call no
  * public malloc-family name (verified by inspection at
@@ -89,6 +97,9 @@ int posix_memalign(void **memptr, size_t alignment,
                    size_t size);
 size_t malloc_usable_size(void *ptr);
 int malloc_trim(size_t pad);
+void *memalign(size_t alignment, size_t size);
+void *valloc(size_t size);
+void *pvalloc(size_t size);
 
 void *malloc(size_t size)
 {
@@ -143,4 +154,19 @@ size_t malloc_usable_size(void *ptr)
 int malloc_trim(size_t pad)
 {
     return mimir_trim(pad);
+}
+
+void *memalign(size_t alignment, size_t size)
+{
+    return mimir_memalign(alignment, size);
+}
+
+void *valloc(size_t size)
+{
+    return mimir_valloc(size);
+}
+
+void *pvalloc(size_t size)
+{
+    return mimir_pvalloc(size);
 }

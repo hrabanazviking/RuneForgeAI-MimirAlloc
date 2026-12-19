@@ -189,6 +189,17 @@ static long maps_anon_rw_bytes(void)
 
 static size_t page_bytes;
 
+/* Mapping length for a large request, per I-002 F-2:
+ * page_round_up(page + requested), from the runtime
+ * page size measured in main. At page 16384 this gives
+ * the original stated lengths (20000 -> 49152,
+ * 40000 -> 65536). */
+static size_t mapping_len(size_t req)
+{
+    return ((page_bytes + req + page_bytes - 1) / page_bytes) *
+           page_bytes;
+}
+
 static void traj(const char *label)
 {
     printf("  TRAJ %-28s Q-MAPPED=%zu Q-RETAINED=%zu "
@@ -202,13 +213,19 @@ static void traj(const char *label)
 /* The fragmented workload: static storage so the test
  * itself allocates nothing through the measured path
  * beyond the scripted calls. */
-#define N64 762
-#define N256 189
-#define N1024 45
-static void *b64[N64];
-static void *b256[N256];
-static void *b1024[N1024];
-static void *warm[256];
+/* Workload counts are runtime-derived in main: exactly
+ * 3 spans per class, i.e. 3 x cap with cap =
+ * (page - 96) / class size (762 / 189 / 45 at page
+ * 16384). The static arrays are sized for the largest
+ * supported page (65536) so the derived counts always
+ * fit: caps there are 1023 / 255 / 63. */
+#define N64_MAX 3072
+#define N256_MAX 768
+#define N1024_MAX 192
+static void *b64[N64_MAX];
+static void *b256[N256_MAX];
+static void *b1024[N1024_MAX];
+static void *warm[768];
 static void *leg[30];
 
 static int alloc_fill(void **arr, size_t n, size_t req,
@@ -246,6 +263,8 @@ int main(void)
 {
     size_t cap64, cap256, cap1024;
     size_t tail64, tail256, tail1024;
+    size_t n64, n256, n1024, nwarm, leg_spans, leg_trim;
+    size_t len20000, len40000;
     unsigned long pub0, ret0, sa0, mp0, mr0;
     size_t mapped0, f3, tails, i;
     long long t0, t1;
@@ -260,7 +279,8 @@ int main(void)
     printf("I-006 fragmentation + reclaim-overhead probe\n");
     printf("page=%zu retention_bound=%zu\n", page_bytes,
            mimir_tune_get_retention_bound());
-    check_eq_size(page_bytes, 16384, "page size 16384");
+    check(page_bytes > 0 && (page_bytes & (page_bytes - 1)) == 0,
+          "page size is a positive power of two (measured at runtime)");
     check_eq_size(mimir_tune_get_retention_bound(), 2,
                   "retention bound is the default 2");
 
@@ -270,14 +290,23 @@ int main(void)
     tail64 = page_bytes - 96 - cap64 * 64;
     tail256 = page_bytes - 96 - cap256 * 256;
     tail1024 = page_bytes - 96 - cap1024 * 1024;
+    n64 = 3 * cap64; n256 = 3 * cap256; n1024 = 3 * cap1024;
+    nwarm = 2 * cap256;
+    leg_spans = (30 + cap1024 - 1) / cap1024;
+    leg_trim = leg_spans < 2 ? leg_spans : 2;
+    len20000 = mapping_len(20000);
+    len40000 = mapping_len(40000);
     printf("capacities: 64->%zu (tail %zu) 256->%zu "
            "(tail %zu) 1024->%zu (tail %zu)\n",
            cap64, tail64, cap256, tail256, cap1024, tail1024);
-    check_eq_size(cap64, 254, "capacity class 64");
-    check_eq_size(cap256, 63, "capacity class 256");
-    check_eq_size(cap1024, 15, "capacity class 1024");
-    check_eq_size(tail1024, 928,
-                  "F-1(b) tail class 1024 = I-002 example");
+    check_eq_size(cap64 * 64 + tail64, page_bytes - 96,
+                  "capacity class 64: cap x 64 + tail == page - 96");
+    check_eq_size(cap256 * 256 + tail256, page_bytes - 96,
+                  "capacity class 256: cap x 256 + tail == page - 96");
+    check_eq_size(cap1024 * 1024 + tail1024, page_bytes - 96,
+                  "capacity class 1024: cap x 1024 + tail == page - 96");
+    check(tail64 < 64 && tail256 < 256 && tail1024 < 1024,
+          "F-1(b) tails are true remainders (< class size; caps are floors)");
 
     printf("== baseline ==\n");
     traj("baseline");
@@ -294,54 +323,54 @@ int main(void)
     fill_pattern(large1, 20000, 0xA1);
     fill_pattern(large2, 40000, 0xB2);
     traj("after large");
-    /* mapping_length = page_round_up(page + requested):
-     * 20000 -> 49152, 40000 -> 65536 (derived, I-002 F-2;
-     * the Q-MAPPED reading itself is the measurement). */
-    check_eq_size(mimir_core_mapped_bytes(), 49152 + 65536,
+    /* mapping_length = page_round_up(page + requested)
+     * (mapping_len(); derived, I-002 F-2; the Q-MAPPED
+     * reading itself is the measurement). */
+    check_eq_size(mimir_core_mapped_bytes(), len20000 + len40000,
                   "Q-MAPPED = sum of mapping lengths");
     printf("  F-2: 20000 req -> overhead %zu; 40000 req "
            "-> overhead %zu; total %zu\n",
-           (size_t)49152 - 20000, (size_t)65536 - 40000,
-           (size_t)(49152 - 20000) + (65536 - 40000));
+           len20000 - 20000, len40000 - 40000,
+           (len20000 - 20000) + (len40000 - 40000));
 
     printf("== fragmented state ==\n");
     pub0 = mimir_audit_span_published;
     sa0 = mimir_audit_small_alloc;
-    check(alloc_fill(b64, N64, 64, 0x10), "alloc class 64");
-    check(alloc_fill(b256, N256, 256, 0x40),
+    check(alloc_fill(b64, n64, 64, 0x10), "alloc class 64");
+    check(alloc_fill(b256, n256, 256, 0x40),
           "alloc class 256");
-    check(alloc_fill(b1024, N1024, 1024, 0x70),
+    check(alloc_fill(b1024, n1024, 1024, 0x70),
           "alloc class 1024");
     check_eq_size(mimir_audit_span_published - pub0, 9,
                   "exactly 9 spans published");
     check_eq_size(mimir_audit_small_alloc - sa0,
-                  N64 + N256 + N1024, "996 objects handed out");
-    for (i = 1; i < N64; i += 2) {
+                  n64 + n256 + n1024, "objects handed out (3 spans per class)");
+    for (i = 1; i < n64; i += 2) {
         mimir_free(b64[i]);
     }
-    for (i = 1; i < N256; i += 2) {
+    for (i = 1; i < n256; i += 2) {
         mimir_free(b256[i]);
     }
-    for (i = 1; i < N1024; i += 2) {
+    for (i = 1; i < n1024; i += 2) {
         mimir_free(b1024[i]);
     }
     traj("fragmented");
     check_eq_size(mimir_core_retained_spans(), 0,
                   "no span emptied by the odd frees");
     check_eq_size(mimir_core_mapped_bytes(),
-                  49152 + 65536 + 9 * page_bytes,
+                  len20000 + len40000 + 9 * page_bytes,
                   "fragmented Q-MAPPED exact");
     /* F-3 from the workload record: free slots per class =
      * 3 spans x capacity - live objects of the class. */
     {
         size_t live64 = 0, live256 = 0, live1024 = 0;
-        for (i = 0; i < N64; i += 2) {
+        for (i = 0; i < n64; i += 2) {
             live64++;
         }
-        for (i = 0; i < N256; i += 2) {
+        for (i = 0; i < n256; i += 2) {
             live256++;
         }
-        for (i = 0; i < N1024; i += 2) {
+        for (i = 0; i < n1024; i += 2) {
             live1024++;
         }
         f3 = (3 * cap64 - live64) * 64 +
@@ -358,15 +387,25 @@ int main(void)
                (double)mimir_core_mapped_bytes());
         printf("  R-INT = tails/Q-LIVESPAN = %.6f\n",
                (double)tails / (double)(9 * page_bytes));
-        check_eq_size(f3, 70976, "F-3 exact value");
-        check_eq_size(tails, 3360, "F-1(b) total exact");
+        check_eq_size(f3, 9 * page_bytes - 9 * 96 -
+                      (live64 * 64 + live256 * 256 +
+                       live1024 * 1024) -
+                      (9 * (page_bytes - 96) -
+                       3 * (cap64 * 64 + cap256 * 256 +
+                            cap1024 * 1024)),
+                      "F-3 exact value (span bytes - headers - live - tails)");
+        check_eq_size(tails, 9 * (page_bytes - 96) -
+                      3 * (cap64 * 64 + cap256 * 256 +
+                           cap1024 * 1024),
+                      "F-1(b) total exact (usable bytes - capacity bytes)");
         check_eq_size((mimir_audit_small_alloc -
-                       mimir_audit_small_free), 499,
-                      "live small objects reconcile: 499");
+                       mimir_audit_small_free),
+                      (n64 + 1) / 2 + (n256 + 1) / 2 + (n1024 + 1) / 2,
+                      "live small objects reconcile (even-index survivors per class)");
     }
-    check(live_patterns_ok(b64, N64, 64, 0x10, 1) &&
-          live_patterns_ok(b256, N256, 256, 0x40, 1) &&
-          live_patterns_ok(b1024, N1024, 1024, 0x70, 1),
+    check(live_patterns_ok(b64, n64, 64, 0x10, 1) &&
+          live_patterns_ok(b256, n256, 256, 0x40, 1) &&
+          live_patterns_ok(b1024, n1024, 1024, 0x70, 1),
           "live small patterns intact in fragmented state");
     check(pattern_intact(large1, 20000, 0xA1) &&
           pattern_intact(large2, 40000, 0xB2),
@@ -402,22 +441,22 @@ int main(void)
                   "one span release call");
     check_eq_size(mimir_core_mapped_bytes(), mapped0,
                   "Q-MAPPED restored after frag-state trim");
-    check(live_patterns_ok(b64, N64, 64, 0x10, 1) &&
-          live_patterns_ok(b256, N256, 256, 0x40, 1) &&
-          live_patterns_ok(b1024, N1024, 1024, 0x70, 1) &&
+    check(live_patterns_ok(b64, n64, 64, 0x10, 1) &&
+          live_patterns_ok(b256, n256, 256, 0x40, 1) &&
+          live_patterns_ok(b1024, n1024, 1024, 0x70, 1) &&
           pattern_intact(large1, 20000, 0xA1) &&
           pattern_intact(large2, 40000, 0xB2),
           "all live blocks byte-identical after frag-state trim");
 
     printf("== free-path reclaim (bound 2 per class) ==\n");
     ret0 = mimir_audit_span_retired;
-    for (i = 0; i < N64; i += 2) {
+    for (i = 0; i < n64; i += 2) {
         mimir_free(b64[i]);
     }
-    for (i = 0; i < N256; i += 2) {
+    for (i = 0; i < n256; i += 2) {
         mimir_free(b256[i]);
     }
-    for (i = 0; i < N1024; i += 2) {
+    for (i = 0; i < n1024; i += 2) {
         mimir_free(b1024[i]);
     }
     traj("after free-all small");
@@ -426,7 +465,7 @@ int main(void)
     check_eq_size(mimir_core_retained_spans(), 6,
                   "6 retained spans (2 per class x 3 classes)");
     check_eq_size(mimir_core_retained_bytes(), 6 * page_bytes,
-                  "Q-RETAINED = 98304");
+                  "Q-RETAINED = 6 x page");
     check(pattern_intact(large1, 20000, 0xA1) &&
           pattern_intact(large2, 40000, 0xB2),
           "large patterns intact after free-all");
@@ -462,7 +501,7 @@ int main(void)
                   "four span release calls");
     check_eq_size(mimir_core_retained_bytes(), 0,
                   "Q-RETAINED 0 after full trim");
-    check_eq_size(mimir_core_mapped_bytes(), 49152 + 65536,
+    check_eq_size(mimir_core_mapped_bytes(), len20000 + len40000,
                   "Q-MAPPED back to large-only");
     check(anon_before >= 0 && anon_after >= 0 &&
           anon_before - anon_after == (long)(4 * page_bytes),
@@ -488,9 +527,9 @@ int main(void)
 
     printf("== trim overhead trials (class 256, 2 spans) ==\n");
     for (t = 0; t < 5; t++) {
-        check(alloc_fill(warm, 126, 256, 0x21),
+        check(alloc_fill(warm, nwarm, 256, 0x21),
               "trial warm alloc");
-        for (i = 0; i < 126; i++) {
+        for (i = 0; i < nwarm; i++) {
             mimir_free(warm[i]);
         }
         check_eq_size(mimir_core_retained_spans(), 2,
@@ -508,9 +547,9 @@ int main(void)
            "(timing-never-an-oracle)\n",
            median_ll(full_trials, 5));
     for (t = 0; t < 3; t++) {
-        check(alloc_fill(warm, 126, 256, 0x31),
+        check(alloc_fill(warm, nwarm, 256, 0x31),
               "partial trial warm alloc");
-        for (i = 0; i < 126; i++) {
+        for (i = 0; i < nwarm; i++) {
             mimir_free(warm[i]);
         }
         t0 = now_ns();
@@ -526,7 +565,7 @@ int main(void)
     printf("  partial-trim trials median wall_ns=%lld "
            "(timing-never-an-oracle)\n",
            median_ll(part_trials, 3));
-    check_eq_size(mimir_core_mapped_bytes(), 49152 + 65536,
+    check_eq_size(mimir_core_mapped_bytes(), len20000 + len40000,
                   "Q-MAPPED large-only after trials");
 
     printf("== F-4 follow-on cost: hit vs miss (class 512) ==\n");
@@ -576,8 +615,8 @@ int main(void)
     printf("== F-1(a) leg: 30 x 1000 B (class 1024) ==\n");
     pub0 = mimir_audit_span_published;
     check(alloc_fill(leg, 30, 1000, 0x51), "leg alloc");
-    check_eq_size(mimir_audit_span_published - pub0, 2,
-                  "leg spans exactly 2");
+    check_eq_size(mimir_audit_span_published - pub0, leg_spans,
+                  "leg spans exactly ceil(30 / cap1024)");
     for (i = 1; i < 30; i += 2) {
         mimir_free(leg[i]);
     }
@@ -589,8 +628,8 @@ int main(void)
     for (i = 0; i < 30; i += 2) {
         mimir_free(leg[i]);
     }
-    check_eq_size(mimir_core_trim_retained(), 2,
-                  "leg cleanup trim releases 2");
+    check_eq_size(mimir_core_trim_retained(), leg_trim,
+                  "leg cleanup trim releases the retained leg spans");
     traj("after F-1(a) leg");
 
     printf("== final reconciliation ==\n");

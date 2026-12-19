@@ -55,6 +55,7 @@
 #include <string.h>
 #include <errno.h>
 #include <pthread.h>
+#include <unistd.h>
 #include "mimir_alloc.h"
 #ifdef Z109_INJECT
 #include "../core/mimir_fault_i004.h"
@@ -639,8 +640,9 @@ static void run_stream(fz_ctx *c, model_t *m, stream_t *s,
         memset(&st, 0, sizeof st);
         CHECK(c, mimir_stats_snapshot(&st) == 0, "stats",
               "snapshot failed");
-        CHECK(c, st.page_size_bytes == 4096, "stats",
-              "page_size_bytes not this host's 4096");
+        CHECK(c, st.page_size_bytes ==
+              (size_t)sysconf(_SC_PAGESIZE), "stats",
+              "page_size_bytes not this host's runtime page size");
         break; }
       case 15: op_battery_zero(c, m, s); break;
       case 16: op_battery_badalign(c, m, s); break;

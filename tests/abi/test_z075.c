@@ -158,7 +158,15 @@ int main(void)
     size_t i;
 
     printf("Z-075 usable size exactness test (static link)\n");
-    CHECK(ps == 4096); /* this host, Z-002 host truth */
+    /* Host truth learned at runtime: sysconf's page size
+     * must agree exactly with the allocator's own reported
+     * page_size_bytes (Z-076 public statistics surface). */
+    {
+        struct mimir_stats_v1 st;
+        memset(&st, 0, sizeof st);
+        CHECK(mimir_stats_snapshot(&st) == 0 &&
+              st.page_size_bytes == ps);
+    }
 
     /* NULL: the defined 0 (MA-COND-USABLE-02 by analogy). */
     CHECK(mimir_usable_size(NULL) == 0);

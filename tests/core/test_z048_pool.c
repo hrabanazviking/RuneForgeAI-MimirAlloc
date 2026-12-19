@@ -131,6 +131,13 @@ int main(void)
     printf("test_z048_pool: Z-048 mapping cache churn cases\n");
     CHECK(ps > 0, "page size discovered via sysconf");
     P = (uint64_t)ps;
+    /* Case 3's second request length, derived from the
+     * runtime page size: large_len(diff_req) equals
+     * large_len(8192) + P on EVERY host, so the two Case-3
+     * lengths always land in distinct pool classes. (The
+     * old fixed 8192/16384 pair collides at a 32768-byte
+     * mapping length on 16 KiB-page hosts.) */
+    const size_t diff_req = 8192 + (size_t)P;
     printf("  page size = %llu bytes\n", (unsigned long long)P);
 
     /* ---- 1. a freed large mapping is pooled, not unmapped */
@@ -182,18 +189,18 @@ int main(void)
     /* ---- 3. size segregation: a different length misses */
     printf("Case 3: size-segregated reuse\n");
     {
-        void *a = mimir_malloc(16384);
+        void *a = mimir_malloc(diff_req);
         void *b;
         CHECK(a != NULL && a != p, "different length misses the pool");
         CHECK(mimir_core_pool_count() == 1,
               "missed pool entry untouched");
-        mimir_free(a); /* pools the 16384 length beside the 8192 */
+        mimir_free(a); /* pools the diff length beside the 8192 */
         CHECK(mimir_core_pool_count() == 2, "two lengths pooled");
         CHECK(mimir_core_pool_bytes() ==
-              large_len(8192) + large_len(16384),
+              large_len(8192) + large_len(diff_req),
               "pool bytes == both mapping lengths");
-        b = mimir_malloc(16384);
-        CHECK(b == a, "16384 request takes the 16384 entry");
+        b = mimir_malloc(diff_req);
+        CHECK(b == a, "different-length request takes its own entry");
         q = mimir_malloc(8192);
         CHECK(q == p, "8192 request takes the 8192 entry");
         mimir_free(b);
@@ -205,7 +212,7 @@ int main(void)
     s0 = snap();
     {
         uint64_t pooled = mimir_core_pool_bytes();
-        CHECK(pooled == large_len(8192) + large_len(16384),
+        CHECK(pooled == large_len(8192) + large_len(diff_req),
               "pool holds both lengths before trim");
         (void)mimir_core_trim_retained();
         s1 = snap();

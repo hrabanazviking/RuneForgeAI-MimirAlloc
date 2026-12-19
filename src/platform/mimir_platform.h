@@ -56,8 +56,15 @@ enum mimir_platform_status {
  * Discover the host system page size at runtime and store it in
  * *out_page_size (bytes). The value is queried from the OS on
  * every call; nothing is cached and nothing is hardcoded.
- * Admission (B-007 A2): the queried value must be positive, fit
- * in size_t, and be a power of two, else ERR_PAGESIZE.
+ * Admission (B-007 A2, platform F-3): the queried value must be
+ * positive, fit in size_t, be a power of two, and be at least
+ * 4096 bytes, else ERR_PAGESIZE. The admitted-host page-size
+ * contract is therefore exactly: a runtime-discovered system
+ * page size of >= 4096 bytes that is a power of two. Every
+ * alignment statement in this header that says "system-page
+ * aligned" refers to that admitted page size, and the core's
+ * reserve-page bound (>= 4096 on every admitted host) rests on
+ * this floor.
  */
 int mimir_platform_page_size(size_t *out_page_size);
 
@@ -66,8 +73,10 @@ int mimir_platform_page_size(size_t *out_page_size);
  * The mapped length is requested_bytes rounded up to a whole
  * number of system pages (B-006 S6), computed with the checked
  * arithmetic of B-007 A5/A6 (check before evaluate). On success
- * *out_base is the mapping base (system-page aligned by the OS)
- * and *out_length is the exact mapped length, which the caller
+ * *out_base is the mapping base (aligned by the OS to the
+ * admitted system page size: runtime-discovered, >= 4096 bytes,
+ * a power of two -- see mimir_platform_page_size above) and
+ * *out_length is the exact mapped length, which the caller
  * must hand back unchanged to mimir_platform_map_release
  * (B-006 S5: release over exactly the acquired address/length).
  * Acquire form (B-006 S5): null hint address, read/write
@@ -80,6 +89,29 @@ int mimir_platform_page_size(size_t *out_page_size);
 int mimir_platform_map_acquire(size_t requested_bytes,
                                void **out_base,
                                size_t *out_length);
+
+/*
+ * Admitted-host requirement (platform F-1): mapping budget.
+ * Every acquire above is one OS mapping, and each OS mapping
+ * consumes one kernel virtual memory area (VMA), accounted on
+ * Linux against the host's vm.max_map_count. The core takes
+ * one system page per span/reserve, and spans and large
+ * mappings each consume one VMA, so the number of VMAs a given
+ * mapped volume costs is inversely proportional to the page
+ * size: a 4096-byte-page host spends about four times the VMAs
+ * of a 16384-byte-page host on the same volume (at the Linux
+ * default vm.max_map_count ceiling of 65530, one-page spans
+ * alone exhaust the budget at about 65530 x 4096 = 256 MiB of
+ * span mappings on a 4 KiB host, versus about 1 GiB on a
+ * 16 KiB host). An admitted 4 KiB host must therefore provide
+ * a mapping budget consistent with that default 65530 ceiling
+ * -- i.e. vm.max_map_count must not be set below the default,
+ * and a workload whose span-plus-large-mapping count would
+ * exceed the ceiling needs the ceiling raised on the host.
+ * This layer installs no runtime guard for the ceiling:
+ * exhausting it surfaces as an ordinary mapping failure
+ * (ERR_MAP) from the acquire that crosses it.
+ */
 
 /*
  * Release exactly one mapping previously returned by

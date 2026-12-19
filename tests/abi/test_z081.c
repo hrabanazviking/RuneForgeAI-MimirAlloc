@@ -46,6 +46,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static int checks_run = 0;
 static int checks_failed = 0;
@@ -180,7 +181,7 @@ int main(void)
     CHECK(t_stats(&st) == 0);
     CHECK(st.struct_version == MIMIR_STATS_VERSION);
     CHECK(st.struct_size == sizeof(struct mimir_stats_v1));
-    CHECK(st.page_size_bytes == 4096); /* this host, 4 KiB pages */
+    CHECK(st.page_size_bytes == (size_t)sysconf(_SC_PAGESIZE));
     CHECK(t_stats(NULL) == -1);
 
     printf("-- S5 trim --\n");

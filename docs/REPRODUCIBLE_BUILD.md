@@ -34,6 +34,19 @@ this compiler, this tree state.
   6b312e3197cdb2e491ab0ffa24a4ba8ab95a1b17).
 - Locale/timezone neutrality for the tarball step: LC_ALL=C, TZ=UTC.
 
+## x86-64 hosts (added Wave 4, build-audit H2)
+
+The pinned procedure above is this Pi's (aarch64, gcc 12.2.0,
+SOURCE_DATE_EPOCH 1794084216, committed aarch64 SHA256SUMS) and
+makes no claim for any other host. For x86-64, the Z13 line
+performed the same-host two-clean-builds proof on purpleraider
+(Z-105, tests/abi/recorded_run_z13_z105.txt): two clean builds
+on that host produced byte-identical release artifacts, same-host
+scope only, under that host's toolchain (gcc 15.3.0). No x86-64
+checksums are committed by this document and no cross-machine
+claim is made; an x86-64 reproducible-build claim for any other
+host requires its own recorded two-build proof on that host.
+
 ## Procedure
 
 1. Clean build (from the worktree at the slice tree state):

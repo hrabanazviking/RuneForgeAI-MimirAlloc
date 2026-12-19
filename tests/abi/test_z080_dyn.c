@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static int checks_run = 0;
 static int checks_failed = 0;
@@ -88,7 +89,7 @@ int main(void)
     memset(&st, 0, sizeof st);
     CHECK(mimir_stats_snapshot(&st) == 0);
     CHECK(st.struct_version == 1);
-    CHECK(st.page_size_bytes == 4096);
+    CHECK(st.page_size_bytes == (size_t)sysconf(_SC_PAGESIZE));
 
     /* Z-077 pair: reallocarray round-trip + overflow refusal,
      * trim posture returns. */

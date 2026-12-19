@@ -71,6 +71,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "mimir_alloc.h"
 #include "mimir_budget_z079.h"
@@ -126,7 +127,8 @@ int main(void)
     (void)mimir_core_drain_retained();
     s0 = snap();
     page = (size_t)s0.page_size_bytes;
-    CHECK(page == 4096, "leg0: this host is a 4 KiB-page host");
+    CHECK(page > 0 && page == (size_t)sysconf(_SC_PAGESIZE),
+          "leg0: snapshot page size is the host page size");
     CHECK(mimir_budget_get_mapped_bytes() == 0,
           "leg0: budget unset by default");
     CHECK(s0.budget_mapped_bytes == 0,
@@ -209,10 +211,16 @@ int main(void)
      * the first draft set exactly m_live and the call
      * below was admitted by the unset budget). One page
      * of headroom still refuses the 3-page fresh mapping
-     * after the pool (2 pages) is reclaimed. */
+     * after the pool (2 pages) is reclaimed. The fresh
+     * request is page + 2048, derived from the runtime
+     * page size: its mapping length is exactly 3 pages on
+     * any host, so it can never collide with the pooled
+     * 2-page (2048-byte) mapping the way a fixed 8192-byte
+     * request does on 16 KiB-page hosts, where both
+     * lengths round up to 32768 (the Z-048 Case-3 family). */
     CHECK(mimir_budget_set_mapped_bytes(m_live + page) == 0,
           "leg3: budget lowered below the pooled total");
-    q = mimir_malloc(8192);
+    q = mimir_malloc(page + 2048);
     CHECK(q == NULL, "leg3: fresh over-budget mapping refused");
     s = snap();
     CHECK(s.budget_failures == bf0 + 2,

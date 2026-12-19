@@ -9,24 +9,23 @@
  * Scope: ONLY the namespaced entry points scoped by
  * docs/PHASE_3_MINIMAL_ALLOCATOR_DESIGN.md (B-006) and
  * docs/PHASE_3_CALLOC_REALLOC_AND_UNSUPPORTED_BEHAVIOR.md
- * (B-008): mimir_malloc, mimir_free, mimir_calloc and
- * mimir_realloc -- the B-008 S7.2 supported-call list, as
- * amended by B-008 -- plus, from Z-074 (Wave 9), the two
- * explicit-alignment entry points of the Z-073 contract:
- * mimir_aligned_alloc and mimir_posix_memalign -- plus,
- * from Z-075 (Wave 9), the usable-size query
- * mimir_usable_size (decision D-012). Nothing
- * else is declared: no standard-name malloc/free
- * replacement, no statistics, trim, or
- * reallocarray entry point. Absent symbols are the
- * replacement, no usable-size, trim, or reallocarray
- * entry point -- plus, from Z-076 (Wave 9), the public
- * statistics entry point mimir_stats_snapshot below,
- * which promotes the J-002 internal snapshot. Absent symbols are the
- * from Z-077 (Wave 9), mimir_trim and mimir_reallocarray.
- * Nothing else is declared: no standard-name malloc/free
- * replacement, no usable-size or statistics entry point.
- * Absent symbols are the
+ * (B-008), as amended slice by slice: mimir_malloc,
+ * mimir_free, mimir_calloc and mimir_realloc (the B-008
+ * S7.2 supported-call list) -- plus, from Z-074 (Wave 9),
+ * the two explicit-alignment entry points of the Z-073
+ * contract, mimir_aligned_alloc and mimir_posix_memalign
+ * -- plus, from Z-075 (Wave 9), the usable-size query
+ * mimir_usable_size (decision D-012) -- plus, from Z-076
+ * (Wave 9), the public statistics entry point
+ * mimir_stats_snapshot, which promotes the J-002 internal
+ * snapshot -- plus, from Z-077 (Wave 9), mimir_trim and
+ * mimir_reallocarray -- plus, from Z-083 (Wave 10), the
+ * page-aligned family mimir_memalign, mimir_valloc and
+ * mimir_pvalloc (decision D-016). Thirteen entry points
+ * in all. Nothing else is declared: no standard-name
+ * malloc/free replacement is declared in this header (the
+ * opt-in interposing variant is a separate translation
+ * unit, src/api/mimir_interpose.c). Absent symbols are the
  * documented unsupported behaviour for those facilities
  * (B-008 S6.1: not present - absence at link time, never a
  * runtime refusal and never a silent fallback to another
@@ -339,8 +338,8 @@ void *mimir_memalign(size_t alignment, size_t size);
 
 /* Z-083 (Wave 10), per decision D-016: the page-aligned
  * shape -- a request of the given size whose pointer is
- * aligned to this host's page size (4096, recorded at
- * Z-002). The size is NOT rounded up; only the pointer's
+ * aligned to this host's page size (the runtime
+ * size recorded at Z-002 for that host). The size is NOT rounded up; only the pointer's
  * alignment is page-grade, and the block is releasable by
  * mimir_free exactly once. Zero size is the D-013
  * contract null (glibc returns a distinct pointer;

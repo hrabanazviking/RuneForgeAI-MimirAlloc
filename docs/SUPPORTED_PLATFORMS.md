@@ -52,12 +52,15 @@ banked evidence in this tree.
 
 - Environment: Linux x86-64 + glibc, development / reference
   platform in the roadmap matrix.
-- Status: OWED.
-- What was actually run: nothing. The x86-64 run of the portable
-  suite is owed in full; Phase 3 exit is UNMET for exactly this
-  reason (Phase 3 exit packet, C-009).
-- Consumer sentence: no x86-64 result exists today; any x86-64 use
-  is untested, not merely unbenchmarked.
+- Status: OWED at the time of writing; since discharged for the
+  Z13 host scope by the Z13 line addendum at the end of this
+  document (VERIFIED-RUN, scoped), which governs for that scope.
+- What was actually run: at the time of writing, nothing. The
+  x86-64 runs that later discharged this grade are recorded in
+  the addendum and its cited Z13 recorded runs.
+- Consumer sentence: for the scoped Z13 host, see the addendum's
+  consumer sentence; for any other x86-64 host this section's
+  original caution stands -- untested, not merely unbenchmarked.
 
 ## Linux, AArch64, musl
 
@@ -172,7 +175,17 @@ campaign re-ran nothing on AArch64.
   Z-100..Z-105 runs; the Z-106 baseline and final gates read
   the same counts). The default library exports exactly 13
   public symbols and the opt-in interposing variant exactly
-  20 (Z-105, tests/abi/recorded_run_z13_z105.txt). ASan,
+  20 (Z-105, tests/abi/recorded_run_z13_z105.txt). Wave 4
+  correction (INTERPOSE-1, MA2 P-09 / runtime R-01): the
+  interposing variant was stale against Z-083 -- it lacked
+  the mimir_memalign / mimir_valloc / mimir_pvalloc family,
+  so a preloaded consumer calling valloc or memalign silently
+  got glibc while malloc got MimirAlloc. The family is now
+  complete in src/api/mimir_interpose.c and its version
+  script: the interposing variant exports exactly 26 names
+  (13 namespaced + 13 standard), proven by nm -D on Mimir at
+  the Wave 4 integration head; the default library is
+  unchanged at exactly 13. ASan,
   UBSan and combined sanitizer builds of the full suite each
   ran 4988/0/77 with zero sanitizer reports (Z-104,
   tests/abi/recorded_run_z13_z104.txt). Two clean builds on

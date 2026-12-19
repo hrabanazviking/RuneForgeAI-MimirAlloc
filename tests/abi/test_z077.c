@@ -59,6 +59,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static int checks_run = 0;
 static int checks_failed = 0;
@@ -148,7 +149,7 @@ static void *worker_ra(void *arg)
 
 int main(void)
 {
-    const size_t ps = 4096; /* this host: 4 KiB pages */
+    const size_t ps = (size_t)sysconf(_SC_PAGESIZE); /* host page size, discovered at runtime */
     unsigned long trim0 = load(&mimir_audit_call_trim);
     unsigned long ra0 = load(&mimir_audit_call_reallocarray);
     struct stats_pair s0, s1;

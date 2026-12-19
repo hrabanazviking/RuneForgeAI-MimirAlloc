@@ -230,17 +230,78 @@ static const size_t large_sizes[NLARGE] =
      65536, 262144, 1048576, 2097152};
 static void *large_blocks[NLARGE];
 
-#define EXPECT_SPANS ((size_t)96)
-#define EXPECT_SPAN_BYTES ((size_t)393216)
-#define EXPECT_POOL_COUNT ((size_t)8)
+/* Retained span shape after build_smalls/free_smalls
+ * under retention bound 16, derived from the runtime
+ * page size Pg: per class, the spans emptied are
+ * ceil(PER_CLASS / cap) with cap = (Pg - 96) / size,
+ * and at most 16 of them are retained (the bound).
+ * At page 4096 every class empties >= 16 spans, giving
+ * the original stated figures (96 spans, 393216 B);
+ * at page 16384 classes 32/64 empty only 6/12 spans,
+ * giving 82 spans, 82 x page B. Derived, never
+ * hardcoded to one host's page size. */
+static size_t expect_spans(void)
+{
+    size_t total = 0;
+    int c;
+    for (c = 0; c < NCLASS; c++) {
+        size_t cap = ((size_t)Pg - 96) / small_sizes[c];
+        size_t spans = (PER_CLASS + cap - 1) / cap;
+        total += spans < 16 ? spans : 16;
+    }
+    return total;
+}
+
+static size_t expect_span_bytes(void)
+{
+    return expect_spans() * (size_t)Pg;
+}
 #define TOL_KIB 512L
+
+/* Pool shape after build_larges/free_larges at
+ * quiescence, derived from the allocator's own stated
+ * rules (src/core/mimir_core.c): every freed large is
+ * admitted to the pool (8 mappings, far under the
+ * 64-count / 32 MiB pool caps), then the quiescence
+ * yield (pool_yield_at_quiescence_locked) releases
+ * every pooled mapping no larger than the span cache's
+ * retained footprint, floored at 2 pages. The retained
+ * footprint at that point is expect_span_bytes(), so
+ * exactly the larges with large_len > max(span bytes,
+ * 2 x page) survive in the pool. At page 16384 the cap
+ * is 1343488 and only the two 2113536 B mappings
+ * survive (2 / 4227072); the recorded z13 run predates
+ * the yield and stated the pre-yield shape (8 / sum of
+ * all large_len). Derived, never hardcoded. */
+static size_t yield_cap(void)
+{
+    size_t cap = expect_span_bytes();
+    if (cap < 2 * (size_t)Pg) {
+        cap = 2 * (size_t)Pg;
+    }
+    return cap;
+}
+
+static size_t expect_pool_count(void)
+{
+    size_t count = 0;
+    int i;
+    for (i = 0; i < NLARGE; i++) {
+        if (large_len(large_sizes[i]) > yield_cap()) {
+            count++;
+        }
+    }
+    return count;
+}
 
 static size_t expect_pool_bytes(void)
 {
     size_t sum = 0;
     int i;
     for (i = 0; i < NLARGE; i++) {
-        sum += large_len(large_sizes[i]);
+        if (large_len(large_sizes[i]) > yield_cap()) {
+            sum += large_len(large_sizes[i]);
+        }
     }
     return sum;
 }
@@ -361,6 +422,7 @@ static int run_cycles(void)
     memset(&calm, 0, sizeof calm);
     memset(&raised, 0, sizeof raised);
     memset(&high, 0, sizeof high);
+    memset(&ref, 0, sizeof ref);
     raised.some_avg10 = 2.0;  /* RAISED band, idle 0 -> PARTIAL */
     high.some_avg10 = 25.0;   /* HIGH band -> FULL */
     high.full_avg10 = 10.0;
@@ -398,15 +460,15 @@ static int run_cycles(void)
                "pool_count=%zu pool_bytes=%zu rss_free_kib=%ld\n",
                cyc, cur.ret_spans, cur.ret_bytes,
                cur.pool_count, cur.pool_bytes, rss_free);
-        if (cur.ret_spans != EXPECT_SPANS ||
-            cur.ret_bytes != EXPECT_SPAN_BYTES) {
+        if (cur.ret_spans != expect_spans() ||
+            cur.ret_bytes != expect_span_bytes()) {
             cfail("CYCLES", "retained shape drifted",
-                  (long)cur.ret_spans, (long)EXPECT_SPANS);
+                  (long)cur.ret_spans, (long)expect_spans());
         }
-        if (cur.pool_count != EXPECT_POOL_COUNT ||
+        if (cur.pool_count != expect_pool_count() ||
             cur.pool_bytes != expect_pool_bytes()) {
             cfail("CYCLES", "pool shape drifted",
-                  (long)cur.pool_count, (long)EXPECT_POOL_COUNT);
+                  (long)cur.pool_count, (long)expect_pool_count());
         }
         if (rss_free <
             rss_base + (long)((cur.ret_bytes + cur.pool_bytes)
@@ -425,8 +487,8 @@ static int run_cycles(void)
             cfail("CYCLES", "calm leg trimmed",
                   (long)decision, (long)released);
         }
-        if (mimir_core_retained_spans() != EXPECT_SPANS ||
-            mimir_core_pool_count() != EXPECT_POOL_COUNT) {
+        if (mimir_core_retained_spans() != expect_spans() ||
+            mimir_core_pool_count() != expect_pool_count()) {
             cfail("CYCLES", "calm leg moved a pool", 0, 0);
         }
 
@@ -445,19 +507,19 @@ static int run_cycles(void)
                "partial_pool_delta=%zu\n",
                cyc, decision, released, cur.part_pool_delta);
         if (decision != MIMIR_TRIM_DECISION_PARTIAL ||
-            released != EXPECT_SPANS / 2) {
+            released != expect_spans() / 2) {
             cfail("CYCLES", "partial leg wrong",
                   (long)decision, (long)released);
         }
         if (cur.part_pool_delta != 0 ||
-            mimir_core_pool_count() != EXPECT_POOL_COUNT) {
+            mimir_core_pool_count() != expect_pool_count()) {
             cfail("CYCLES", "partial leg touched the pool",
                   (long)cur.part_pool_delta, 0);
         }
-        if (mimir_core_retained_spans() != EXPECT_SPANS / 2) {
+        if (mimir_core_retained_spans() != expect_spans() / 2) {
             cfail("CYCLES", "partial leg span count wrong",
                   (long)mimir_core_retained_spans(),
-                  (long)(EXPECT_SPANS / 2));
+                  (long)(expect_spans() / 2));
         }
 
         /* Rebuild the span pool to the full shape. */
@@ -465,9 +527,9 @@ static int run_cycles(void)
         free_smalls();
         (void)mimir_core_trim_retained_some(0);
         cur.rebuilt_spans = mimir_core_retained_spans();
-        if (cur.rebuilt_spans != EXPECT_SPANS) {
+        if (cur.rebuilt_spans != expect_spans()) {
             cfail("CYCLES", "rebuild did not restore shape",
-                  (long)cur.rebuilt_spans, (long)EXPECT_SPANS);
+                  (long)cur.rebuilt_spans, (long)expect_spans());
         }
 
         /* FULL leg: one HIGH evaluation returns BOTH
@@ -485,7 +547,7 @@ static int run_cycles(void)
                "rss_pre_full_kib=%ld rss_full_kib=%ld\n",
                cyc, decision, released, rss_pre_full, rss_full);
         if (decision != MIMIR_TRIM_DECISION_FULL ||
-            released != EXPECT_SPANS) {
+            released != expect_spans()) {
             cfail("CYCLES", "full leg wrong",
                   (long)decision, (long)released);
         }
@@ -497,7 +559,7 @@ static int run_cycles(void)
         }
         if (rss_full >
             rss_pre_full -
-                (long)((EXPECT_SPAN_BYTES +
+                (long)((expect_span_bytes() +
                         expect_pool_bytes()) / 1024) +
                 TOL_KIB) {
             cfail("CYCLES", "RSS did not follow FULL down",
@@ -557,14 +619,36 @@ static int run_caps(void)
 {
     struct mimir_stats s0, s1;
     void *ptrs[65];
-    size_t expect_first64 = 0;
+    size_t pooled_count_expect = 0, pooled_bytes_expect = 0;
+    unsigned long long released_expect = 0;
     size_t i;
 
     if (mimir_core_pool_count() != 0) {
         cfail("CAPS", "pool not empty at start", 0, 0);
     }
-    /* Count cap: 65 distinct lengths; first 64 pool, the
-     * 65th retire takes the munmap path (Q-RELEASED). */
+    /* Caps leg: 65 distinct lengths retired in order;
+     * each pools iff the pool's own stated caps admit it
+     * at that moment (count < 64 AND length <= 32 MiB -
+     * pooled bytes, src/core/mimir_core.c), else it takes
+     * the munmap path (Q-RELEASED). Which cap binds is
+     * page geometry: at page 4096 the count cap binds
+     * (first 64 pool, the 65th is released -- the original
+     * stated form); at page 16384 the byte cap binds
+     * first (62 pool, the last three are released).
+     * The expected shape is simulated from those caps
+     * and large_len() -- exact, never hardcoded. (No
+     * span is ever published in a caps process, so the
+     * quiescence yield stands down here.) */
+    for (i = 0; i < 65; i++) {
+        size_t len = large_len(2048 + i * (size_t)Pg);
+        if (pooled_count_expect < 64 &&
+            len <= (size_t)32 * 1024 * 1024 - pooled_bytes_expect) {
+            pooled_count_expect++;
+            pooled_bytes_expect += len;
+        } else {
+            released_expect += len;
+        }
+    }
     for (i = 0; i < 65; i++) {
         size_t req = 2048 + i * (size_t)Pg;
         ptrs[i] = mimir_malloc(req);
@@ -572,9 +656,6 @@ static int run_caps(void)
             cfail("CAPS", "count-cap alloc NULL", (long)i, 0);
         }
         ((unsigned char *)ptrs[i])[0] = (unsigned char)i;
-        if (i < 64) {
-            expect_first64 += large_len(req);
-        }
     }
     s0 = snap();
     for (i = 0; i < 65; i++) {
@@ -585,27 +666,27 @@ static int run_caps(void)
            mimir_core_pool_count());
     printf("count_cap_pool_bytes=%zu\n",
            mimir_core_pool_bytes());
-    printf("count_cap_expect_bytes=%zu\n", expect_first64);
+    printf("count_cap_expect_bytes=%zu\n", pooled_bytes_expect);
     printf("count_cap_released_delta=%llu\n",
            (unsigned long long)(s1.bytes_released -
                                 s0.bytes_released));
-    if (mimir_core_pool_count() != 64 ||
-        mimir_core_pool_bytes() != expect_first64) {
+    if (mimir_core_pool_count() != pooled_count_expect ||
+        mimir_core_pool_bytes() != pooled_bytes_expect) {
         cfail("CAPS", "count cap wrong",
-              (long)mimir_core_pool_count(), 64);
+              (long)mimir_core_pool_count(),
+              (long)pooled_count_expect);
     }
-    if (s1.bytes_released - s0.bytes_released !=
-        (unsigned long long)large_len(2048 + 64 * (size_t)Pg)) {
+    if (s1.bytes_released - s0.bytes_released != released_expect) {
         cfail("CAPS", "overflow retire not in Q-RELEASED",
               (long)(s1.bytes_released - s0.bytes_released),
-              (long)large_len(2048 + 64 * (size_t)Pg));
+              (long)released_expect);
     }
     s0 = snap();
     (void)mimir_core_trim_retained();
     s1 = snap();
     if (mimir_core_pool_count() != 0 ||
         s1.bytes_released - s0.bytes_released !=
-            (unsigned long long)expect_first64) {
+            (unsigned long long)pooled_bytes_expect) {
         cfail("CAPS", "trim did not release count pool",
               (long)mimir_core_pool_count(), 0);
     }
@@ -716,9 +797,14 @@ static int run_madv(void)
     flt_a = minflt();
     printf("madv_refault_dontneed=%ld\n", flt_b - flt0);
     printf("madv_refault_free=%ld\n", flt_a - flt_b);
-    if (flt_b - flt0 < 4000L) {
+    /* Re-faulting the 16 MiB DONTNEED mapping faults
+     * once per page: exactly n / Pg faults (4096 at page
+     * 4096, 1024 at page 16384). The stated bound keeps
+     * the original 96-fault slack under that exact
+     * count: 4000 at page 4096, derived at runtime. */
+    if (flt_b - flt0 < (long)(n / (size_t)Pg) - 96L) {
         cfail("MADV", "DONTNEED re-touch did not re-fault",
-              flt_b - flt0, 4000L);
+              flt_b - flt0, (long)(n / (size_t)Pg) - 96L);
     }
     if (flt_a - flt_b > 100L) {
         cfail("MADV", "FREE re-touch faulted (pages reclaimed)",
@@ -772,8 +858,8 @@ static int run_ceiling(void)
     free_smalls();
     (void)mimir_core_trim_retained_some(0);
     free_larges();
-    if (mimir_core_retained_spans() != EXPECT_SPANS ||
-        mimir_core_pool_count() != EXPECT_POOL_COUNT) {
+    if (mimir_core_retained_spans() != expect_spans() ||
+        mimir_core_pool_count() != expect_pool_count()) {
         cfail("CEILING", "pre-ceiling shape wrong", 0, 0);
     }
     if (setrlimit(RLIMIT_AS, &work) != 0) {

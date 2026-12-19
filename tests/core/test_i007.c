@@ -33,14 +33,18 @@
  * buffer) the process figures. Two sentinel blocks (one
  * large mapping-path, one small span-path) are held live
  * across every leg and verified byte-identical after each
- * leg: their constant contribution is 32768 + 16384 =
- * 49152 B of Q-MAPPED.
+ * leg: their constant contribution is 2 pages (large)
+ * + 1 page (span) = 3 x page B of Q-MAPPED (49152 B at
+ * page 16384, the Pi where this was first measured).
  *
- * PREDICTED ARITHMETIC (page = host page size, asserted):
+ * PREDICTED ARITHMETIC (page = host page size, measured
+ * at runtime via sysconf(_SC_PAGESIZE) and asserted in
+ * main as a positive power of two):
  * - mimir_malloc(4096): mapping_length = page_round_up(
- *   page + 4096) = 2 pages = 32768 B at page 16384.
- * - mimir_malloc(1024): one new span = 1 page = 16384 B
- *   (class 1024, distinct from the sentinel 256 span).
+ *   page + 4096) = 2 pages (32768 B at page 16384).
+ * - mimir_malloc(1024): one new span = 1 page (16384 B
+ *   at page 16384; class 1024, distinct from the
+ *   sentinel 256 span).
  * - Free of a large block releases its mapping whole:
  *   Q-MAPPED and VmSize both drop by exactly its length.
  * - Free of the only object in a span RETAINS the span
@@ -152,7 +156,7 @@ int main(void){
   size_t pg=(size_t)sysconf(_SC_PAGESIZE);
   printf("test_i007: telemetry separation proof (I-002 definitions, quiescent points)\n");
   printf("page=%zu\n",pg);
-  check(pg==16384,"host page size is 16384 (measured, Pi)");
+  check(pg>0 && (pg&(pg-1))==0,"host page size is a positive power of two (measured at runtime)");
   snap_t s0,s1,sa,sb,sc,sd,se,sf,sg,sh,sz;
   snapshot(&s0); print_snap("S0-baseline",&s0);
   check_eq(s0.q_mapped,0,"S0: Q-MAPPED is 0 before any mimir allocation");
@@ -164,9 +168,9 @@ int main(void){
   if(!big||!small) return 1;
   fillp(big,4096,0xB1); fillp(small,256,0x51);
   snapshot(&s1); print_snap("S1-sentinels",&s1);
-  check_eq(s1.q_mapped,49152,"S1: Q-MAPPED = 32768 (large) + 16384 (span) = 49152");
-  check_eq(s1.vm_size-s0.vm_size,49152,"S1: VmSize delta equals Q-MAPPED delta exactly");
-  check_eq(s1.maps_anon-s0.maps_anon,49152,"S1: anonymous VM delta equals Q-MAPPED delta exactly");
+  check_eq(s1.q_mapped,3*pg,"S1: Q-MAPPED = 2 pages (large) + 1 page (span) = 3 x page");
+  check_eq(s1.vm_size-s0.vm_size,3*pg,"S1: VmSize delta equals Q-MAPPED delta exactly");
+  check_eq(s1.maps_anon-s0.maps_anon,3*pg,"S1: anonymous VM delta equals Q-MAPPED delta exactly");
   check_eq(s1.maps_count-s0.maps_count,2,"S1: mapping count delta = 2 (1 mapping + 1 span)");
   /* LEG A1: two more large blocks move allocator + process together. */
   unsigned char *a1=mimir_malloc(4096);
@@ -175,14 +179,14 @@ int main(void){
   if(!a1||!a2) return 1;
   fillp(a1,4096,0xA1); fillp(a2,4096,0xA2);
   snapshot(&sa); print_snap("A1-two-large",&sa);
-  check_eq(sa.q_mapped-s1.q_mapped,65536,"A1: Q-MAPPED delta = 2 x 32768 exactly");
-  check_eq(sa.vm_size-s1.vm_size,65536,"A1: VmSize delta = Q delta exactly");
-  check_eq(sa.maps_anon-s1.maps_anon,65536,"A1: anonymous VM delta = Q delta exactly");
+  check_eq(sa.q_mapped-s1.q_mapped,4*pg,"A1: Q-MAPPED delta = 2 x 2 pages exactly");
+  check_eq(sa.vm_size-s1.vm_size,4*pg,"A1: VmSize delta = Q delta exactly");
+  check_eq(sa.maps_anon-s1.maps_anon,4*pg,"A1: anonymous VM delta = Q delta exactly");
   printf("  A1 mapping count delta=%zd (kernel VMA merging: adjacent anon mappings may merge; count is NOT an allocator quantity -- bytes are, see INC-I007-01)\n",(ssize_t)sa.maps_count-(ssize_t)s1.maps_count);
   check(sa.maps_count<=s1.maps_count+2,"A1: mapping count delta <= 2 (merging can only reduce it)");
   check_eq((size_t)(sa.c_pub-sa.c_ret)-(size_t)(s1.c_pub-s1.c_ret),2,"A1: live mappings (published-retired) delta = 2");
   printf("  A1 residency: VmRSS delta=%zd RollAnon delta=%zd (touched allocator pages become resident; mapped != resident by definition)\n",(ssize_t)sa.vm_rss-(ssize_t)s1.vm_rss,(ssize_t)sa.roll_anon-(ssize_t)s1.roll_anon);
-  check(sa.roll_anon>=s1.roll_anon+32768,"A1: rollup Anonymous rose by at least 32768 (residency is kernel-paced, reported not equated)");
+  check(sa.roll_anon>=s1.roll_anon+2*pg,"A1: rollup Anonymous rose by at least 2 pages (one touched usable page per large block; residency is kernel-paced, reported not equated)");
   check(patok(big,4096,0xB1)&&patok(small,256,0x51),"A1: sentinels byte-identical");
   /* LEG A2: one small 1024 object acquires one new span. */
   unsigned char *sm=mimir_malloc(1024);
@@ -190,31 +194,31 @@ int main(void){
   if(!sm) return 1;
   fillp(sm,1024,0x24);
   snapshot(&sb); print_snap("A2-small-span",&sb);
-  check_eq(sb.q_mapped-sa.q_mapped,16384,"A2: Q-MAPPED delta = 1 span page exactly");
-  check_eq(sb.vm_size-sa.vm_size,16384,"A2: VmSize delta = 1 page exactly");
+  check_eq(sb.q_mapped-sa.q_mapped,pg,"A2: Q-MAPPED delta = 1 span page exactly");
+  check_eq(sb.vm_size-sa.vm_size,pg,"A2: VmSize delta = 1 page exactly");
   check(sb.maps_count<=sa.maps_count+1,"A2: mapping count delta <= 1 (VMA merging, INC-I007-01)");
   check(patok(big,4096,0xB1)&&patok(small,256,0x51),"A2: sentinels byte-identical");
   /* LEG A3: free larges (release whole), then free small (retains span). */
   mimir_free(a1); mimir_free(a2);
   snapshot(&sc); print_snap("A3a-large-freed",&sc);
-  check_eq(sb.q_mapped-sc.q_mapped,65536,"A3a: Q-MAPPED drops exactly 65536 on large frees");
-  check_eq(sb.vm_size-sc.vm_size,65536,"A3a: VmSize drops exactly 65536 on large frees");
+  check_eq(sb.q_mapped-sc.q_mapped,4*pg,"A3a: Q-MAPPED drops exactly 4 pages (2 x 2 pages) on large frees");
+  check_eq(sb.vm_size-sc.vm_size,4*pg,"A3a: VmSize drops exactly 4 pages (2 x 2 pages) on large frees");
   mimir_free(sm);
   snapshot(&sd); print_snap("A3b-small-freed-retained",&sd);
   check_eq(sd.q_mapped,sc.q_mapped,"A3b: Q-MAPPED does NOT move when small free retains the span");
   check_eq(sd.vm_size,sc.vm_size,"A3b: VmSize does NOT move on retained free");
   check_eq(sd.vm_rss,sc.vm_rss,"A3b: VmRSS does NOT move on retained free (page stays mapped+resident)");
-  check_eq(sd.q_retained-sc.q_retained,16384,"A3b: Q-RETAINED rises by exactly 1 page -- the ONLY figure that moves");
+  check_eq(sd.q_retained-sc.q_retained,pg,"A3b: Q-RETAINED rises by exactly 1 page -- the ONLY figure that moves");
   check_eq(sd.ret_spans,1,"A3b: retained span count = 1");
   check(patok(big,4096,0xB1)&&patok(small,256,0x51),"A3: sentinels byte-identical");
   /* LEG A4: trim releases the retained span. */
   size_t trimmed=mimir_core_trim_retained();
   snapshot(&se); print_snap("A4-trimmed",&se);
   check_eq(trimmed,1,"A4: trim released exactly 1 span");
-  check_eq(sd.q_mapped-se.q_mapped,16384,"A4: Q-MAPPED drops exactly 1 page on trim");
-  check_eq(sd.vm_size-se.vm_size,16384,"A4: VmSize drops exactly 1 page on trim");
+  check_eq(sd.q_mapped-se.q_mapped,pg,"A4: Q-MAPPED drops exactly 1 page on trim");
+  check_eq(sd.vm_size-se.vm_size,pg,"A4: VmSize drops exactly 1 page on trim");
   check_eq(se.q_retained,0,"A4: Q-RETAINED returns to 0");
-  check_eq(se.q_mapped,s1.q_mapped,"A4: Q-MAPPED back to sentinel-only 49152");
+  check_eq(se.q_mapped,s1.q_mapped,"A4: Q-MAPPED back to sentinel-only 3 x page");
   check(patok(big,4096,0xB1)&&patok(small,256,0x51),"A4: sentinels byte-identical");
   /* LEG B1: raw anonymous mmap moves process, never allocator. */
   unsigned char *raw=mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -226,7 +230,7 @@ int main(void){
   check_eq(sf.vm_size-se.vm_size,65536,"B1: VmSize rises exactly 65536");
   check_eq(sf.maps_anon-se.maps_anon,65536,"B1: anonymous VM rises exactly 65536");
   check(sf.maps_count<=se.maps_count+1,"B1: mapping count rises by at most 1 (VMA merging, INC-I007-01)");
-  check_eq(sf.roll_anon-se.roll_anon,65536,"B1: rollup Anonymous rises exactly 65536 (all 4 pages touched)");
+  check_eq(sf.roll_anon-se.roll_anon,65536,"B1: rollup Anonymous rises exactly 65536 (all of its pages touched)");
   check_eq(sf.vm_rss-se.vm_rss,65536,"B1: VmRSS rises exactly 65536");
   munmap(raw,65536);
   snapshot(&sg); print_snap("B1b-munmap",&sg);
@@ -253,7 +257,7 @@ int main(void){
   check_eq(sh.maps_count-sg.maps_count,1,"B2: mapping count rises by 1");
   check_eq(sh.maps_anon,sg.maps_anon,"B2: anonymous VM does NOT move (file-backed is not anonymous)");
   check_eq(sh.roll_anon,sg.roll_anon,"B2: rollup Anonymous does NOT move");
-  check(sh.vm_rss>=sg.vm_rss+16384,"B2: VmRSS rises (file pages resident; exact delta reported in snapshot)");
+  check(sh.vm_rss>=sg.vm_rss+pg,"B2: VmRSS rises by at least 1 page (file pages resident; exact delta reported in snapshot)");
   printf("  B2 residency: VmRSS delta=%zd PssFile delta=%zd RollRss delta=%zd\n",(ssize_t)sh.vm_rss-(ssize_t)sg.vm_rss,(ssize_t)sh.roll_pssfile-(ssize_t)sg.roll_pssfile,(ssize_t)sh.roll_rss-(ssize_t)sg.roll_rss);
   munmap(fb,65536); close(fd); unlink(tmpl);
   check(patok(big,4096,0xB1)&&patok(small,256,0x51),"B2: sentinels byte-identical");
@@ -272,7 +276,7 @@ int main(void){
   printf("  RECONCILIATION: baseline anonymous VM=%zu = allocator 0 + non-allocator anonymous (libc heap/stack/loader) %zu\n",s0.maps_anon,s0.maps_anon);
   printf("  RECONCILIATION: baseline rollup Anonymous (resident anon)=%zu, VmRSS=%zu, PssFile=%zu -- all non-allocator at baseline\n",s0.roll_anon,s0.vm_rss,s0.roll_pssfile);
   printf("  RECONCILIATION RESIDUAL: final VmRSS - baseline VmRSS = %zd B; final RollAnon - baseline = %zd B (residency is kernel-managed; VM accounts reconcile exactly, resident accounts within this reported residual)\n",(ssize_t)sz.vm_rss-(ssize_t)s0.vm_rss,(ssize_t)sz.roll_anon-(ssize_t)s0.roll_anon);
-  check(sz.vm_rss<=s0.vm_rss+16384,"C: final VmRSS within 1 page of baseline (residual reported above)");
+  check(sz.vm_rss<=s0.vm_rss+pg,"C: final VmRSS within 1 page of baseline (residual reported above)");
   printf("checks=%d failures=%d\n",checks,failures);
   printf("RESULT: %s\n",failures?"FAIL":"PASS");
   return failures?1:0;

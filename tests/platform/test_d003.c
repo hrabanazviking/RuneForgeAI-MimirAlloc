@@ -327,6 +327,8 @@ static void part_a(void)
           "A1 L6 value == independent sysconf value");
     check(page > 0 && (page & (page - 1)) == 0,
           "A1 discovered page size is a nonzero power of two");
+    check(page >= 4096,
+          "A1 admitted page size meets the 4096 floor (platform F-3)");
 
     if (page == 0) {
         check(0, "A2/A3 skipped: no discovered page size");

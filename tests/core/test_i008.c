@@ -26,12 +26,18 @@
  * before the child starts, on every poll while it runs,
  * and after it exits: every sample must be HTTP 200.
  *
- * Page arithmetic (measured on this host, asserted in
- * Leg 0; identical to I-005): page = 16384 B; a small
- * span costs 1 page of VA; class 64 holds 254 objects per
- * span (I-006 workload geometry), so 1200 x 64 B blocks
- * publish exactly 5 spans; a large 4096 B block costs
- * 2 pages of VA (1 reserve + 1 usable).
+ * Page arithmetic (page size measured at runtime via
+ * sysconf(_SC_PAGESIZE), asserted in Leg 0 as a positive
+ * power of two; identical to I-005): a small span costs
+ * 1 page of VA; class 64 holds (page - 96) / 64 objects
+ * per span (I-006 workload geometry; 254 at page 16384),
+ * so 1200 x 64 B blocks publish exactly
+ * ceil(1200 / ((page - 96) / 64)) spans (5 at page
+ * 16384); a large 4096 B block costs 2 pages of VA
+ * (1 reserve + 1 usable). The span count and the large
+ * count floor((128 - spans) / 2) (61 at page 16384) are
+ * derived from the measured page size at runtime by
+ * derive_expectations() -- never hardcoded.
  *
  * ONE CYCLE (identical script every cycle):
  *  1. quiescent snapshot: Q-MAPPED == 0, Q-RETAINED == 0,
@@ -45,10 +51,11 @@
  *     -- the I-005 Leg D setup, so nothing is retired at
  *     free time);
  *  4. large fill: allocate 4096 B blocks until NULL --
- *     exactly 61 successes predicted: floor((128 - 5) / 2)
- *     (the I-005 Leg D figure at the same setup), then one
+ *     exactly expect_large successes predicted:
+ *     floor((128 - expect_spans) / 2) (61 at page 16384,
+ *     the I-005 Leg D figure at the same setup), then one
  *     further large request returns exactly NULL again;
- *  5. at full pressure: all 61 live patterns intact and
+ *  5. at full pressure: all expect_large live patterns intact and
  *     pairwise non-overlapping;
  *  6. responsiveness probe DURING pressure: (a) a small
  *     64 B allocation (served from a retained span),
@@ -61,10 +68,10 @@
  *     timing-never-an-oracle -- printed, never asserted
  *     as a performance bound, and no responsiveness bound
  *     is claimed for the shared home host (X9 text);
- *  7. release: free all 61 large blocks; mapping-retired
- *     delta exactly 61;
+ *  7. release: free all expect_large large blocks;
+ *     mapping-retired delta exactly expect_large;
  *  8. trim: mimir_core_trim_retained() releases exactly
- *     the 5 retained spans; retained bytes 0; the cycle
+ *     the expect_spans retained spans; retained bytes 0; the cycle
  *     ends at the same quiescent snapshot it began with.
  * After 10 cycles the child compares every cycle's
  * measured tuple against cycle 1's: any drift fails the
@@ -104,10 +111,24 @@
 #define SMALL_REQ 64
 #define LARGE_REQ 4096
 #define HEADROOM_PAGES 128
-#define EXPECT_SPANS 5
-#define EXPECT_LARGE 61
 #define CHILD_WALL_MS 30000L
 #define PROBE_BOUND_NS 5000000000LL
+
+/* Page-derived expectations, computed from the measured
+ * runtime page size by derive_expectations(): at page
+ * 16384 these are exactly the original stated figures
+ * (expect_spans 5, expect_large 61, retention bound 16).
+ * ret_bound is 16 unless the cycle's span count needs
+ * more, so the bound always holds every cycle span. */
+static size_t expect_spans;
+static size_t expect_large;
+static size_t ret_bound;
+static void derive_expectations(size_t pg){
+  size_t cap64=(pg-96)/64;
+  expect_spans=(N_SMALL+cap64-1)/cap64;
+  expect_large=(HEADROOM_PAGES-expect_spans)/2;
+  ret_bound=expect_spans>16?expect_spans:16;
+}
 
 static int failures = 0;
 static int checks = 0;
@@ -200,22 +221,22 @@ static void run_cycle(int idx, size_t pg){
   snprintf(lbl,sizeof lbl,"cycle %d: small successes exactly %d",idx+1,N_SMALL);
   check(ns==N_SMALL,lbl);
   c->span_delta=(size_t)(mimir_audit_span_published-sp0);
-  snprintf(lbl,sizeof lbl,"cycle %d: span-published delta exactly %d",idx+1,EXPECT_SPANS);
-  check(c->span_delta==EXPECT_SPANS,lbl);
+  snprintf(lbl,sizeof lbl,"cycle %d: span-published delta exactly %zu",idx+1,expect_spans);
+  check(c->span_delta==expect_spans,lbl);
   int spat=1; for(size_t i=0;i<ns;i++) if(!patok(small_blocks[i],SMALL_REQ,(unsigned)(0x30+i))) spat=0;
   snprintf(lbl,sizeof lbl,"cycle %d: small patterns intact before free",idx+1);
   check(spat,lbl);
-  /* Free all small: retention bound 16 holds all 5 spans. */
+  /* Free all small: the retention bound holds all spans. */
   for(size_t i=0;i<ns;i++) mimir_free(small_blocks[i]);
   c->retained_spans=mimir_core_retained_spans();
   c->retained_bytes=mimir_core_retained_bytes();
   c->mapped_at_retained=mimir_core_mapped_bytes();
-  snprintf(lbl,sizeof lbl,"cycle %d: retained spans exactly %d after free-all",idx+1,EXPECT_SPANS);
-  check(c->retained_spans==EXPECT_SPANS,lbl);
-  snprintf(lbl,sizeof lbl,"cycle %d: retained bytes exactly %d x page",idx+1,EXPECT_SPANS);
-  check(c->retained_bytes==EXPECT_SPANS*pg,lbl);
-  snprintf(lbl,sizeof lbl,"cycle %d: Q-MAPPED at retained point exactly %d x page",idx+1,EXPECT_SPANS);
-  check(c->mapped_at_retained==EXPECT_SPANS*pg,lbl);
+  snprintf(lbl,sizeof lbl,"cycle %d: retained spans exactly %zu after free-all",idx+1,expect_spans);
+  check(c->retained_spans==expect_spans,lbl);
+  snprintf(lbl,sizeof lbl,"cycle %d: retained bytes exactly %zu x page",idx+1,expect_spans);
+  check(c->retained_bytes==expect_spans*pg,lbl);
+  snprintf(lbl,sizeof lbl,"cycle %d: Q-MAPPED at retained point exactly %zu x page",idx+1,expect_spans);
+  check(c->mapped_at_retained==expect_spans*pg,lbl);
   /* Large fill to the clean NULL. */
   unsigned long mp0=mimir_audit_alloc_published;
   size_t nl=0; void *p;
@@ -223,8 +244,8 @@ static void run_cycle(int idx, size_t pg){
     large_blocks[nl]=p; fillp(p,LARGE_REQ,(unsigned)(0x90+nl)); nl++;
   }
   c->n_large=nl;
-  snprintf(lbl,sizeof lbl,"cycle %d: large successes before NULL exactly %d (floor((128-5)/2))",idx+1,EXPECT_LARGE);
-  check(nl==EXPECT_LARGE,lbl);
+  snprintf(lbl,sizeof lbl,"cycle %d: large successes before NULL exactly %zu (floor((128-expect_spans)/2))",idx+1,expect_large);
+  check(nl==expect_large,lbl);
   snprintf(lbl,sizeof lbl,"cycle %d: mapping-published delta equals large successes",idx+1);
   check((unsigned long)(mimir_audit_alloc_published-mp0)==(unsigned long)nl,lbl);
   snprintf(lbl,sizeof lbl,"cycle %d: further large request at pressure exactly NULL (stable failure)",idx+1);
@@ -243,7 +264,7 @@ static void run_cycle(int idx, size_t pg){
   snprintf(lbl,sizeof lbl,"cycle %d: live large blocks pairwise non-overlapping",idx+1);
   check(ov,lbl);
   /* Responsiveness probe DURING pressure (still at the
-   * NULL point, all 61 large blocks live): a small alloc
+   * NULL point, all expect_large large blocks live): a small alloc
    * served from a retained span + a local health check.
    * Times recorded; only the stated 5 s process-liveness
    * bound is asserted (timing-never-an-oracle). */
@@ -258,8 +279,8 @@ static void run_cycle(int idx, size_t pg){
   snprintf(lbl,sizeof lbl,"cycle %d: probe alloc completed inside stated 5 s liveness bound",idx+1);
   check(c->probe_alloc_ns>=0 && c->probe_alloc_ns<PROBE_BOUND_NS,lbl);
   if(probe) mimir_free(probe);
-  snprintf(lbl,sizeof lbl,"cycle %d: retained spans back to exactly %d after probe free",idx+1,EXPECT_SPANS);
-  check(mimir_core_retained_spans()==EXPECT_SPANS,lbl);
+  snprintf(lbl,sizeof lbl,"cycle %d: retained spans back to exactly %zu after probe free",idx+1,expect_spans);
+  check(mimir_core_retained_spans()==expect_spans,lbl);
   t0=now_ns();
   size_t vsz=vm_size_bytes();
   int hok = (vsz>0) && (getpid()>0);
@@ -278,8 +299,8 @@ static void run_cycle(int idx, size_t pg){
   check(c->mapret_delta==(unsigned long)nl,lbl);
   c->trim_released=mimir_core_trim_retained();
   c->spanret_delta=mimir_audit_span_retired-sr0;
-  snprintf(lbl,sizeof lbl,"cycle %d: trim released exactly the %d retained spans",idx+1,EXPECT_SPANS);
-  check(c->trim_released==EXPECT_SPANS,lbl);
+  snprintf(lbl,sizeof lbl,"cycle %d: trim released exactly the %zu retained spans",idx+1,expect_spans);
+  check(c->trim_released==expect_spans,lbl);
   snprintf(lbl,sizeof lbl,"cycle %d: span-retired delta equals trim count",idx+1);
   check(c->spanret_delta==(unsigned long)c->trim_released,lbl);
   quiescent("cycle-end");
@@ -291,10 +312,12 @@ static void run_cycle(int idx, size_t pg){
 
 static void child_body(void){
   size_t pg=page_sz(), base=0, lim=0;
+  derive_expectations(pg);
   if(arm_limit(HEADROOM_PAGES*pg,&base,&lim)!=0) _exit(2);
   printf("  baseline=%zu limit=%zu headroom_pages=%d\n",base,lim,HEADROOM_PAGES);
-  check(mimir_tune_set_retention_bound(16)==0,"child: retention bound raised to 16 (test-only tune)");
-  check(mimir_tune_get_retention_bound()==16,"child: retention bound reads back 16");
+  printf("  derived: page=%zu cap64=%zu expect_spans=%zu expect_large=%zu ret_bound=%zu\n",pg,(pg-96)/64,expect_spans,expect_large,ret_bound);
+  check(mimir_tune_set_retention_bound(ret_bound)==0,"child: retention bound raised to the derived bound (16 at page 16384; test-only tune)");
+  check(mimir_tune_get_retention_bound()==ret_bound,"child: retention bound reads back the derived bound");
   for(int i=0;i<CYCLES;i++) run_cycle(i,pg);
   /* Drift verdict: every cycle's tuple equals cycle 1's
    * (probe/health times excluded -- timing-never-an-oracle). */
@@ -315,11 +338,12 @@ static void child_body(void){
 int main(void){
   setvbuf(stdout,outbuf,_IOFBF,sizeof outbuf);
   printf("test_i008: Phase 9 repeated pressure cycles + responsiveness (X9)\n");
-  printf("DESIGN cycles=%d headroom_pages=%d n_small=%d expect_spans=%d expect_large=%d child_wall_bound_ms=%ld probe_liveness_bound_s=5\n",
-         CYCLES,HEADROOM_PAGES,N_SMALL,EXPECT_SPANS,EXPECT_LARGE,CHILD_WALL_MS);
   size_t pg=page_sz();
-  printf("PARENT page=%zu small_cutoff=1024 large4096_va_pages=2 span_va_pages=1 class64_per_span=254\n",pg);
-  check(pg==16384,"0: page size is 16384 B on this host (stated arithmetic)");
+  derive_expectations(pg);
+  printf("DESIGN cycles=%d headroom_pages=%d n_small=%d expect_spans=%zu expect_large=%zu child_wall_bound_ms=%ld probe_liveness_bound_s=5\n",
+         CYCLES,HEADROOM_PAGES,N_SMALL,expect_spans,expect_large,CHILD_WALL_MS);
+  printf("PARENT page=%zu small_cutoff=1024 large4096_va_pages=2 span_va_pages=1 class64_per_span=%zu\n",pg,(pg-96)/64);
+  check(pg>0 && (pg&(pg-1))==0,"0: runtime page size is a positive power of two (stated arithmetic is in pages)");
   double ms=0.0; int code=samtal_sample(&ms);
   printf("SAMTAL pre-run http=%d ms=%.3f\n",code,ms);
   check(code==200,"0: Samtal HTTP 200 before the cycles");
