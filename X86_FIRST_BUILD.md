@@ -49,5 +49,4 @@ end-to-end on native x86-64 at the shipped -O3 flags, first attempt,
 no source changes. This is a first-build result only: it is NOT the
 MA3 proof battery, NOT a support claim, and says nothing about the
 latent defects the audit wave catalogued (owner-table race L1/F-01,
-interpose staleness R-01, page-geometry shifts) — several of which
-ex86-64 TSO and a green battery would mask by design.
+interpose staleness R-01, page-geometry shifts) — several of which x86-64 TSO and a green battery would mask by design.
