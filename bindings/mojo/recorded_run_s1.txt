@@ -1,0 +1,70 @@
+MA7-S1 recorded run - Mojo bindings module (bindings/mojo/)
+Seat: Mimir (homelink-c2ba12), worktree ~/mimiralloc-ma7-s1
+Branch: yrsa/ma7-mojo-bindings, base origin/main 6e327086500ea8aa1cd0850d82373f3cd6ffab7b
+Toolchain: Mojo 1.1.0 (8189361e)
+Gate before build: uptime load ~0.97/1.27/1.32, MemAvailable 13641216 kB, no make/mojo/ninja process in flight
+
+Commands:
+  make lib
+  mojo build -o build/test_bindings bindings/mojo/test_bindings.mojo -I bindings/mojo -Xlinker -Lbuild -Xlinker -lmimiralloc -Xlinker -rpath -Xlinker '$ORIGIN'
+  ./build/test_bindings
+  CONTROL: mojo build -o /tmp/test_bindings_nolink bindings/mojo/test_bindings.mojo -I bindings/mojo   (no -lmimiralloc)
+  make test-f003   (neighbour battery)
+  make test-bindings   (new Makefile target, after append; build/test_bindings removed first to force rebuild)
+
+===== primary run log (/tmp/ma7s1_build.log) =====
+=== make lib ===
+mkdir -p build/pic
+cc -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -O3 -fPIC -fvisibility=default -c src/api/mimir_alloc.c -o build/pic/mimir_alloc_pic.o
+cc -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -O3 -fPIC -fvisibility=hidden -c src/core/mimir_core.c -o build/pic/mimir_core_pic.o
+cc -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -O3 -fPIC -fvisibility=hidden -c src/platform/mimir_platform.c -o build/pic/mimir_platform_pic.o
+cc -shared -Wl,--version-script=src/api/mimir_alloc.map -o build/libmimiralloc.so build/pic/mimir_alloc_pic.o build/pic/mimir_core_pic.o build/pic/mimir_platform_pic.o -pthread
+make_lib_exit:0
+=== mojo version ===
+Mojo 1.1.0 (8189361e)
+mojo_version_exit:0
+=== build test_bindings (with -lmimiralloc) ===
+build_exit:0
+=== run test_bindings ===
+STEP1 mimir_malloc(64) + pattern write/readback: PASS
+STEP2 mimir_calloc(16, 4) arrives zeroed (64 bytes): PASS
+STEP3 mimir_realloc grow 64 -> 256, contents preserved + tail writable: PASS
+STEP4 mimir_free(realloc block) + mimir_free(calloc block): PASS
+TEST_BINDINGS RESULT: PASS
+run_exit:0
+=== CONTROL build without -lmimiralloc ===
+/usr/bin/ld: /tmp/mojo_archive-12c79af.a: in function `main':
+test_bindings.mojo:(.text+0x58): undefined reference to `mimir_malloc'
+/usr/bin/ld: test_bindings.mojo:(.text+0x19c): undefined reference to `mimir_calloc'
+/usr/bin/ld: test_bindings.mojo:(.text+0x258): undefined reference to `mimir_free'
+/usr/bin/ld: test_bindings.mojo:(.text+0x2cc): undefined reference to `mimir_realloc'
+/usr/bin/ld: test_bindings.mojo:(.text+0x424): undefined reference to `mimir_free'
+/usr/bin/ld: test_bindings.mojo:(.text+0x42c): undefined reference to `mimir_free'
+collect2: error: ld returned 1 exit status
+/home/pi/mojo-dev/.pixi/envs/default/bin/mojo: error: failed to link executable
+control_build_exit:1
+=== make test-f003 (neighbour) ===
+mojo build -o build/test_f003 tests/mojo/test_f003.mojo -Xlinker -Lbuild -Xlinker -lmimiralloc -Xlinker -rpath -Xlinker '$ORIGIN'
+./build/test_f003
+STEP1 mimir_malloc(64) + pattern write/readback: PASS
+STEP2 mimir_calloc(16, 4) arrives zeroed (64 bytes): PASS
+STEP3 mimir_realloc grow 64 -> 256, contents preserved + tail writable: PASS
+STEP4 mimir_free(realloc block) + mimir_free(calloc block): PASS
+F-003 RESULT: PASS (4/4 steps)
+test_f003_exit:0
+=== ALL DONE ===
+
+===== make test-bindings log (/tmp/ma7s1_tb.log) =====
+=== make test-bindings ===
+mojo build -o build/test_bindings bindings/mojo/test_bindings.mojo -I bindings/mojo -Xlinker -Lbuild -Xlinker -lmimiralloc -Xlinker -rpath -Xlinker '$ORIGIN'
+./build/test_bindings
+STEP1 mimir_malloc(64) + pattern write/readback: PASS
+STEP2 mimir_calloc(16, 4) arrives zeroed (64 bytes): PASS
+STEP3 mimir_realloc grow 64 -> 256, contents preserved + tail writable: PASS
+STEP4 mimir_free(realloc block) + mimir_free(calloc block): PASS
+TEST_BINDINGS RESULT: PASS
+test_bindings_exit:0
+=== TB DONE ===
+
+Summary exit codes: make_lib 0, build 0, run 0, control_build 1 (expected - undefined mimir_* references), test-f003 0, test-bindings 0
+Adaptations to the tasked build recipe: none.

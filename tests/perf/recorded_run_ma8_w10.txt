@@ -1,0 +1,18 @@
+MA8-W10 recorded smoke run (NOT a campaign run; W14 run-ops owns repetitions)
+machine: purpleviking1 (Mimir, homelink-c2ba12), Raspberry Pi 5, aarch64, page 16384
+base/head: 6e327086500ea8aa1cd0850d82373f3cd6ffab7b (origin/main)
+build: flock ~/mimiralloc-forge/.ma8-bench.lock make build/bench_ma8_wl_arena -> BUILD_EXIT=0 (load 2.98, MemAvailable 11807584 kB at slot)
+--- mimir leg smoke stdout:
+probe_at_cap: PASS budget=2129920 alloc=nonnull mapped_after=2129920 L=1064960
+probe_one_byte_over: PASS budget=3194879 alloc=NULL budget_failures=0->1 alloc_failures=0->0
+probe_large_over: PASS alloc(256MiB) at budget=3194879 -> NULL budget_failures=1->2
+probe_small_span_over: PASS budget=mapped=2129920 alloc(1000)=NULL budget_failures=2->3
+probe_reuse_at_cap: PASS budget=mapped=2146304 reuse alloc(64)=nonnull budget_failures=3->3
+probe_usable_after: PASS contents_intact=1 calloc_zeroed=1 realloc_grow=ok metadata_check=0 usable_size(a1)=1048576
+workload=arena-fill-to-cap backend=mimiralloc measured_ops=208 window_ns=976482 combined_ops_per_sec=213009.6 alloc_max_ns=59111 free_max_ns=1166
+fill_refusals=0 cheese_refill_nulls=0 probes_failed=0 invariant_broken=0
+csv: /tmp/ma8_arena_recorded/20261219T051502Z__purpleviking1__arena-fill-to-cap__mimiralloc-6e327086__rep0.csv
+summary: /tmp/ma8_arena_recorded/20261219T051502Z__purpleviking1__arena-fill-to-cap__mimiralloc-6e327086__rep0.summary.csv
+exit=0
+--- system leg smoke: probes SKIPPED (no budget surface), 208 ops, exit 0 (run 20261219T051458Z, /tmp/ma8_arena_smoke_sys)
+raw smoke files: /tmp/ma8_arena_smoke/20261219T051449Z__purpleviking1__arena-fill-to-cap__mimiralloc-6e327086__rep0.{csv,summary.csv}

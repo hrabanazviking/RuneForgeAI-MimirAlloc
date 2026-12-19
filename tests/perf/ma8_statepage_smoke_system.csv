@@ -1,0 +1,35 @@
+# format: mimiralloc-ma8-raw v1
+# hostname: purpleviking1
+# page_size_bytes: 16384
+# machine_class: pi
+# allocator_name: glibc (CLI-selected in standalone smoke driver; mimir leg linked from LIBOBJS)
+# allocator_commit: 6e327086500ea8aa1cd0850d82373f3cd6ffab7b
+# workload: statepage-cycling
+# workload_params: target_sessions=4;warmup_ops=20;measured_ops_target=200;seed=1;size_profile=sp-dist-v1;blocks_profile=sp-blocks-v1;lifetime_short_ops=2000;lifetime_long_ops=20000;long_fraction=0.20;pin_fraction=0.10;grow_prob=0.10;free_order=reverse;variant=steady;frag_sample_ops=50;touch_mode=none;op_types=alloc,free;warmup_rule=statepage-v1;frag_cadence=statepage-100
+# rng_algorithm: xoshiro256**
+# rng_seed: 1
+# threads: 1
+# inuse_semantics: rounded
+# stats_sync: single-threaded
+# latency_storage: array
+# harness_alloc: prealloc-system (smoke driver)
+# notes: SINGLE-RUN SMOKE ONLY (W8 slice proof, not a campaign run); FRAG_UNSUPPORTED (no largest_free_block)
+# END HEADER
+row_type,seq,phase,op_type,timestamp_ns,latency_ns,size_bytes,ptr_class,live_blocks,live_bytes,inuse_requested_bytes,inuse_rounded_bytes,total_free_bytes,largest_free_block_bytes,rss_bytes,frag_ext,rss_gap_bytes,session_id,block_seq_in_session,size_label,phase_name,is_long_lived,is_burst,forced_departure,live_sessions
+sample,7,warmup,,66605696751688,,,,7,22020096,22020096,0,0,,1835008,,1835008,,,,warmup,0,0,,4
+sample,28,measured,,66605696810003,,,,8,23592960,23592960,0,0,,1916928,,1916928,,,,measured,0,0,,4
+sample,78,measured,,66605696924114,,,,9,22544384,22544384,0,0,,2080768,,2080768,,,,measured,0,0,,4
+sample,128,measured,,66605697002003,,,,13,30408704,30408704,0,0,,2293760,,2293760,,,,measured,0,0,,4
+sample,178,measured,,66605697075818,,,,9,19398656,19398656,0,0,,2342912,,2342912,,,,measured,0,0,,4
+sample,228,measured,,66605697089355,,,,9,16252928,16252928,0,0,,2342912,,2342912,,,,measured,0,0,,3
+sample,228,measured,,66605697093318,,,,10,18350080,18350080,0,0,,2342912,,2342912,,,,measured,0,0,,4
+sample,238,teardown,,66605697122503,,,,0,0,0,0,0,,2179072,,2179072,,,,teardown,0,0,,0
+# TRAILER
+# run_status: complete
+# measured_ops: 200
+# warmup_ops_done: 28
+# sessions_arrived: 52
+# sessions_departed: 52
+# forced_departures: 48
+# alloc_failures: 0
+# abort_reason: 

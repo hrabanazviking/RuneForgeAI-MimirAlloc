@@ -2832,3 +2832,64 @@ test-ma4-contract:
 	./tests/contract/run_ma4.sh
 
 .PHONY: test-ma4-contract
+# MA8 (churn harness, slice MA8-S3): one binary, CLI backend select.
+# Bench TUs at -O2; allocator objects keep shipped CFLAGS via $(LIBOBJS).
+# Standalone, NOT in `make test`.
+MA8OBJS = $(BUILD)/bench_ma8.o $(BUILD)/bench_ma8_hist.o $(BUILD)/bench_ma8_stats.o $(BUILD)/bench_ma8_wl_statepage.o $(BUILD)/bench_ma8_wl_kvspill.o
+$(BUILD)/bench_ma8.o: tests/perf/bench_ma8.c tests/perf/bench_ma8_core.h tests/perf/bench_ma8_hist.h tests/perf/bench_ma8_stats.h | $(BUILD)
+	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8.c -o $@
+$(BUILD)/bench_ma8_hist.o: tests/perf/bench_ma8_hist.c tests/perf/bench_ma8_hist.h | $(BUILD)
+	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8_hist.c -o $@
+$(BUILD)/bench_ma8_stats.o: tests/perf/bench_ma8_stats.c tests/perf/bench_ma8_stats.h tests/core/mimir_stats_j002.h src/core/mimir_core.h | $(BUILD)
+	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8_stats.c -o $@
+$(BUILD)/bench_ma8_wl_statepage.o: tests/perf/bench_ma8_wl_statepage.c tests/perf/bench_ma8_wl_statepage.h tests/perf/bench_ma8_core.h | $(BUILD)
+	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8_wl_statepage.c -o $@
+$(BUILD)/bench_ma8_wl_kvspill.o: tests/perf/bench_ma8_wl_kvspill.c tests/perf/bench_ma8_core.h | $(BUILD)
+	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8_wl_kvspill.c -o $@
+$(BUILD)/bench_ma8: $(LIBOBJS) $(MA8OBJS)
+	$(CC) $(CFLAGS) $(LIBOBJS) $(MA8OBJS) -o $@ -lm
+bench-ma8: $(BUILD)/bench_ma8
+	./tests/perf/run_bench_ma8.sh
+.PHONY: bench-ma8
+test-ma8: $(BUILD)/bench_ma8
+	./tests/perf/run_bench_ma8.sh --smoke
+.PHONY: test-ma8
+# ------------------------------------------------------------------
+# MA8-W10 (crew MA8, slice MA8-S3): arena-pattern fill-to-cap
+# workload + Z-079 budget cap probes (tests/perf/bench_ma8_wl_arena.c;
+# slice doc tests/perf/bench_ma8_wl_arena.md). One binary, CLI backend
+# select (W7 S1.2: mimir symbols are namespaced, no interposition, so
+# both legs live in one process). Bench TU at -O2 (K-002 precedent);
+# allocator objects keep shipped CFLAGS via $(LIBOBJS) -- the stats
+# and budget surfaces are internal-only and reachable only through
+# the objects. Standalone, NOT in `make test`.
+# ------------------------------------------------------------------
+$(BUILD)/bench_ma8_wl_arena.o: tests/perf/bench_ma8_wl_arena.c tests/core/mimir_stats_j002.h tests/core/mimir_budget_z079.h include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8_wl_arena.c -o $@
+
+$(BUILD)/bench_ma8_wl_arena: $(LIBOBJS) $(BUILD)/bench_ma8_wl_arena.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/bench_ma8_wl_arena.o -o $@
+
+bench-ma8-arena: $(BUILD)/bench_ma8_wl_arena
+	./$(BUILD)/bench_ma8_wl_arena --out-dir /tmp/ma8_arena_out --allocator-commit $(shell git rev-parse HEAD) --benchmark-commit $(shell git rev-parse HEAD)
+.PHONY: bench-ma8-arena
+
+test-ma8-arena: $(BUILD)/bench_ma8_wl_arena
+	./$(BUILD)/bench_ma8_wl_arena --smoke --out-dir /tmp/ma8_arena_smoke --allocator-commit $(shell git rev-parse HEAD) --benchmark-commit $(shell git rev-parse HEAD)
+.PHONY: test-ma8-arena
+# MA7-S1: Mojo bindings module consumer proof - the program
+# under bindings/mojo/ (test_bindings.mojo) imports the shipped
+# bindings module bindings/mojo/mimir_alloc.mojo and exercises
+# the four exported mimir_* symbols THROUGH THE MODULE, with
+# build/libmimiralloc.so placed on its link line through mojo
+# build -Xlinker flags (F-003 recipe shape). Standalone via
+# `make test-bindings`; NOT part of `make test`, whose
+# composition is unchanged. Uses $(MOJO) as defined above.
+# See bindings/mojo/recorded_run_s1.txt.
+$(BUILD)/test_bindings: bindings/mojo/test_bindings.mojo bindings/mojo/mimir_alloc.mojo $(BUILD)/libmimiralloc.so | $(BUILD)
+	$(MOJO) build -o $@ bindings/mojo/test_bindings.mojo -I bindings/mojo -Xlinker -L$(BUILD) -Xlinker -lmimiralloc -Xlinker -rpath -Xlinker '$$ORIGIN'
+
+test-bindings: $(BUILD)/test_bindings
+	./$(BUILD)/test_bindings
+
+.PHONY: test-bindings

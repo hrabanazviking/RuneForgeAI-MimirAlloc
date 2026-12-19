@@ -1,0 +1,18 @@
+MA8-S3 W8 - Workload A: State-Page Cycling - recorded smoke run
+Machine: purpleviking1 (Mimir, homelink-c2ba12), Raspberry Pi 5, aarch64, page_size_bytes=16384
+Base commit (worktree, from origin/main per coordinator correction): 6e327086500ea8aa1cd0850d82373f3cd6ffab7b
+Branch: yrsa/ma8-w8-statepage  Worktree: /home/pi/ma8-work/w8
+Inputs read: MA8_W1_REPO_API_MAP.md, MA8_W3_METHODOLOGY.md, MA8_W4_SPEC_STATEPAGE.md, MA8_W7_HARNESS_DESIGN.md
+Harness status: bench_ma8_core.h / bench_ma8 binary (W11, re-mustered as W11-R) NOT present in tree at implementation time.
+  Workload therefore implemented against W4 S10.1 adapter + W7 S8 descriptor semantics via its own host-callback
+  header (bench_ma8_wl_statepage.h); a standalone smoke TU provides the host side until the harness lands.
+  Re-verified on origin/main: struct mimir_stats fields used (live_span_bytes, live_mapping_bytes,
+  bytes_mapped, bytes_cached) unchanged in order; header now 454 lines, still exactly 4 public functions.
+Build (serialized): flock ~/mimiralloc-forge/.ma8-bench.lock ./tests/perf/build_ma8_statepage_smoke.sh
+  Pre-build check: loadavg 1-min 2.69 (<3), MemAvailable 12252816 kB (>2 GB). Result: built clean (-Wall -Wextra -Werror).
+Smoke runs (SMOKE ONLY, not campaign runs; W14 owns campaign runs):
+  mimiralloc steady: statepage-smoke backend=mimiralloc rc=0 ops=238 measured_ops=200 allocs=119 frees=119 alloc_p50=129 alloc_p99=4148 alloc_max=7389 free_p50=167 free_p99=6648 free_max=15037 arrived=52 departed=52 forced=48 growth=6 shrink=0 peak_live_bytes=45875200 failures=0
+  system steady (same seed/params): rc=0 ops=238 allocs=119 frees=119 arrived=52 departed=52 peak_live_bytes=45875200 failures=0 (identical op sequence / live-set across backends)
+  mimiralloc burst variant (--variant 1 --measured-ops 300): rc=0 ops=344 arrived=75 departed=75 failures=0
+Raw smoke CSVs (header + sample rows, 25/25 fields verified with awk): tests/perf/ma8_statepage_smoke_{mimir,system,mimir_burst}.csv in this slice; originals at /tmp/ma8-w8-smoke/ on Mimir.
+These are SINGLE-RUN smoke numbers proving the binary runs and emits the W3 header+CSV shape. They back NO performance claim.
