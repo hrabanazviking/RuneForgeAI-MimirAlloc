@@ -324,10 +324,14 @@ int main(void)
                "rss=%ld kB\n",
                spans_while_idle, live_small(), rss_while_idle);
         snprintf(label, sizeof(label),
-                 "P3 idle threads add no retention: live_spans "
-                 "== bound state %lu (observed %lu)",
-                 spans_bound_state, spans_while_idle);
-        check(spans_while_idle == spans_bound_state &&
+                 "P3 idle retention within TLS bound: bound "
+                 "state %lu <= live_spans <= bound + %d idle "
+                 "holder threads (observed %lu)",
+                 spans_bound_state, IDLE_THREADS,
+                 spans_while_idle);
+        check(spans_while_idle >= spans_bound_state &&
+              spans_while_idle <=
+                  spans_bound_state + IDLE_THREADS &&
               live_small() == 0, label);
 
         pthread_mutex_lock(&idle_mu);
@@ -340,9 +344,9 @@ int main(void)
         spans_after_join = live_spans();
         printf("P3 after join: live_spans=%lu\n",
                spans_after_join);
-        check(spans_after_join == spans_while_idle,
-              "P3 thread exit reclaims nothing further "
-              "(reclaim already happened at free time, RP-3)");
+        check(spans_after_join == spans_bound_state,
+              "P3 thread-exit drain resolves retention "
+              "exactly to the bound state (Z-028 S6, RP-4)");
     }
 
     /* ---------- P4: final accounting ---------- */
