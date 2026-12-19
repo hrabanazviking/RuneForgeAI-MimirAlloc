@@ -844,9 +844,12 @@ size_t mimir_arena_current(void);
  * can never be destroyed. Budget quantity is per-arena
  * mapped bytes (live mappings + live spans + retained-
  * cached spans / pooled mappings attributable to the
- * arena); budget 0 = unset/unlimited. This slice is
- * registry + accounting ONLY: no per-arena admission
- * enforcement (W12) and no shed policy (W14).
+ * arena); budget 0 = unset/unlimited. W11 shipped the
+ * registry + accounting; MA5-W12 generalised the Z-079
+ * gate (budget_admit_locked) to judge the caller's arena
+ * (admission enforcement, own-arena shed-then-rejudge,
+ * refused_budget(a) counted exactly once post-unlock);
+ * the caller-driven bounded shed surface is W14's.
  * - mimir_core_arena_create(budget): register a new arena,
  *   returns its id (> 0), or -1 on lock failure / registry
  *   full (16 arenas, ids 0..15).

@@ -1368,6 +1368,25 @@ test-ma5-arena: $(BUILD)/test_ma5_arena
 
 .PHONY: test-ma5-arena
 
+# MA5-W12: per-arena admission enforcement against the
+# test-only header tests/core/mimir_arena_ma5.h: a
+# non-default arena is driven into its cap (equality
+# admitted, shed-then-rejudge rescue, honest refusal with
+# refused_budget +1 exactly and mapped frozen, own-arena
+# pool leg, neighbour arena never shed). Standalone via
+# `make test-ma5-admission`; NOT part of `make test`,
+# whose composition is unchanged.
+$(BUILD)/test_ma5_admission.o: tests/core/test_ma5_admission.c include/mimir_alloc.h tests/core/mimir_arena_ma5.h tests/core/mimir_budget_z079.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/core/test_ma5_admission.c -o $@
+
+$(BUILD)/test_ma5_admission: $(LIBOBJS) $(BUILD)/test_ma5_admission.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_ma5_admission.o -o $@
+
+test-ma5-admission: $(BUILD)/test_ma5_admission
+	./$(BUILD)/test_ma5_admission
+
+.PHONY: test-ma5-admission
+
 # J-003: Phase 10 statistics BALANCE PROOF -- the test
 # under tests/core/ (test_j003.c) proves the J-001
 # contract identities R1-R12 (docs/
