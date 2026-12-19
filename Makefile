@@ -2669,3 +2669,20 @@ test-z115:
 	./tests/perf/run_z115.sh tests/perf/raw_z115.txt 5
 
 .PHONY: test-z115
+
+# MA7-S1: Mojo bindings module consumer proof - the program
+# under bindings/mojo/ (test_bindings.mojo) imports the shipped
+# bindings module bindings/mojo/mimir_alloc.mojo and exercises
+# the four exported mimir_* symbols THROUGH THE MODULE, with
+# build/libmimiralloc.so placed on its link line through mojo
+# build -Xlinker flags (F-003 recipe shape). Standalone via
+# `make test-bindings`; NOT part of `make test`, whose
+# composition is unchanged. Uses $(MOJO) as defined above.
+# See bindings/mojo/recorded_run_s1.txt.
+$(BUILD)/test_bindings: bindings/mojo/test_bindings.mojo bindings/mojo/mimir_alloc.mojo $(BUILD)/libmimiralloc.so | $(BUILD)
+	$(MOJO) build -o $@ bindings/mojo/test_bindings.mojo -I bindings/mojo -Xlinker -L$(BUILD) -Xlinker -lmimiralloc -Xlinker -rpath -Xlinker '$$ORIGIN'
+
+test-bindings: $(BUILD)/test_bindings
+	./$(BUILD)/test_bindings
+
+.PHONY: test-bindings
