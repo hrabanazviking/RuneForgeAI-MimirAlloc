@@ -1,0 +1,13 @@
+MA5-W16R adversarial battery: page=16384 block=200000 mapping_len=229376
+LEG A (GLOBAL-Z079): 8 threads x 25 large allocs against a budget admitting exactly 4
+  A observed: succ=4 nulls=196 reader_reads=34523 reader_viol=0
+LEG B (GLOBAL-Z079): saturating projection vs arithmetic rejection
+LEG C (GLOBAL-Z079): budget lowered below mapped (W7 E1)
+LEG E (ARENA-MA5): arena 0 IS the global budget (W11 identity)
+LEG D (ARENA-MA5): two arenas hammered concurrently, destroy-under-load, snapshot torn-read hunt
+  D observed: destroy attempts=51301 wrongful=0
+  D observed: succA=120 succB=120 reader_reads=55148 reader_viol=0
+PENDING: D4 ARENA-MA5 admission: per-arena budget not enforced in W11's accounting-only tree (alloc admitted over a lowered budget); leg lights up when W12R admission lands
+PENDING: ARENA-MA5 shed: W11 header declares no per-arena shed entry point; leg awaits W14R shed surface (00:08 arbitration: no overshoot, spans-only)
+checks=65 failures=0 pending=2
+RESULT: PASS
