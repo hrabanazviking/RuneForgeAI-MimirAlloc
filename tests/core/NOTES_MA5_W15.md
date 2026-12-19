@@ -63,3 +63,38 @@ different names, adapt ONLY the header + call sites.
   make -j1 build/mimir_alloc.o build/mimir_core.o build/mimir_platform.o
   cc -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -Itests/core -O2 -c tests/core/test_ma5_consumer.c -o /tmp/ma5w15.o
   cc build/mimir_alloc.o build/mimir_core.o build/mimir_platform.o /tmp/ma5w15.o -pthread -o /tmp/test_ma5_consumer && /tmp/test_ma5_consumer
+
+## INTEGRATION ADDENDUM (MA10-R4, Wave 2 C5, 2026-12-19)
+The caveat to the merger above proved exact: W11-W14 landed
+with different names. The landed surface is the
+mimir_core_arena_* family declared in src/core/mimir_core.h
+(create/configure/destroy/snapshot/alloc +
+set_thresholds/pressure_poll + mimir_core_shed_retained
+with a request struct), reached through the landed thin
+tests/core/mimir_arena_ma5.h (the W11 form, a pure include
+of the core header). At integration: (1) the add/add header
+conflict was resolved to the LANDED thin header -- the
+proposed header above is superseded and its
+snapshot/pressure/shed struct shapes were NOT adopted;
+(2) the arena leg of test_ma5_consumer.c was adapted to
+the landed surface and its expectations restated as the
+landed contract invariants (the as-written leg scenario
+numbers -- 64-page budget of 4-page large blocks shed
+while live -- do not describe the landed spans-only shed
+semantics); (3) a make test-ma5-consumer target was added
+to the Makefile. The GLOBAL-Z079 leg is byte-identical.
+Result on Mimir at the C5 merge: MA5 consumer checks=2037
+failures=0 PASS -- arena leg: fresh arena at a 32-page
+budget, 992 span-served blocks admitted to mapped ==
+budget exactly, refusal counted exactly once per refused
+alloc and moving no bytes, pressure 0 bp empty / 5000 bp
+band 1 at half / 10000 bp band 2 at cap, post-free
+retained 32768 B, bounded shed of 32768 B returned
+NEED_MET, shed-all CACHE_EXHAUSTED, teardown
+live/cached/mapped all 0, destroy ok. Verbatim output
+appended to recorded_run_ma5_w15.txt. One behavioural
+note for consumers: freeing all blocks released most
+spans at free time (per-class retention bound); only
+32768 B stayed retained-cached for the shed legs -- the
+shed surface itself behaved exactly per its contract on
+what was retained.

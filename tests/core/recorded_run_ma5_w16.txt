@@ -11,3 +11,10 @@ PENDING: D4 ARENA-MA5 admission: per-arena budget not enforced in W11's accounti
 PENDING: ARENA-MA5 shed: W11 header declares no per-arena shed entry point; leg awaits W14R shed surface (00:08 arbitration: no overshoot, spans-only)
 checks=65 failures=0 pending=2
 RESULT: PASS
+
+=== WAVE 2 C6 INTEGRATION RUN (MA10-R4, Mimir, 2026-12-19) ===
+Tree: Wave 2 C1-C5 merged + W16R adversarial. Command: make test-ma5-adversarial. Summary lines:
+checks=74 failures=0 pending=0
+RESULT: PASS
+D4 admission leg LIVE (W12R landed): asserted in full. D5 shed leg written at integration against mimir_core_shed_retained (was a hard-coded PENDING in W16R tree): 8 checks, all pass. pending=0.
+Gate at the C6 merge: run_gate GREEN 4988/0/77, nm -D = 13; all six MA5 targets pass.

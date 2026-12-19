@@ -1438,6 +1438,24 @@ test-ma5-shed: $(BUILD)/test_ma5_shed
 	./$(BUILD)/test_ma5_shed
 
 .PHONY: test-ma5-shed
+
+# MA5-W15 (integrated at Wave 2 C5, MA10): consumer harness
+# -- a governor driving the landed MA5 surface end-to-end
+# (tests/core/test_ma5_consumer.c): GLOBAL-Z079 leg against
+# the shipped global gate; ARENA-MA5 leg against one arena
+# via mimir_core_arena_* (configure/drive/refuse/pressure/
+# shed/re-admit/teardown). Standalone via
+# `make test-ma5-consumer`; NOT part of `make test`.
+$(BUILD)/test_ma5_consumer.o: tests/core/test_ma5_consumer.c include/mimir_alloc.h tests/core/mimir_arena_ma5.h tests/core/mimir_stats_j002.h tests/core/mimir_budget_z079.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/core/test_ma5_consumer.c -o $@
+
+$(BUILD)/test_ma5_consumer: $(LIBOBJS) $(BUILD)/test_ma5_consumer.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_ma5_consumer.o -o $@
+
+test-ma5-consumer: $(BUILD)/test_ma5_consumer
+	./$(BUILD)/test_ma5_consumer
+
+.PHONY: test-ma5-consumer
 # MA5-W16R: adversarial + concurrency proof for the MA5
 # budget hooks (tests/core/test_ma5_adversarial.c):
 # GLOBAL-Z079 hammer / saturation / lowered-budget legs

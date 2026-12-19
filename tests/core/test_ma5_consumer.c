@@ -2,14 +2,28 @@
  * (Ugla's seat) driving MimirAlloc budgets, recorded-run
  * style: one printed line per step with observed numbers,
  * every expectation ASSERTED, exit non-zero on any failure.
- * Leg GLOBAL-Z079 runs TODAY against the shipped Z-079
- * global budget (origin/main): mimir_budget_set/get_mapped_
- * bytes + mimir_core_mapped_bytes + Q-REFUSED-BUDGET.
+ * Leg GLOBAL-Z079 runs against the shipped Z-079 global
+ * budget (origin/main): mimir_budget_set/get_mapped_bytes +
+ * mimir_core_mapped_bytes + Q-REFUSED-BUDGET.
  * Leg ARENA-MA5 is the same scenario against ONE arena via
- * the MA5 surface declared in mimir_arena_ma5.h; it compiles
- * only with -DMIMIR_MA5_ARENA_AVAILABLE once a W11-W14
- * branch provides the symbols (today: link error, recorded
- * in NOTES_MA5_W15.md). NO allocator function is stubbed.
+ * the MA5 surface. INTEGRATION NOTE (MA10, Wave 2 C5,
+ * 2026-12-19): W15 wrote this leg against a PROPOSED
+ * mimir_arena_* surface (its own tests/core/mimir_arena_ma5.h)
+ * that never landed; the leg never linked or ran anywhere
+ * (see NOTES_MA5_W15.md). The surface that DID land in
+ * C1-C4 is the mimir_core_arena_* family declared in
+ * src/core/mimir_core.h (reached through the landed thin
+ * tests/core/mimir_arena_ma5.h). At integration the leg was
+ * adapted to that landed surface, and its expectations were
+ * set to the contract invariants of the landed surface
+ * (mapped never crosses budget; refusal counted exactly
+ * once and moves no bytes; pressure = floor(mapped*10000/
+ * budget) with caller-registered bands; bounded shed
+ * releases <= max_bytes in whole spans and reports
+ * actuals; teardown returns the arena to zero). The
+ * scenario shape is W15's: configure -> drive to cap ->
+ * refusal -> pressure -> free -> shed -> re-admit ->
+ * teardown. NO allocator function is stubbed.
  * Page size is read at runtime (sysconf), never hardcoded.
  * Build (objects route, like make test-z079):
  *   cc -std=c11 -Wall -Wextra -Werror -pthread -Iinclude -Isrc -Itests/core -O2 -c tests/core/test_ma5_consumer.c
@@ -78,61 +92,91 @@ static int leg_global(void){
     CHECK(mend==m0,"global: teardown mapped back to baseline");
     return failures;
 }
-/* ---------------- ARENA-MA5 leg ---------------- */
-#ifdef MIMIR_MA5_ARENA_AVAILABLE
+/* ---------------- ARENA-MA5 leg (landed surface) ---------------- */
 static int leg_arena(void){
-    const size_t arena=0; size_t page=page_size(); size_t req=4*page;
-    struct mimir_arena_snapshot sn; struct mimir_arena_pressure pr;
-    /* 1. configure 64 pages */
-    CHECK(mimir_arena_configure(arena,64*page)==0,"arena: configure");
-    CHECK(mimir_arena_snapshot(arena,&sn)==0,"arena: snapshot");
-    printf("ARENA-MA5 step1 configure: budget=%llu mapped=%llu\n",(unsigned long long)sn.budget_bytes,(unsigned long long)sn.mapped_bytes);
-    CHECK(sn.budget_bytes==64*page,"arena: budget is 64 pages");
-    CHECK(mimir_arena_pressure_poll(arena,5000,9000,&pr)==0,"arena: poll empty");
-    printf("ARENA-MA5 step5a pressure empty: used_bp=%u band=%d\n",pr.used_basis_points,pr.band);
+    size_t page=page_size(); CHECK(page>0,"arena: runtime page size");
+    size_t req=512; /* span-served class: spans are the unit of growth */
+    const uint64_t budget=32*(uint64_t)page;
+    /* 1. create + configure 32 pages */
+    int id=mimir_core_arena_create(budget);
+    CHECK(id>0,"arena: create");
+    if(id<=0) return failures;
+    struct mimir_arena_stats sn; struct mimir_arena_pressure pr;
+    CHECK(mimir_core_arena_snapshot((uint32_t)id,&sn)==0,"arena: snapshot");
+    printf("ARENA-MA5 step1 configure: budget=%llu mapped=%llu\n",(unsigned long long)sn.budget_mapped_bytes,(unsigned long long)sn.mapped_bytes);
+    CHECK(sn.budget_mapped_bytes==budget,"arena: budget is 32 pages");
+    CHECK(sn.mapped_bytes==0,"arena: fresh arena mapped 0");
+    /* caller thresholds: 5000 bp -> band 1 (WATCH), 9000 bp -> band 2 (SHED) */
+    uint64_t tbp[2]={5000,9000}; uint64_t tband[2]={1,2};
+    CHECK(mimir_core_arena_set_thresholds((uint32_t)id,tbp,tband,2)==0,"arena: set thresholds");
+    CHECK(mimir_core_arena_pressure_poll((uint32_t)id,&pr)==0,"arena: poll empty");
+    printf("ARENA-MA5 step5a pressure empty: used_bp=%llu band=%llu\n",(unsigned long long)pr.used_basis_points,(unsigned long long)pr.band);
     CHECK(pr.used_basis_points==0,"arena: empty pressure 0 bp");
-    size_t base=(size_t)sn.mapped_bytes;
-    /* 2+3. governor loop into the cap */
-    void *blk[64]; int n=0; size_t per=0; int half_done=0;
-    for(int i=0;i<64;i++){ CHECK(mimir_arena_snapshot(arena,&sn)==0,"arena: poll");
-        size_t head=sn.budget_bytes>sn.mapped_bytes?sn.budget_bytes-(size_t)sn.mapped_bytes:0;
-        void *p=mimir_arena_alloc(arena,req);
-        printf("ARENA-MA5 step2 governor i=%d mapped=%llu headroom=%zu alloc=%s\n",i,(unsigned long long)sn.mapped_bytes,head,p?"ok":"NULL");
-        if(!p) break; blk[n++]=p;
-        if(n==1){ struct mimir_arena_snapshot s1; mimir_arena_snapshot(arena,&s1); per=(size_t)s1.mapped_bytes-base; }
-        if(!half_done){ struct mimir_arena_snapshot sh; if(mimir_arena_snapshot(arena,&sh)==0 && sh.mapped_bytes>=base+32*page){ half_done=1; mimir_arena_pressure_poll(arena,5000,9000,&pr); printf("ARENA-MA5 step5b pressure half: mapped=%llu used_bp=%u band=%d\n",(unsigned long long)sh.mapped_bytes,pr.used_basis_points,pr.band); CHECK(pr.used_basis_points>=4000 && pr.used_basis_points<=6000,"arena: half pressure near 5000 bp"); } } }
-    CHECK(mimir_arena_snapshot(arena,&sn)==0,"arena: snapshot cap");
+    CHECK(pr.band==0,"arena: empty pressure band 0");
+    /* 2+3. governor loop into the cap (span-served blocks) */
+    static void *blk[8192]; int n=0; int half_done=0; uint64_t prev_mapped=0;
+    for(int i=0;i<8192;i++){
+        void *p=mimir_core_arena_alloc((uint32_t)id,req);
+        if(!p) break;
+        blk[n++]=p;
+        CHECK(mimir_core_arena_snapshot((uint32_t)id,&sn)==0,"arena: poll");
+        CHECK(sn.mapped_bytes<=budget,"arena: mapped never crosses budget");
+        if(sn.mapped_bytes!=prev_mapped){
+            printf("ARENA-MA5 step2 governor n=%d mapped=%llu alloc=ok\n",n,(unsigned long long)sn.mapped_bytes);
+            prev_mapped=sn.mapped_bytes; }
+        if(!half_done && sn.mapped_bytes>=budget/2){ half_done=1;
+            CHECK(mimir_core_arena_pressure_poll((uint32_t)id,&pr)==0,"arena: poll half");
+            printf("ARENA-MA5 step5b pressure half: mapped=%llu used_bp=%llu band=%llu\n",(unsigned long long)sn.mapped_bytes,(unsigned long long)pr.used_basis_points,(unsigned long long)pr.band);
+            CHECK(pr.used_basis_points>=4000 && pr.used_basis_points<=6000,"arena: half pressure near 5000 bp");
+            CHECK(pr.band>=1,"arena: half pressure at/above warn band"); } }
+    CHECK(n>=64,"arena: many blocks admitted");
+    CHECK(half_done,"arena: half point reached");
+    CHECK(mimir_core_arena_snapshot((uint32_t)id,&sn)==0,"arena: snapshot cap");
     uint64_t mapped_cap=sn.mapped_bytes, refused_cap=sn.refused_budget;
-    printf("ARENA-MA5 step3 cap: admitted=%d per_block=%zu mapped=%llu refused_budget=%llu\n",n,per,(unsigned long long)mapped_cap,(unsigned long long)refused_cap);
+    printf("ARENA-MA5 step3 cap: admitted=%d mapped=%llu refused_budget=%llu\n",n,(unsigned long long)mapped_cap,(unsigned long long)refused_cap);
     CHECK(refused_cap>=1,"arena: refusal counted");
-    CHECK(mapped_cap<=64*page+base,"arena: mapped never crosses budget");
-    void *extra=mimir_arena_alloc(arena,req);
+    CHECK(mapped_cap<=budget,"arena: mapped at cap within budget");
+    CHECK(mapped_cap>budget-(uint64_t)page,"arena: cap within one span of budget");
+    void *extra=mimir_core_arena_alloc((uint32_t)id,req);
     CHECK(extra==NULL,"arena: over-cap alloc NULL");
-    CHECK(mimir_arena_snapshot(arena,&sn)==0 && sn.mapped_bytes==mapped_cap,"arena: refusal moved no mapped bytes");
-    /* 5. pressure at cap, and half reconstructed after shed below */
-    CHECK(mimir_arena_pressure_poll(arena,5000,9000,&pr)==0,"arena: poll cap");
-    printf("ARENA-MA5 step5c pressure cap: used_bp=%u band=%d\n",pr.used_basis_points,pr.band);
+    CHECK(mimir_core_arena_snapshot((uint32_t)id,&sn)==0 && sn.mapped_bytes==mapped_cap,"arena: refusal moved no mapped bytes");
+    CHECK(sn.refused_budget==refused_cap+1,"arena: refusal counted exactly once");
+    /* 5. pressure at cap */
+    CHECK(mimir_core_arena_pressure_poll((uint32_t)id,&pr)==0,"arena: poll cap");
+    printf("ARENA-MA5 step5c pressure cap: used_bp=%llu band=%llu\n",(unsigned long long)pr.used_basis_points,(unsigned long long)pr.band);
+    CHECK(pr.used_basis_points==mapped_cap*10000/budget,"arena: cap pressure is floor(mapped*10000/budget)");
     CHECK(pr.used_basis_points>=9000,"arena: cap pressure in shed band");
-    /* 4. bounded shed of exactly 2 blocks, then allocate again */
-    size_t target=2*per; struct mimir_arena_shed_result sr;
-    CHECK(mimir_arena_shed(arena,target,&sr)==0,"arena: shed call");
-    printf("ARENA-MA5 step4 shed: target=%zu spans=%llu bytes=%llu stop_reason=%d\n",target,(unsigned long long)sr.spans_released,(unsigned long long)sr.bytes_released,sr.stop_reason);
-    CHECK(sr.bytes_released==target,"arena: shed released exactly 2 blocks");
-    CHECK(sr.stop_reason==MIMIR_ARENA_SHED_NEED_MET,"arena: shed stop_reason NEED_MET");
-    void *again=mimir_arena_alloc(arena,req); CHECK(again!=NULL,"arena: alloc after shed succeeds");
-    if(again) blk[n++]=again;
+    CHECK(pr.band>=2,"arena: cap band at/above shed band");
+    /* 4. free everything -> retained empty spans; bounded shed of 2 pages, then all */
+    for(int i=0;i<n;i++) mimir_core_free(blk[i]);
+    n=0;
+    CHECK(mimir_core_arena_snapshot((uint32_t)id,&sn)==0,"arena: snapshot post-free");
+    uint64_t cached_post_free=sn.cached_bytes;
+    printf("ARENA-MA5 step4 pre-shed: mapped=%llu cached=%llu live=%llu\n",(unsigned long long)sn.mapped_bytes,(unsigned long long)cached_post_free,(unsigned long long)sn.live_bytes);
+    CHECK(sn.live_bytes==0,"arena: post-free live 0");
+    CHECK(cached_post_free>=2*(uint64_t)page,"arena: at least 2 pages retained post-free");
+    struct mimir_shed_request rq; struct mimir_shed_result sr;
+    memset(&rq,0,sizeof rq); rq.arena=(uint32_t)id; rq.max_bytes=2*page; rq.flags=0;
+    CHECK(mimir_core_shed_retained(&rq,&sr)==0,"arena: shed call");
+    printf("ARENA-MA5 step4 shed: target=%zu spans=%zu bytes=%zu stop_reason=%d\n",2*page,sr.spans_released,sr.bytes_released,sr.stop_reason);
+    CHECK(sr.bytes_released==2*page,"arena: shed released exactly 2 pages");
+    CHECK(sr.stop_reason==MIMIR_SHED_NEED_MET,"arena: shed stop_reason NEED_MET");
+    void *again=mimir_core_arena_alloc((uint32_t)id,req); CHECK(again!=NULL,"arena: alloc after shed succeeds");
     printf("ARENA-MA5 step4b realloc-after-shed: %s\n",again?"ok":"NULL");
+    if(again){ mimir_core_free(again); }
+    struct mimir_shed_request rq2; struct mimir_shed_result sr2;
+    memset(&rq2,0,sizeof rq2); rq2.arena=(uint32_t)id; rq2.max_bytes=(size_t)-1;
+    CHECK(mimir_core_shed_retained(&rq2,&sr2)==0,"arena: shed-all call");
+    printf("ARENA-MA5 step4c shed-all: spans=%zu bytes=%zu stop_reason=%d\n",sr2.spans_released,sr2.bytes_released,sr2.stop_reason);
     /* 6. teardown */
-    for(int i=0;i<n;i++) mimir_arena_free(arena,blk[i]);
-    struct mimir_arena_shed_result sr2; (void)mimir_arena_shed(arena,(size_t)-1,&sr2);
-    CHECK(mimir_arena_snapshot(arena,&sn)==0,"arena: snapshot teardown");
-    printf("ARENA-MA5 step6 teardown: live=%llu cached=%llu mapped=%llu shed_rest_bytes=%llu\n",(unsigned long long)sn.live_bytes,(unsigned long long)sn.cached_bytes,(unsigned long long)sn.mapped_bytes,(unsigned long long)sr2.bytes_released);
-    CHECK(sn.live_bytes==0,"arena: teardown live 0"); CHECK(sn.cached_bytes==0,"arena: teardown cached 0");
+    CHECK(mimir_core_arena_snapshot((uint32_t)id,&sn)==0,"arena: snapshot teardown");
+    printf("ARENA-MA5 step6 teardown: live=%llu cached=%llu mapped=%llu\n",(unsigned long long)sn.live_bytes,(unsigned long long)sn.cached_bytes,(unsigned long long)sn.mapped_bytes);
+    CHECK(sn.live_bytes==0,"arena: teardown live 0");
+    CHECK(sn.cached_bytes==0,"arena: teardown cached 0");
+    CHECK(sn.mapped_bytes==0,"arena: teardown mapped 0");
+    CHECK(mimir_core_arena_destroy((uint32_t)id)==0,"arena: destroy empty");
     return failures;
 }
-#else
-static int leg_arena(void){ printf("ARENA-MA5: NOT RUN - per-arena surface missing on origin/main and all fetchable W11-W14 branches (see NOTES_MA5_W15.md for the link error). No stub substituted.\n"); return failures; }
-#endif
 int main(void){ setvbuf(stdout,NULL,_IOLBF,0); int f0=leg_global(); int f1=leg_arena(); (void)f0;(void)f1;
     printf("MA5 consumer: checks=%d failures=%d => %s\n",checks,failures,failures?"FAIL":"PASS");
     return failures?1:0; }

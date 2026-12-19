@@ -124,3 +124,18 @@ pending=2, RESULT: PASS, exit 0.
 None found. The post-unlock refusal consume, the
 saturating projection, and the arena snapshot's four-term
 accounting all held under contention on this host.
+
+## INTEGRATION ADDENDUM (MA10-R4, Wave 2 C6, 2026-12-19)
+Merged last in Wave 2, after all siblings landed. The D4
+per-arena admission leg lit up unchanged (66 checks). The
+shed leg was a hard-coded PENDING in this tree (no shed
+entry point existed when W16R was written); at integration
+it was replaced by a real D5 leg against the landed
+mimir_core_shed_retained: fresh arena, 256 span-served
+blocks freed to retained cache, bounded shed of one page
+with no overshoot, snapshot/result agreement, shed-all
+drains to zero, destroy ok. Final at the C6 merge:
+checks=74 failures=0 pending=0 PASS. The Makefile
+conflict at this merge was insertion-order only; all six
+MA5 target blocks (arena/admission/snapshot/shed/
+consumer/adversarial) are present.

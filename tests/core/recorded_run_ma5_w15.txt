@@ -12,3 +12,69 @@ GLOBAL-Z079 step7 teardown: mapped_end=0 baseline=0 budget=0
 ARENA-MA5: NOT RUN - per-arena surface missing on origin/main and all fetchable W11-W14 branches (see NOTES_MA5_W15.md for the link error). No stub substituted.
 MA5 consumer: checks=15 failures=0 => PASS
 EXIT=0
+
+=== WAVE 2 C5 INTEGRATION RUN (MA10-R4, Mimir, 2026-12-19) ===
+Host: Mimir (purpleviking1, aarch64, 16384 B pages). Tree: Wave 2
+C1-C4 merged + W15 harness adapted at integration to the landed
+mimir_core_arena_* surface (see NOTES_MA5_W15.md addendum).
+Command: make test-ma5-consumer (target added at integration).
+Verbatim output:
+GLOBAL-Z079 step0 baseline: page=16384 mapped0=0 refused0=0
+GLOBAL-Z079 step1 probe: req=65536 mapped=81920 block_cost=81920 headroom_probe_ok=1
+GLOBAL-Z079 step2 configure: budget=163840 (=baseline+2 blocks)
+GLOBAL-Z079 step3 governor i=0 mapped_before=0 headroom=163840 alloc=ok mapped_after=81920
+GLOBAL-Z079 step3 governor i=1 mapped_before=81920 headroom=81920 alloc=ok mapped_after=163840
+GLOBAL-Z079 step3 governor i=2 mapped_before=163840 headroom=0 alloc=NULL mapped_after=163840
+GLOBAL-Z079 step3 admitted=2 refused_seen=1
+GLOBAL-Z079 step4 cap: mapped=163840 budget=163840 refused_budget=1
+GLOBAL-Z079 step5 pressure: empty_bp~0(over baseline budget share) half_bp=5000 cap_bp=10000
+GLOBAL-Z079 step6 reuse: after_free_alloc=ok mapped=163840
+GLOBAL-Z079 step7 teardown: mapped_end=0 baseline=0 budget=0
+ARENA-MA5 step1 configure: budget=524288 mapped=0
+ARENA-MA5 step5a pressure empty: used_bp=0 band=0
+ARENA-MA5 step2 governor n=1 mapped=16384 alloc=ok
+ARENA-MA5 step2 governor n=32 mapped=32768 alloc=ok
+ARENA-MA5 step2 governor n=63 mapped=49152 alloc=ok
+ARENA-MA5 step2 governor n=94 mapped=65536 alloc=ok
+ARENA-MA5 step2 governor n=125 mapped=81920 alloc=ok
+ARENA-MA5 step2 governor n=156 mapped=98304 alloc=ok
+ARENA-MA5 step2 governor n=187 mapped=114688 alloc=ok
+ARENA-MA5 step2 governor n=218 mapped=131072 alloc=ok
+ARENA-MA5 step2 governor n=249 mapped=147456 alloc=ok
+ARENA-MA5 step2 governor n=280 mapped=163840 alloc=ok
+ARENA-MA5 step2 governor n=311 mapped=180224 alloc=ok
+ARENA-MA5 step2 governor n=342 mapped=196608 alloc=ok
+ARENA-MA5 step2 governor n=373 mapped=212992 alloc=ok
+ARENA-MA5 step2 governor n=404 mapped=229376 alloc=ok
+ARENA-MA5 step2 governor n=435 mapped=245760 alloc=ok
+ARENA-MA5 step2 governor n=466 mapped=262144 alloc=ok
+ARENA-MA5 step5b pressure half: mapped=262144 used_bp=5000 band=1
+ARENA-MA5 step2 governor n=497 mapped=278528 alloc=ok
+ARENA-MA5 step2 governor n=528 mapped=294912 alloc=ok
+ARENA-MA5 step2 governor n=559 mapped=311296 alloc=ok
+ARENA-MA5 step2 governor n=590 mapped=327680 alloc=ok
+ARENA-MA5 step2 governor n=621 mapped=344064 alloc=ok
+ARENA-MA5 step2 governor n=652 mapped=360448 alloc=ok
+ARENA-MA5 step2 governor n=683 mapped=376832 alloc=ok
+ARENA-MA5 step2 governor n=714 mapped=393216 alloc=ok
+ARENA-MA5 step2 governor n=745 mapped=409600 alloc=ok
+ARENA-MA5 step2 governor n=776 mapped=425984 alloc=ok
+ARENA-MA5 step2 governor n=807 mapped=442368 alloc=ok
+ARENA-MA5 step2 governor n=838 mapped=458752 alloc=ok
+ARENA-MA5 step2 governor n=869 mapped=475136 alloc=ok
+ARENA-MA5 step2 governor n=900 mapped=491520 alloc=ok
+ARENA-MA5 step2 governor n=931 mapped=507904 alloc=ok
+ARENA-MA5 step2 governor n=962 mapped=524288 alloc=ok
+ARENA-MA5 step3 cap: admitted=992 mapped=524288 refused_budget=1
+ARENA-MA5 step5c pressure cap: used_bp=10000 band=2
+ARENA-MA5 step4 pre-shed: mapped=32768 cached=32768 live=0
+ARENA-MA5 step4 shed: target=32768 spans=2 bytes=32768 stop_reason=0
+ARENA-MA5 step4b realloc-after-shed: ok
+ARENA-MA5 step4c shed-all: spans=1 bytes=16384 stop_reason=1
+ARENA-MA5 step6 teardown: live=0 cached=0 mapped=0
+MA5 consumer: checks=2037 failures=0 => PASS
+Gate at the C5 merge (same tree): scripts/z13/run_gate.sh GREEN
+checks=4988 failed=0 skips=77; make lib nm -D = 13. Neighbours
+at the C5 gate: test-ma5-arena 54/0 PASS, test-ma5-admission
+PASS, test-ma5-snapshot PASS, test-ma5-shed 132/0 PASS
+(logs /tmp/ma10r4/ on Mimir).

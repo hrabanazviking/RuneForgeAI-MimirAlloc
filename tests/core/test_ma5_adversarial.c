@@ -22,14 +22,14 @@
  *    (D) two arenas hammered concurrently with snapshot
  *    torn-read checks and destroy-with-live under load,
  *    (E) arena 0 == global counter identity. The per-
- *    arena ADMISSION leg (D4) and the per-arena SHED leg
- *    are PENDING-SIBLING (W12R admission / W14R shed are
- *    not in W11's tree: W11 is accounting only, and its
- *    header declares no arena shed entry point). D4
- *    probes the real surface: if a sibling has landed,
- *    it asserts the full W7 semantics; if not, it prints
- *    PENDING and does not fail. Nothing is faked either
- *    way.
+ *    arena ADMISSION leg (D4) probes the real surface:
+ *    if a sibling has landed, it asserts the full W7
+ *    semantics; if not, it prints PENDING and does not
+ *    fail. The per-arena SHED leg was a hard-coded
+ *    PENDING in W16R's tree (no shed entry point existed
+ *    yet); the real leg (D5, against the landed
+ *    mimir_core_shed_retained) was written at Wave 2 C6
+ *    integration. Nothing is faked either way.
  *
  * All workloads are LARGE-path only (size > the 1024 B
  * small cutoff), so every block's mapped cost is the
@@ -549,9 +549,52 @@ static void leg_d(void)
                 "lights up when W12R admission lands");
         mimir_free(probe);
     }
-    PENDING("ARENA-MA5 shed: W11 header declares no per-arena "
-            "shed entry point; leg awaits W14R shed surface "
-            "(00:08 arbitration: no overshoot, spans-only)");
+    /* D5: per-arena bounded shed against the landed W14R
+     * surface (mimir_core_shed_retained). In W16R's own tree
+     * this leg was a hard-coded PENDING (W11's header
+     * declared no shed entry point then); the real leg was
+     * written at Wave 2 C6 integration (MA10), once W14R
+     * had landed. Asserts the 00:08 arbitration contract:
+     * bytes_released <= max_bytes always, spans only, and
+     * the snapshot agrees with the shed result. */
+    {
+        uint32_t ids5 = mimir_core_arena_create(0);
+        void *b5[256]; int n5 = 0, k5;
+        struct mimir_arena_stats ss5;
+        struct mimir_shed_request req5;
+        struct mimir_shed_result res5;
+        uint64_t cached5 = 0;
+        CHECK(ids5 > 0, "D5: shed arena created");
+        for (k5 = 0; k5 < 256; k5++) {
+            void *p = mimir_core_arena_alloc(ids5, 512);
+            if (!p) break;
+            b5[n5++] = p;
+        }
+        CHECK(n5 > 0, "D5: blocks allocated");
+        for (k5 = 0; k5 < n5; k5++) mimir_free(b5[k5]);
+        CHECK(mimir_core_arena_snapshot(ids5, &ss5) == 0 &&
+              ss5.cached_bytes > 0,
+              "D5: retained cache present after frees");
+        cached5 = ss5.cached_bytes;
+        memset(&req5, 0, sizeof req5);
+        req5.arena = ids5; req5.max_bytes = (size_t)L;
+        CHECK(mimir_core_shed_retained(&req5, &res5) == 0,
+              "D5: bounded shed call ok");
+        CHECK(res5.bytes_released > 0 &&
+              res5.bytes_released <= (uint64_t)L,
+              "D5: no overshoot (released <= max_bytes)");
+        CHECK(mimir_core_arena_snapshot(ids5, &ss5) == 0 &&
+              ss5.cached_bytes == res5.bytes_still_cached &&
+              ss5.cached_bytes == cached5 - res5.bytes_released,
+              "D5: snapshot agrees with shed result");
+        memset(&req5, 0, sizeof req5);
+        req5.arena = ids5; req5.max_bytes = (size_t)-1;
+        CHECK(mimir_core_shed_retained(&req5, &res5) == 0 &&
+              res5.bytes_still_cached == 0,
+              "D5: shed-all drains the cache");
+        CHECK(mimir_core_arena_destroy(ids5) == 0,
+              "D5: shed arena destroyed");
+    }
     mimir_free(d1); mimir_free(d2);
     CHECK(mimir_core_arena_destroy((uint32_t)idd) == 0,
           "D4: probe arena destroyed once empty");
