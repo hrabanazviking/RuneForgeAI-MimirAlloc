@@ -194,4 +194,30 @@ uint64_t mimir_platform_shard_order_violations(void);
 int mimir_platform_current_cpu(size_t *out_cpu);
 #endif /* MIMIR_ARENA_CCD */
 
+
+/*
+ * MA4-W10 additive L6 functions for the state-page pool surface
+ * (W5 contract, W15 R9): reserve / commit / decommit / host-free.
+ * These are NEW additive functions; the banked four-function
+ * surface above is unchanged. All mmap/mprotect/madvise for the
+ * page pool goes through here -- surface code names no OS
+ * facility itself.
+ */
+/* Reserve address extent of length bytes (whole system pages),
+ * aligned to alignment (power of two, multiple of system page),
+ * with NO access permission and no physical backing: unwritten
+ * ranges cost zero physical pages. Release with map_release
+ * over the exact returned pair. */
+int mimir_platform_map_reserve(size_t length, size_t alignment,
+                               void **out_base, size_t *out_length);
+/* Commit a whole-system-page sub-range of a reservation:
+ * make it readable/writable (physical pages arrive on write). */
+int mimir_platform_map_commit(void *base, size_t length);
+/* Decommit a whole-system-page sub-range: discard contents
+ * (MADV_DONTNEED form) and remove access, reservation survives. */
+int mimir_platform_map_decommit(void *base, size_t length);
+/* Live host available bytes (MemAvailable form), read at call
+ * time, never cached. */
+int mimir_platform_host_available_bytes(uint64_t *out_bytes);
+
 #endif /* MIMIR_PLATFORM_H */

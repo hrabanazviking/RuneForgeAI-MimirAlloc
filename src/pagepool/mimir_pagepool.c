@@ -1,0 +1,260 @@
+/* mimir_pagepool.c -- Surface B state-page pool (W5 contract, MA4-W10).
+ * Physics: reserve = PROT_NONE extent via L6 (zero physical pages);
+ * ensure = L6 commit (mprotect RW, pages arrive on write);
+ * decommit = L6 decommit (MADV_DONTNEED + PROT_NONE). All OS calls
+ * go through src/platform/ (W15 R9); this file names no OS facility
+ * except pthread mutex + /proc-free reading via L6. Contents of a
+ * newly committed page are unspecified (SPP-GEN-09); a decommitted
+ * page's contents are gone. */
+#define _POSIX_C_SOURCE 200809L
+#include "mimir_pagepool.h"
+#include "../platform/mimir_platform.h"
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <pthread.h>
+#define PP_MAGIC 0x4D4150504F4F4C31ull /* MAPPOOL1 */
+#define RG_MAGIC 0x4D41505052454731ull /* MAPPREG1 */
+struct ma_pp_region {
+  uint64_t magic; struct ma_page_pool *pool; void *base; uint64_t reserved_bytes;
+  uint64_t page_count; uint8_t *committed; uint8_t *is_borrowed;
+  uint64_t committed_pages; uint64_t borrowed_pages; int destroyed;
+  struct ma_pp_region *next;
+};
+struct ma_page_pool {
+  uint64_t magic; pthread_mutex_t lock; uint64_t cap, floor, page_bytes, page_budget;
+  uint64_t promised, taken_pages, free_own, created_pages;
+  uint64_t borrowed_out, borrowed_held; /* held = borrowed, uncommitted */
+  void *lender_ctx; ma_pp_lend_fn lend; ma_pp_unlend_fn unlend;
+  uint64_t ensure_failures, over_cap_failures, background_stops;
+  uint64_t borrowed_total, returned_total, peak_promised, peak_taken;
+  uint32_t region_count; uint64_t sequence; struct ma_pp_region *regions;
+};
+static void bump(struct ma_page_pool *p){ p->sequence++; if(p->promised>p->peak_promised)p->peak_promised=p->promised; uint64_t tb=p->taken_pages*p->page_bytes; if(tb>p->peak_taken)p->peak_taken=tb; }
+static void log_fail(struct ma_page_pool *p, const char *kind, uint64_t req){
+  fprintf(stderr,"event=mimir_pp_fail pool=%p kind=%s requested=%llu cap=%llu promised=%llu taken=%llu\n",(void*)p,kind,(unsigned long long)req,(unsigned long long)(p?p->cap:0),(unsigned long long)(p?p->promised:0),(unsigned long long)(p?p->taken_pages*p->page_bytes:0)); }
+static int valid_pool(ma_page_pool_t p){ return p && p->magic==PP_MAGIC; }
+static int valid_region(ma_pp_region_t r){ return r && r->magic==RG_MAGIC && !r->destroyed; }
+static uint64_t host_free_now(void){ uint64_t b=0; if(mimir_platform_host_available_bytes(&b)!=0) return 0; return b; }
+/* lock held */
+static int clean_locked(struct ma_page_pool *p, uint64_t pages){
+  if (pages==0) return 1;
+  uint64_t need_new = pages > p->free_own + p->borrowed_held ? pages - p->free_own - p->borrowed_held : 0;
+  if (need_new>0 && p->page_budget!=0 && p->created_pages + need_new > p->page_budget) return 0;
+  uint64_t hf = host_free_now(); uint64_t cost = need_new * p->page_bytes;
+  if (hf < cost) return 0;
+  return (hf - cost) >= p->floor;
+}
+ma_pp_result_t ma_pp_pool_create(const ma_pp_pool_config_t *cfg, ma_page_pool_t *out){
+  if(!cfg||!out) return MA_PP_ERR_INVALID;
+  if(cfg->cap_bytes==0) return MA_PP_ERR_INVALID; /* SPP-GEN-02 */
+  uint64_t pb = cfg->pool_page_bytes ? cfg->pool_page_bytes : MA_PP_PAGE_BYTES;
+  if(pb != MA_PP_PAGE_BYTES) return MA_PP_ERR_INVALID; /* v1 validated value */
+  size_t osp=0; if(mimir_platform_page_size(&osp)!=0) return MA_PP_ERR_UNSUPPORTED_HOST;
+  if(osp==0 || pb % osp != 0) return MA_PP_ERR_UNSUPPORTED_HOST; /* SPP-PS 2.4 */
+  struct ma_page_pool *p=calloc(1,sizeof *p); if(!p) return MA_PP_ERR_NO_PAGE;
+  p->magic=PP_MAGIC; p->cap=cfg->cap_bytes; p->floor=cfg->host_free_floor_bytes;
+  p->page_bytes=pb; p->page_budget=cfg->initial_page_budget;
+  pthread_mutex_init(&p->lock,NULL);
+  if(cfg->cap_bytes==MA_PP_CAP_UNLIMITED) fprintf(stderr,"event=mimir_pp_create pool=%p cap=UNLIMITED floor=%llu\n",(void*)p,(unsigned long long)p->floor);
+  if(cfg->host_free_floor_bytes==0) fprintf(stderr,"event=mimir_pp_create pool=%p floor=none-gating\n",(void*)p);
+  *out=p; return MA_PP_OK;
+}
+ma_pp_result_t ma_pp_pool_destroy(ma_page_pool_t pool){
+  if(!valid_pool(pool)) return MA_PP_ERR_INVALID;
+  pthread_mutex_lock(&pool->lock);
+  if(pool->region_count>0 || pool->borrowed_out>0){ pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_STATE; }
+  struct ma_pp_region *r=pool->regions; /* only tombstones remain */
+  while(r){ struct ma_pp_region *n=r->next; free(r->committed); free(r->is_borrowed); free(r); r=n; }
+  pool->magic=0; pthread_mutex_unlock(&pool->lock); pthread_mutex_destroy(&pool->lock); free(pool); return MA_PP_OK;
+}
+ma_pp_result_t ma_pp_region_reserve(ma_page_pool_t pool, uint64_t length, ma_pp_region_t *out, void **base_out){
+  if(!valid_pool(pool)||!out||length==0) return MA_PP_ERR_INVALID;
+  uint64_t pb=pool->page_bytes;
+  if(length > UINT64_MAX-(pb-1)) return MA_PP_ERR_INVALID;
+  uint64_t rounded=(length+(pb-1)) & ~(pb-1);
+  pthread_mutex_lock(&pool->lock);
+  if(pool->cap!=MA_PP_CAP_UNLIMITED && rounded > pool->cap - (pool->promised<=pool->cap?pool->promised:pool->cap) && pool->promised+rounded>pool->cap){
+    pool->over_cap_failures++; log_fail(pool,"over_cap",rounded); pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_OVER_CAP; }
+  if(pool->cap!=MA_PP_CAP_UNLIMITED && pool->promised+rounded>pool->cap){ pool->over_cap_failures++; log_fail(pool,"over_cap",rounded); pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_OVER_CAP; }
+  void *base=NULL; size_t mlen=0;
+  if(mimir_platform_map_reserve((size_t)rounded,(size_t)pb,&base,&mlen)!=0){ pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_NO_PAGE; }
+  struct ma_pp_region *r=calloc(1,sizeof *r); if(!r){ mimir_platform_map_release(base,mlen); pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_NO_PAGE; }
+  r->magic=RG_MAGIC; r->pool=pool; r->base=base; r->reserved_bytes=rounded; r->page_count=rounded/pb;
+  r->committed=calloc((size_t)r->page_count,1); r->is_borrowed=calloc((size_t)r->page_count,1);
+  if(!r->committed||!r->is_borrowed){ mimir_platform_map_release(base,mlen); free(r->committed); free(r->is_borrowed); free(r); pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_NO_PAGE; }
+  r->next=pool->regions; pool->regions=r; pool->promised+=rounded; pool->region_count++; bump(pool);
+  pthread_mutex_unlock(&pool->lock);
+  *out=r; if(base_out) *base_out=base; return MA_PP_OK;
+}
+ma_pp_result_t ma_pp_region_destroy(ma_pp_region_t region){
+  if(!region||region->magic!=RG_MAGIC) return MA_PP_ERR_INVALID;
+  struct ma_page_pool *p=region->pool; uint64_t unl=0;
+  pthread_mutex_lock(&p->lock);
+  if(region->destroyed){ pthread_mutex_unlock(&p->lock); return MA_PP_ERR_INVALID; }
+  for(uint64_t i=0;i<region->page_count;i++) if(region->committed[i]){
+    mimir_platform_map_decommit((char*)region->base+i*p->page_bytes,(size_t)p->page_bytes);
+    if(region->is_borrowed[i]) unl++;
+    /* own pages freed with the reservation below, so free_own credit is transient */
+  }
+  p->created_pages -= region->committed_pages - region->borrowed_pages;
+  p->taken_pages -= region->committed_pages;
+  if(unl){ p->borrowed_out-=unl; p->returned_total+=unl; }
+  p->promised-=region->reserved_bytes; p->region_count--; region->destroyed=1;
+  region->committed_pages=0; region->borrowed_pages=0; bump(p);
+  void *base=region->base; uint64_t rlen=region->reserved_bytes;
+  pthread_mutex_unlock(&p->lock);
+  if(unl && p->unlend) p->unlend(p->lender_ctx,unl);
+  mimir_platform_map_release(base,(size_t)rlen);
+  return MA_PP_OK;
+}
+ma_pp_result_t ma_pp_region_ensure(ma_pp_region_t region, uint64_t off, uint64_t len, ma_pp_ensure_mode_t mode, uint64_t *taken_out){
+  if(taken_out) *taken_out=0;
+  if(!valid_region(region)||len==0) return MA_PP_ERR_INVALID;
+  if(mode!=MA_PP_ENSURE_FOREGROUND&&mode!=MA_PP_ENSURE_BACKGROUND) return MA_PP_ERR_INVALID;
+  struct ma_page_pool *p=region->pool; uint64_t pb=p->page_bytes;
+  if(off>=region->reserved_bytes||len>region->reserved_bytes-off) return MA_PP_ERR_INVALID;
+  uint64_t first=off/pb, last=(off+len-1)/pb;
+  /* foreground borrow attempt happens outside lock if needed */
+  uint64_t lent_now=0; int tried_borrow=0;
+  for(int pass=0; pass<2; pass++){
+    pthread_mutex_lock(&p->lock);
+    uint64_t need=0; for(uint64_t i=first;i<=last;i++) if(!region->committed[i]) need++;
+    if(need==0){ pthread_mutex_unlock(&p->lock); if(taken_out)*taken_out=0; return MA_PP_OK; }
+    if(mode==MA_PP_ENSURE_BACKGROUND){
+      uint64_t took=0;
+      for(uint64_t i=first;i<=last;i++){ if(region->committed[i]) continue;
+        if(!clean_locked(p,1)){ break; }
+        int use_borrowed=0;
+        if(p->borrowed_held>0){ p->borrowed_held--; use_borrowed=1; }
+        else if(p->free_own>0){ p->free_own--; }
+        else { p->created_pages++; }
+        if(mimir_platform_map_commit((char*)region->base+i*pb,(size_t)pb)!=0){ if(use_borrowed){p->borrowed_held++;} else if(p->created_pages>0 && took==0 && 0){} pthread_mutex_unlock(&p->lock); if(taken_out)*taken_out=took; return MA_PP_ERR_NO_PAGE; }
+        region->committed[i]=1; region->is_borrowed[i]=(uint8_t)use_borrowed; region->committed_pages++; if(use_borrowed)region->borrowed_pages++;
+        p->taken_pages++; took++; bump(p);
+      }
+      pthread_mutex_unlock(&p->lock);
+      if(taken_out)*taken_out=took;
+      if(took<need){ p->background_stops++; /* note: counter bump outside lock is a benign race in v1 stats */ return MA_PP_ERR_NO_CLEAN_PAGE; }
+      return MA_PP_OK;
+    }
+    /* FOREGROUND */
+    uint64_t avail=p->free_own+p->borrowed_held;
+    uint64_t need_new = need>avail ? need-avail : 0;
+    uint64_t budget_ok = (p->page_budget==0)||(p->created_pages+need_new<=p->page_budget);
+    /* SPP-BOR-01 order: (1) own free/clean creation, (2) borrow, (3) force.
+     * Force (budget-ok creation even when not clean) is taken only after
+     * a borrow attempt when creation is unclean and a lender exists. */
+    int must_borrow_first = need_new>0 && !clean_locked(p,need_new) && p->lend && tried_borrow==0;
+    if(!must_borrow_first && (need_new==0||budget_ok)){ 
+      /* step (1)+(3): own free, then force-create within budget */
+      uint64_t took=0;
+      for(uint64_t i=first;i<=last;i++){ if(region->committed[i]) continue;
+        int use_borrowed=0;
+        if(p->borrowed_held>0){p->borrowed_held--;use_borrowed=1;}
+        else if(p->free_own>0){p->free_own--;}
+        else {p->created_pages++;}
+        mimir_platform_map_commit((char*)region->base+i*pb,(size_t)pb);
+        region->committed[i]=1; region->is_borrowed[i]=(uint8_t)use_borrowed; region->committed_pages++; if(use_borrowed)region->borrowed_pages++;
+        p->taken_pages++; took++; }
+      bump(p); pthread_mutex_unlock(&p->lock); if(taken_out)*taken_out=took; return MA_PP_OK;
+    }
+    /* budget exhausted: step (2) borrow, outside lock */
+    ma_pp_lend_fn lend=p->lend; void *ctx=p->lender_ctx; uint64_t shortfall=need_new;
+    pthread_mutex_unlock(&p->lock);
+    if(lend && !tried_borrow){ tried_borrow=1; uint64_t got=0;
+      if(lend(ctx,shortfall,&got)==MA_PP_OK && got>0){ lent_now=got;
+        pthread_mutex_lock(&p->lock); p->borrowed_out+=got; p->borrowed_held+=got; p->borrowed_total+=got; bump(p); pthread_mutex_unlock(&p->lock);
+        continue; /* retry commit pass */
+      }
+    }
+    if(lent_now==0 && tried_borrow){ /* borrow exhausted: force if budget allows */
+      pthread_mutex_lock(&p->lock); uint64_t av2=p->free_own+p->borrowed_held; uint64_t nn2 = need>av2?need-av2:0; int bok=(p->page_budget==0)||(p->created_pages+nn2<=p->page_budget); pthread_mutex_unlock(&p->lock);
+      if(bok){ tried_borrow=0; /* pass again; must_borrow_first now false */
+        /* force by clearing lender temporarily is wrong; instead set a flag via tried state: reuse pass with lend bypassed by marking tried_borrow=2 */
+        tried_borrow=2; continue; }
+    }
+    /* exhausted: fail all-or-nothing, commit none (SPP-ENS-04) */
+    pthread_mutex_lock(&p->lock); p->ensure_failures++; log_fail(p,"no_page",need*pb); pthread_mutex_unlock(&p->lock);
+    if(taken_out)*taken_out=0;
+    return MA_PP_ERR_NO_PAGE;
+  }
+  return MA_PP_ERR_NO_PAGE;
+}
+ma_pp_result_t ma_pp_region_decommit(ma_pp_region_t region, uint64_t off, uint64_t len, uint64_t *ret_out){
+  if(ret_out)*ret_out=0;
+  if(!valid_region(region)||len==0) return MA_PP_ERR_INVALID;
+  struct ma_page_pool *p=region->pool; uint64_t pb=p->page_bytes;
+  if(off>=region->reserved_bytes||len>region->reserved_bytes-off) return MA_PP_ERR_INVALID;
+  uint64_t first=(off+(pb-1))/pb; /* inward rounding SPP-DEC-01 */
+  uint64_t end=(off+len)/pb;      /* exclusive: pages fully inside */
+  uint64_t unl=0, ret=0;
+  pthread_mutex_lock(&p->lock);
+  for(uint64_t i=first;i<end;i++){ if(!region->committed[i]) continue;
+    mimir_platform_map_decommit((char*)region->base+i*pb,(size_t)pb);
+    region->committed[i]=0; region->committed_pages--; p->taken_pages--;
+    if(region->is_borrowed[i]){ region->is_borrowed[i]=0; region->borrowed_pages--; p->borrowed_out--; p->returned_total++; unl++; }
+    else { p->created_pages--; /* physical backing discarded; budget capacity freed; VA reservation survives */ }
+    ret++; }
+  bump(p); pthread_mutex_unlock(&p->lock);
+  if(unl && p->unlend) p->unlend(p->lender_ctx,unl);
+  if(ret_out)*ret_out=ret;
+  return MA_PP_OK;
+}
+ma_pp_result_t ma_pp_pool_set_lender(ma_page_pool_t pool, void *ctx, ma_pp_lend_fn lend, ma_pp_unlend_fn unlend){
+  if(!valid_pool(pool)) return MA_PP_ERR_INVALID;
+  if((lend==NULL)!=(unlend==NULL)) return MA_PP_ERR_INVALID;
+  pthread_mutex_lock(&pool->lock); pool->lender_ctx=ctx; pool->lend=lend; pool->unlend=unlend; bump(pool); pthread_mutex_unlock(&pool->lock); return MA_PP_OK;
+}
+ma_pp_result_t ma_pp_pool_borrow(ma_page_pool_t pool, uint64_t pages, uint64_t *out){
+  if(out)*out=0;
+  if(!valid_pool(pool)||pages==0) return MA_PP_ERR_INVALID;
+  ma_pp_lend_fn lend; void *ctx;
+  pthread_mutex_lock(&pool->lock); lend=pool->lend; ctx=pool->lender_ctx; pthread_mutex_unlock(&pool->lock);
+  if(!lend) return MA_PP_ERR_STATE; /* SPP-BOR-02: never silent no-op success */
+  uint64_t got=0; ma_pp_result_t r=lend(ctx,pages,&got); /* hook without pool lock: SPP-GEN-07 */
+  if(r!=MA_PP_OK) return r;
+  if(got>pages) return MA_PP_ERR_STATE;
+  pthread_mutex_lock(&pool->lock); pool->borrowed_out+=got; pool->borrowed_held+=got; pool->borrowed_total+=got; bump(pool); pthread_mutex_unlock(&pool->lock);
+  if(out)*out=got;
+  return MA_PP_OK;
+}
+ma_pp_result_t ma_pp_pool_return_borrowed(ma_page_pool_t pool, uint64_t pages){
+  if(!valid_pool(pool)||pages==0) return MA_PP_ERR_INVALID;
+  ma_pp_unlend_fn unlend; void *ctx;
+  pthread_mutex_lock(&pool->lock);
+  if(pages>pool->borrowed_held){ pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_STATE; } /* exact form chosen for U7: demanding more than returnable is STATE, nothing returned */
+  pool->borrowed_held-=pages; pool->borrowed_out-=pages; pool->returned_total+=pages; bump(pool);
+  unlend=pool->unlend; ctx=pool->lender_ctx; pthread_mutex_unlock(&pool->lock);
+  if(unlend) unlend(ctx,pages);
+  return MA_PP_OK;
+}
+ma_pp_result_t ma_pp_pool_set_floor(ma_page_pool_t pool, uint64_t v){ if(!valid_pool(pool)) return MA_PP_ERR_INVALID; pthread_mutex_lock(&pool->lock); pool->floor=v; bump(pool); pthread_mutex_unlock(&pool->lock); return MA_PP_OK; }
+ma_pp_result_t ma_pp_pool_get_floor(ma_page_pool_t pool, uint64_t *out){ if(!valid_pool(pool)||!out) return MA_PP_ERR_INVALID; pthread_mutex_lock(&pool->lock); *out=pool->floor; pthread_mutex_unlock(&pool->lock); return MA_PP_OK; }
+ma_pp_result_t ma_pp_pool_set_cap(ma_page_pool_t pool, uint64_t v){ if(!valid_pool(pool)||v==0) return MA_PP_ERR_INVALID; pthread_mutex_lock(&pool->lock); pool->cap=v; bump(pool); pthread_mutex_unlock(&pool->lock); fprintf(stderr,"event=mimir_pp_cap_change pool=%p cap=%llu\n",(void*)pool,(unsigned long long)v); return MA_PP_OK; }
+ma_pp_result_t ma_pp_pool_get_cap(ma_page_pool_t pool, uint64_t *out){ if(!valid_pool(pool)||!out) return MA_PP_ERR_INVALID; pthread_mutex_lock(&pool->lock); *out=pool->cap; pthread_mutex_unlock(&pool->lock); return MA_PP_OK; }
+ma_pp_result_t ma_pp_can_create_without_reclaim(ma_page_pool_t pool, uint64_t pages, bool *out){
+  if(!valid_pool(pool)||!out) return MA_PP_ERR_INVALID;
+  pthread_mutex_lock(&pool->lock); int c=clean_locked(pool,pages); pthread_mutex_unlock(&pool->lock);
+  *out=(c!=0); return MA_PP_OK;
+}
+ma_pp_result_t ma_pp_region_stats(ma_pp_region_t region, ma_pp_region_stats_t *out){
+  if(!region||region->magic!=RG_MAGIC||!out) return MA_PP_ERR_INVALID;
+  struct ma_page_pool *p=region->pool; pthread_mutex_lock(&p->lock);
+  if(region->destroyed){ pthread_mutex_unlock(&p->lock); return MA_PP_ERR_INVALID; }
+  out->reserved_bytes=region->reserved_bytes; out->committed_pages=region->committed_pages; out->borrowed_pages=region->borrowed_pages; out->sequence=p->sequence;
+  pthread_mutex_unlock(&p->lock); return MA_PP_OK;
+}
+ma_pp_result_t ma_pp_pool_stats(ma_page_pool_t pool, ma_pp_pool_stats_t *out){
+  if(!valid_pool(pool)||!out) return MA_PP_ERR_INVALID;
+  pthread_mutex_lock(&pool->lock);
+  out->cap_bytes=pool->cap; out->promised_bytes=pool->promised; out->taken_pages=pool->taken_pages;
+  out->taken_bytes=pool->taken_pages*pool->page_bytes; out->free_own_pages=pool->free_own;
+  out->borrowed_pages_outstanding=pool->borrowed_out; out->host_free_floor_bytes=pool->floor;
+  out->host_free_bytes=host_free_now(); out->ensure_failures=pool->ensure_failures;
+  out->over_cap_failures=pool->over_cap_failures; out->background_stops=pool->background_stops;
+  out->pages_borrowed_total=pool->borrowed_total; out->pages_returned_total=pool->returned_total;
+  out->peak_promised_bytes=pool->peak_promised; out->peak_taken_bytes=pool->peak_taken;
+  out->region_count=pool->region_count; out->flags=0; out->sequence=pool->sequence;
+  pthread_mutex_unlock(&pool->lock); return MA_PP_OK;
+}

@@ -327,3 +327,47 @@ int mimir_platform_current_cpu(size_t *out_cpu)
     return MIMIR_PLATFORM_OK;
 }
 #endif /* MIMIR_ARENA_CCD */
+
+/* ---- MA4-W10 additive L6 functions (see header) ---- */
+#include <stdio.h>
+int mimir_platform_map_reserve(size_t length, size_t alignment, void **out_base, size_t *out_length)
+{
+    size_t page_size, total; void *raw, *base; int st;
+    if (!out_base || !out_length) return MIMIR_PLATFORM_ERR_INVALID;
+    *out_base=NULL; *out_length=0;
+    if (length==0 || alignment==0 || (alignment&(alignment-1))!=0) return MIMIR_PLATFORM_ERR_INVALID;
+    st=mimir_platform_page_size(&page_size); if (st!=MIMIR_PLATFORM_OK) return st;
+    if (alignment%page_size!=0 || length%page_size!=0) return MIMIR_PLATFORM_ERR_INVALID;
+    if (length>SIZE_MAX-alignment) return MIMIR_PLATFORM_ERR_OVERFLOW;
+    total=length+alignment;
+    raw=mmap(NULL,total,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (raw==MAP_FAILED) return MIMIR_PLATFORM_ERR_MAP;
+    base=(void*)(((uintptr_t)raw + (alignment-1)) & ~(uintptr_t)(alignment-1));
+    if (base!=raw) munmap(raw,(size_t)((char*)base-(char*)raw));
+    { size_t tail=total-(size_t)((char*)base-(char*)raw)-length; if (tail) munmap((char*)base+length,tail); }
+    *out_base=base; *out_length=length; return MIMIR_PLATFORM_OK;
+}
+int mimir_platform_map_commit(void *base, size_t length)
+{
+    if (!base || length==0) return MIMIR_PLATFORM_ERR_INVALID;
+    if (mprotect(base,length,PROT_READ|PROT_WRITE)!=0) return MIMIR_PLATFORM_ERR_MAP;
+    return MIMIR_PLATFORM_OK;
+}
+int mimir_platform_map_decommit(void *base, size_t length)
+{
+    if (!base || length==0) return MIMIR_PLATFORM_ERR_INVALID;
+    if (madvise(base,length,MADV_DONTNEED)!=0) return MIMIR_PLATFORM_ERR_MAP;
+    if (mprotect(base,length,PROT_NONE)!=0) return MIMIR_PLATFORM_ERR_MAP;
+    return MIMIR_PLATFORM_OK;
+}
+int mimir_platform_host_available_bytes(uint64_t *out_bytes)
+{
+    FILE *f; char line[256]; unsigned long long kb=0; int found=0;
+    if (!out_bytes) return MIMIR_PLATFORM_ERR_INVALID;
+    *out_bytes=0;
+    f=fopen("/proc/meminfo","r"); if(!f) return MIMIR_PLATFORM_ERR_MAP;
+    while (fgets(line,sizeof line,f)) { if (sscanf(line,"MemAvailable: %llu kB",&kb)==1){found=1;break;} }
+    fclose(f);
+    if (!found) return MIMIR_PLATFORM_ERR_MAP;
+    *out_bytes=(uint64_t)kb*1024ull; return MIMIR_PLATFORM_OK;
+}
