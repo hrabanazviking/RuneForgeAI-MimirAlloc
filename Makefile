@@ -1346,6 +1346,28 @@ test-j002: $(BUILD)/test_j002
 
 .PHONY: test-j002
 
+# MA5-W11: per-arena registry + accounting core against
+# the test-only header tests/core/mimir_arena_ma5.h:
+# two arenas' counters stay separate under interleaved
+# large alloc/free, pooled frees move live -> cached per
+# arena, a full trim moves the shed counters per arena,
+# destroy-with-live is refused with nothing released,
+# snapshot refuses NULL/unknown with *out untouched, and
+# the default arena's totals reconcile with the global
+# J-002 snapshot at quiescent points. Standalone via
+# `make test-ma5-arena`; NOT part of `make test`, whose
+# composition is unchanged.
+$(BUILD)/test_ma5_arena.o: tests/core/test_ma5_arena.c include/mimir_alloc.h tests/core/mimir_arena_ma5.h tests/core/mimir_stats_j002.h tests/core/mimir_budget_z079.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/core/test_ma5_arena.c -o $@
+
+$(BUILD)/test_ma5_arena: $(LIBOBJS) $(BUILD)/test_ma5_arena.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_ma5_arena.o -o $@
+
+test-ma5-arena: $(BUILD)/test_ma5_arena
+	./$(BUILD)/test_ma5_arena
+
+.PHONY: test-ma5-arena
+
 # J-003: Phase 10 statistics BALANCE PROOF -- the test
 # under tests/core/ (test_j003.c) proves the J-001
 # contract identities R1-R12 (docs/

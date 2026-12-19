@@ -598,7 +598,157 @@ static void mimir_stats_note_posture(void)
  * J-007 channel is wired only to genuine failures and a
  * budget refusal must stay distinguishable from them by
  * counters alone (I-002 S3.3 step 4, S6.3 FC-4). */
-static size_t mimir_budget_mapped_bytes; /* 0 at start: unset */
+/*
+ * MA5-W11 (MEMORY SWARM crew MA5, slice A): per-arena
+ * registry + accounting core -- the generalisation of two
+ * banked precedents, NOT a parallel mechanism:
+ * (a) Attribution: the Z-037 CCD prototype's owner table
+ *     (struct mimir_arena_slot above, ~line 2876): an
+ *     open-addressed side table keyed by the span pointer,
+ *     probed by ((uintptr_t)key >> 12) & (SLOTS-1), with
+ *     NULL empty / (void*)-1 tombstone slots, under the one
+ *     global lock. The table below generalises that exact
+ *     shape: key is any allocator-owned base pointer (a
+ *     span header OR a mapping descriptor -- both sit at
+ *     their mapping base, page-aligned, so the same hash
+ *     serves both), and the value is a USER arena id
+ *     instead of a CCD index. The CCD table itself is
+ *     flag-gated (MIMIR_ARENA_CCD) and its ids are CCD
+ *     indices, so it cannot be reused literally; the shape,
+ *     probe discipline and lock discipline are reused
+ *     verbatim in miniature (16384 slots x 16 B = 256 KiB
+ *     BSS, vs the CCD table's 1 MiB in flag builds).
+ *     NO header bits are stolen: descriptor flags and
+ *     reserved[24] stay C1.4-zero (J-006 audited), and the
+ *     span header's 96 bytes are fully assigned (G-002 S7)
+ *     with no in-page scratch -- W4 priced and rejected
+ *     header growth, so the side table is the only lawful
+ *     room, exactly as Z-037 and Z-034 (OOL) concluded.
+ * (b) Budget: the Z-079 global budget scalar MOVES into
+ *     the default arena's record: arena 0 IS the legacy
+ *     global arena, and every existing reference to
+ *     mimir_budget_mapped_bytes now reads/writes arena 0's
+ *     field through the macro below, so the shipped
+ *     mimir_budget_set/get_mapped_bytes pair and the
+ *     budget_admit_locked gate keep working unchanged
+ *     against arena 0. Per-arena refused counters follow
+ *     the Z-079 counter split (refused_budget disjoint
+ *     from refused_os, as Q-REFUSED-BUDGET is disjoint
+ *     from Q-FAILED-OS).
+ * Accounting: mapped_bytes (the budget quantity of the
+ * MA5 spine: live mappings + live spans + retained-cached
+ * spans/pooled mappings attributable to the arena) is
+ * maintained INCREMENTALLY at the existing publication /
+ * retirement points (alloc_locked and its aligned variant,
+ * retire_locked, span_acquire_locked, span_release_locked,
+ * pool_release_all_locked, grow_mremap_locked), and
+ * peak_mapped is re-sampled at those same points (the
+ * J-002 peak discipline). live/cached byte and count
+ * fields are filled by the snapshot's locked registry
+ * walk (the J-002 snapshot's own method for bytes_cached
+ * and the live_* fields) and stored back into the record.
+ * shed_* move only in span_release_locked /
+ * pool_release_all_locked (bytes actually returned to
+ * the OS through the retained-release path). This slice
+ * is accounting ONLY: no per-arena admission enforcement
+ * (W12) and no shed policy (W14) live here.
+ */
+#define MIMIR_UARENA_MAX ((uint32_t)16) /* ids 0..15; 0 = default */
+#define MIMIR_UARENA_SLOTS ((size_t)16384)
+struct mimir_uarena_record {
+    uint32_t in_use;              /* slot 0: always 1 */
+    uint64_t budget_mapped_bytes; /* 0 = unset/unlimited */
+    uint64_t mapped_bytes;        /* incremental, see above */
+    uint64_t live_bytes;          /* snapshot-walk filled */
+    uint64_t cached_bytes;        /* snapshot-walk filled */
+    uint64_t peak_mapped;
+    uint64_t refused_budget;
+    uint64_t refused_os;
+    uint64_t shed_events;
+    uint64_t shed_bytes;
+};
+static struct mimir_uarena_record mimir_u_arenas[MIMIR_UARENA_MAX] = {
+    { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 } /* arena 0: the default */
+};
+/* Z-079: the global budget scalar is arena 0's field now. */
+#define mimir_budget_mapped_bytes (mimir_u_arenas[0].budget_mapped_bytes)
+struct mimir_uarena_slot {
+    void *key;       /* NULL empty, (void*)-1 tombstone */
+    uint32_t arena;
+    uint32_t reserved;
+};
+static struct mimir_uarena_slot mimir_uarena_table[MIMIR_UARENA_SLOTS];
+/* Serving hint of the calling thread (the Z-037
+ * mimir_arena_hint pattern, user-arena dimension): set by
+ * mimir_core_arena_alloc for the duration of one call;
+ * 0 (the default) is the legacy global path. */
+static _Thread_local uint32_t mimir_uarena_hint;
+static size_t uarena_hash(const void *key)
+{
+    return ((uintptr_t)key >> 12) & (MIMIR_UARENA_SLOTS - 1);
+}
+static void uarena_register_key(const void *key, uint32_t arena)
+{
+    size_t i; size_t h = uarena_hash(key);
+    for (i = 0; i < MIMIR_UARENA_SLOTS; i++) {
+        struct mimir_uarena_slot *sl =
+            &mimir_uarena_table[(h + i) & (MIMIR_UARENA_SLOTS - 1)];
+        if (sl->key == NULL || sl->key == (void *)(uintptr_t)-1 ||
+            sl->key == key) {
+            sl->key = (void *)key; sl->arena = arena; sl->reserved = 0;
+            return;
+        }
+    }
+    /* Table full: the key stays unregistered and reads as
+     * arena 0 (the CCD table's defensive default posture,
+     * priced in NOTES_MA5_W11). */
+}
+static uint32_t uarena_of_key(const void *key)
+{
+    size_t i; size_t h;
+    if (key == NULL) { return 0; }
+    h = uarena_hash(key);
+    for (i = 0; i < MIMIR_UARENA_SLOTS; i++) {
+        struct mimir_uarena_slot *sl =
+            &mimir_uarena_table[(h + i) & (MIMIR_UARENA_SLOTS - 1)];
+        if (sl->key == key) { return sl->arena; }
+        if (sl->key == NULL) { return 0; }
+    }
+    return 0;
+}
+static void uarena_unregister_key(const void *key)
+{
+    size_t i; size_t h = uarena_hash(key);
+    for (i = 0; i < MIMIR_UARENA_SLOTS; i++) {
+        struct mimir_uarena_slot *sl =
+            &mimir_uarena_table[(h + i) & (MIMIR_UARENA_SLOTS - 1)];
+        if (sl->key == key) {
+            sl->key = (void *)(uintptr_t)-1; sl->arena = 0; return;
+        }
+        if (sl->key == NULL) { return; }
+    }
+}
+static void uarena_peak_locked(uint32_t a)
+{
+    if (a < MIMIR_UARENA_MAX &&
+        mimir_u_arenas[a].mapped_bytes > mimir_u_arenas[a].peak_mapped) {
+        mimir_u_arenas[a].peak_mapped = mimir_u_arenas[a].mapped_bytes;
+    }
+}
+static void uarena_mapped_add_locked(uint32_t a, uint64_t n)
+{
+    if (a >= MIMIR_UARENA_MAX) { a = 0; }
+    mimir_u_arenas[a].mapped_bytes += n;
+    uarena_peak_locked(a);
+}
+static void uarena_mapped_sub_locked(uint32_t a, uint64_t n)
+{
+    if (a >= MIMIR_UARENA_MAX) { a = 0; }
+    mimir_u_arenas[a].mapped_bytes -=
+        mimir_u_arenas[a].mapped_bytes >= n ? n
+                                            : mimir_u_arenas[a].mapped_bytes;
+}
+/* (moved into mimir_u_arenas[0] above; the name is a macro now) */
 _Alignas(64) static uint64_t mimir_stats_budget_failures; /* Z-079: own 64 B line - post-unlock atomic (Z-016 rule) */
 static _Thread_local int mimir_budget_refused;
 static int budget_admit_locked(size_t new_length,
@@ -1134,10 +1284,19 @@ static size_t pool_release_all_locked(void)
         struct mimir_descriptor *next = desc->list_next;
         void *base = desc->mapping_base;
         size_t length = desc->mapping_length;
+        uint32_t pool_owner = uarena_of_key(desc); /* MA5-W11 */
         pool_remove_locked(desc);
         if (mimir_platform_map_release(base, length) ==
             MIMIR_PLATFORM_OK) {
             mimir_stats_bytes_released += length;
+            uarena_mapped_sub_locked(pool_owner,
+                                     (uint64_t)length); /* MA5-W11 */
+            if (pool_owner < MIMIR_UARENA_MAX) {
+                mimir_u_arenas[pool_owner].shed_events += 1;
+                mimir_u_arenas[pool_owner].shed_bytes +=
+                    (uint64_t)length;
+            }
+            uarena_unregister_key(desc); /* MA5-W11 */
             released += 1;
         } else {
             pool_insert_locked(desc);
@@ -1322,6 +1481,11 @@ static int retire_locked(struct mimir_descriptor *desc)
     registry_remove(desc);
     mimir_live_mappings -= 1;
     mimir_live_bytes -= mapping_length;
+    /* MA5-W11: owner read before any release; the pooled
+     * branch keeps mapped_bytes (still mapped), the unmap
+     * branch drops it, the rollback restores live state
+     * (mapped never moved, so nothing to restore there). */
+    uint32_t retire_owner = uarena_of_key(desc);
 
     /* Z-048: when the mapping cache admits this mapping
      * (count and byte bounds, checked overflow-free against
@@ -1352,6 +1516,9 @@ static int retire_locked(struct mimir_descriptor *desc)
         mimir_live_bytes += mapping_length;
         return 0;
     }
+    uarena_mapped_sub_locked(retire_owner,
+                             (uint64_t)mapping_length); /* MA5-W11 */
+    uarena_unregister_key(desc); /* MA5-W11 */
     __atomic_fetch_add(&mimir_audit_mapping_retired, 1UL,
                        __ATOMIC_RELAXED);
     mimir_stats_bytes_released += mapping_length; /* J-002 Q-RELEASED */
@@ -1560,6 +1727,20 @@ static void *alloc_locked(size_t size, int zero_user,
     registry_insert(desc);
     mimir_live_mappings += 1;
     mimir_live_bytes += mapping_length;
+    {   /* MA5-W11: attribution at publication. A pooled
+         * republication first leaves the previous owner's
+         * mapped total (it was counted cached there); a
+         * fresh mapping had no owner entry. The serving
+         * hint is the acquiring call's arena (0 = legacy). */
+        uint32_t prev_owner = uarena_of_key(desc);
+        if (from_pool) {
+            uarena_mapped_sub_locked(prev_owner,
+                                     (uint64_t)mapping_length);
+        }
+        uarena_register_key(desc, mimir_uarena_hint);
+        uarena_mapped_add_locked(mimir_uarena_hint,
+                                 (uint64_t)mapping_length);
+    }
     __atomic_fetch_add(&mimir_audit_alloc_published, 1UL,
                        __ATOMIC_RELAXED);
     /* J-002: one new block published -- requested bytes are
@@ -1719,6 +1900,9 @@ static void *alloc_aligned_locked(size_t alignment, size_t size)
     registry_insert(desc);
     mimir_live_mappings += 1;
     mimir_live_bytes += mapping_length;
+    uarena_register_key(desc, mimir_uarena_hint); /* MA5-W11 */
+    uarena_mapped_add_locked(mimir_uarena_hint,
+                             (uint64_t)mapping_length); /* MA5-W11 */
     __atomic_fetch_add(&mimir_audit_alloc_published, 1UL,
                        __ATOMIC_RELAXED);
     mimir_stats_bytes_requested += size;
@@ -2803,6 +2987,9 @@ static struct mimir_span_header *span_acquire_locked(size_t class_index)
         return MIMIR_DIAG_FAIL(MIMIR_DIAG_CAUSE_BACKING);
     }
 #endif
+    uarena_register_key(span, mimir_uarena_hint); /* MA5-W11 */
+    uarena_mapped_add_locked(mimir_uarena_hint,
+                             (uint64_t)mapping_length); /* MA5-W11 */
     span_registry_insert(span);
     mimir_live_spans += 1;
     mimir_live_span_bytes += mapping_length;
@@ -3132,6 +3319,18 @@ static int span_release_locked(struct mimir_span_header *span)
     arena_unregister(span);
     mimir_arena_hint = arena_saved_hint;
 #endif
+    {   /* MA5-W11: a retained span actually returned to
+         * the OS is a shed for its owner arena. */
+        uint32_t span_owner = uarena_of_key(span);
+        uarena_mapped_sub_locked(span_owner,
+                                 (uint64_t)mapping_length);
+        if (span_owner < MIMIR_UARENA_MAX) {
+            mimir_u_arenas[span_owner].shed_events += 1;
+            mimir_u_arenas[span_owner].shed_bytes +=
+                (uint64_t)mapping_length;
+        }
+        uarena_unregister_key(span);
+    }
     __atomic_fetch_add(&mimir_audit_span_retired, 1UL,
                        __ATOMIC_RELAXED);
     mimir_stats_bytes_released += mapping_length; /* J-002 Q-RELEASED */
@@ -6060,6 +6259,282 @@ uint64_t mimir_core_budget_failures(void)
                            __ATOMIC_RELAXED);
 }
 
+/*
+ * MA5-W11 arena registry surface (INC-E001-07 shape (b)
+ * exactly like the Z-079 budget surface above: declared in
+ * src/core/mimir_core.h, re-declared for tests only in
+ * tests/core/mimir_arena_ma5.h, bound local in the shared
+ * library -- nm -D stays exactly 13, the W18-verified
+ * surface at this base). All functions take the one
+ * global lock (blocking, the J-002 snapshot posture);
+ * snapshot returns -1 with *out untouched on NULL out,
+ * unknown/destroyed id, or lock failure.
+ */
+int mimir_core_arena_create(uint64_t budget_mapped_bytes)
+{
+    uint32_t i;
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return -1;
+    }
+    for (i = 1; i < MIMIR_UARENA_MAX; i++) {
+        if (!mimir_u_arenas[i].in_use) {
+            memset(&mimir_u_arenas[i], 0,
+                   sizeof mimir_u_arenas[i]);
+            mimir_u_arenas[i].in_use = 1;
+            mimir_u_arenas[i].budget_mapped_bytes =
+                budget_mapped_bytes;
+            (void)core_global_unlock();
+            return (int)i;
+        }
+    }
+    (void)core_global_unlock();
+    return -1; /* registry full */
+}
+
+int mimir_core_arena_configure(uint32_t arena_id,
+                               uint64_t budget_mapped_bytes)
+{
+    if (arena_id >= MIMIR_UARENA_MAX) {
+        return -1;
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return -2;
+    }
+    if (!mimir_u_arenas[arena_id].in_use) {
+        (void)core_global_unlock();
+        return -1;
+    }
+    /* Arena 0's field IS the Z-079 global budget scalar
+     * (the macro above), so configuring arena 0 is exactly
+     * mimir_budget_set_mapped_bytes. Setting performs NO
+     * release (I-002 S3.4, carried per-arena). */
+    mimir_u_arenas[arena_id].budget_mapped_bytes =
+        budget_mapped_bytes;
+    (void)core_global_unlock();
+    return 0;
+}
+
+int mimir_core_arena_snapshot(uint32_t arena_id,
+                              struct mimir_arena_stats *out)
+{
+    struct mimir_descriptor *desc;
+    struct mimir_span_header *span;
+    struct mimir_arena_stats tmp;
+    uint64_t live_map_bytes = 0;
+    uint64_t live_span_bytes = 0;
+    uint64_t cached_bytes = 0;
+
+    if (out == NULL || arena_id >= MIMIR_UARENA_MAX) {
+        return -1;
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return -1;
+    }
+    if (!mimir_u_arenas[arena_id].in_use) {
+        (void)core_global_unlock();
+        return -1; /* *out untouched */
+    }
+    tls_flush_locked(); /* Z-029: live_count exact below */
+    memset(&tmp, 0, sizeof tmp);
+    tmp.arena_id = (uint64_t)arena_id;
+    desc = mimir_registry_head;
+    while (desc != NULL) {
+        if (uarena_of_key(desc) == arena_id) {
+            tmp.live_mappings += 1;
+            live_map_bytes += (uint64_t)desc->mapping_length;
+        }
+        desc = desc->list_next;
+    }
+    desc = mimir_pool_head;
+    while (desc != NULL) {
+        if (uarena_of_key(desc) == arena_id) {
+            cached_bytes += (uint64_t)desc->mapping_length;
+        }
+        desc = desc->list_next;
+    }
+    span = mimir_span_head;
+    while (span != NULL) {
+        if (uarena_of_key(span) == arena_id) {
+            tmp.live_spans += 1;
+            tmp.live_objects += (uint64_t)span->live_count;
+            if (span->live_count == 0) {
+                tmp.empty_spans += 1;
+                cached_bytes +=
+                    (uint64_t)span->mapping_length;
+            } else {
+                live_span_bytes +=
+                    (uint64_t)span->mapping_length;
+            }
+        }
+        span = span->list_next;
+    }
+    tmp.budget_mapped_bytes =
+        mimir_u_arenas[arena_id].budget_mapped_bytes;
+    tmp.mapped_bytes = mimir_u_arenas[arena_id].mapped_bytes;
+    tmp.live_bytes = live_map_bytes + live_span_bytes;
+    tmp.cached_bytes = cached_bytes;
+    tmp.headroom_bytes =
+        tmp.budget_mapped_bytes == 0
+            ? UINT64_MAX /* unset = unlimited sentinel */
+            : (tmp.budget_mapped_bytes >= tmp.mapped_bytes
+                   ? tmp.budget_mapped_bytes - tmp.mapped_bytes
+                   : 0); /* saturating */
+    tmp.peak_mapped = mimir_u_arenas[arena_id].peak_mapped;
+    tmp.refused_budget =
+        arena_id == 0
+            ? __atomic_load_n(&mimir_stats_budget_failures,
+                              __ATOMIC_RELAXED)
+            : mimir_u_arenas[arena_id].refused_budget;
+    tmp.refused_os =
+        arena_id == 0
+            ? __atomic_load_n(&mimir_stats_alloc_failures,
+                              __ATOMIC_RELAXED)
+            : mimir_u_arenas[arena_id].refused_os;
+    tmp.shed_events = mimir_u_arenas[arena_id].shed_events;
+    tmp.shed_bytes = mimir_u_arenas[arena_id].shed_bytes;
+    mimir_u_arenas[arena_id].live_bytes = tmp.live_bytes;
+    mimir_u_arenas[arena_id].cached_bytes = tmp.cached_bytes;
+    *out = tmp;
+    (void)core_global_unlock();
+    return 0;
+}
+
+int mimir_core_arena_destroy(uint32_t arena_id)
+{
+    struct mimir_descriptor *desc;
+    struct mimir_span_header *span;
+    size_t i;
+
+    if (arena_id == 0 || arena_id >= MIMIR_UARENA_MAX) {
+        return -1; /* the default arena is permanent */
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return -2;
+    }
+    if (!mimir_u_arenas[arena_id].in_use) {
+        (void)core_global_unlock();
+        return -1;
+    }
+    tls_flush_locked(); /* Z-029 */
+    /* Live blocks refuse the destroy: NOTHING is released
+     * on this path (the defined error return). */
+    desc = mimir_registry_head;
+    while (desc != NULL) {
+        if (uarena_of_key(desc) == arena_id) {
+            (void)core_global_unlock();
+            return -1;
+        }
+        desc = desc->list_next;
+    }
+    span = mimir_span_head;
+    while (span != NULL) {
+        if (uarena_of_key(span) == arena_id &&
+            span->live_count > 0) {
+            (void)core_global_unlock();
+            return -1;
+        }
+        span = span->list_next;
+    }
+    /* Empty arena: release its retained spans through the
+     * existing release path (span_release_locked, the one
+     * trim/drain release operation) and its pooled
+     * mappings through the pool's release operation. */
+    for (;;) {
+        struct mimir_span_header *victim = NULL;
+        span = mimir_span_head;
+        while (span != NULL) {
+            if (uarena_of_key(span) == arena_id &&
+                span->live_count == 0) {
+                victim = span;
+                break;
+            }
+            span = span->list_next;
+        }
+        if (victim == NULL) {
+            break;
+        }
+        if (!span_release_locked(victim)) {
+            (void)core_global_unlock();
+            return -1; /* release rolled back; arena kept */
+        }
+    }
+    for (;;) {
+        struct mimir_descriptor *victim = NULL;
+        void *base; size_t length; uint32_t owner;
+        desc = mimir_pool_head;
+        while (desc != NULL) {
+            if (uarena_of_key(desc) == arena_id) {
+                victim = desc;
+                break;
+            }
+            desc = desc->list_next;
+        }
+        if (victim == NULL) {
+            break;
+        }
+        base = victim->mapping_base;
+        length = victim->mapping_length;
+        owner = uarena_of_key(victim);
+        pool_remove_locked(victim);
+        if (mimir_platform_map_release(base, length) !=
+            MIMIR_PLATFORM_OK) {
+            pool_insert_locked(victim);
+            (void)core_global_unlock();
+            return -1;
+        }
+        mimir_stats_bytes_released += (uint64_t)length;
+        uarena_mapped_sub_locked(owner, (uint64_t)length);
+        mimir_u_arenas[owner].shed_events += 1;
+        mimir_u_arenas[owner].shed_bytes += (uint64_t)length;
+        uarena_unregister_key(victim);
+    }
+    /* Any residual owner entries for this id (none should
+     * remain) are tombstoned before the record is freed. */
+    for (i = 0; i < MIMIR_UARENA_SLOTS; i++) {
+        if (mimir_uarena_table[i].key != NULL &&
+            mimir_uarena_table[i].key != (void *)(uintptr_t)-1 &&
+            mimir_uarena_table[i].arena == arena_id) {
+            mimir_uarena_table[i].key = (void *)(uintptr_t)-1;
+            mimir_uarena_table[i].arena = 0;
+        }
+    }
+    memset(&mimir_u_arenas[arena_id], 0,
+           sizeof mimir_u_arenas[arena_id]);
+    (void)core_global_unlock();
+    return 0;
+}
+
+void *mimir_core_arena_alloc(uint32_t arena_id, size_t size)
+{
+    void *result;
+    uint32_t saved;
+    if (arena_id >= MIMIR_UARENA_MAX) {
+        return NULL;
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return NULL;
+    }
+    if (!mimir_u_arenas[arena_id].in_use) {
+        (void)core_global_unlock();
+        return NULL;
+    }
+    (void)core_global_unlock();
+    saved = mimir_uarena_hint;
+    mimir_uarena_hint = arena_id;
+    result = mimir_core_alloc(size);
+    mimir_uarena_hint = saved;
+    if (result == NULL && arena_id != 0) {
+        /* No per-arena admission exists yet (W12): a NULL
+         * here is an OS/arithmetic failure of the legacy
+         * path, counted per-arena as refused_os. */
+        if (mimir_platform_global_lock() == MIMIR_PLATFORM_OK) {
+            mimir_u_arenas[arena_id].refused_os += 1;
+            (void)core_global_unlock();
+        }
+    }
+    return result;
+}
+
 /* Counted registry walk (lock held): the EMPTY spans and
  * their total mapping bytes -- Q-RETAINED of I-002 S3.2,
  * computed exactly from the registry under the lock,
@@ -7675,6 +8150,19 @@ static void *grow_mremap_locked(struct mimir_descriptor *desc,
     desc->requested_size = new_size;
     registry_insert(desc);
     mimir_live_bytes += delta;
+    {   /* MA5-W11: the descriptor rode the mapping to
+         * new_base; re-key the owner entry and grow the
+         * owner's mapped/live totals by the delta. The old
+         * descriptor pointer is the pre-grow desc, whose
+         * address is old_base (descriptor sits at base). */
+        uint32_t grow_owner = uarena_of_key(
+            (const void *)old_base);
+        if ((const void *)desc != (const void *)old_base) {
+            uarena_unregister_key((const void *)old_base);
+            uarena_register_key(desc, grow_owner);
+        }
+        uarena_mapped_add_locked(grow_owner, (uint64_t)delta);
+    }
     /* J-002: the grow admits the requested delta and
      * grants the usable delta; no other counter moves
      * (see the header: publication/retirement counts are
