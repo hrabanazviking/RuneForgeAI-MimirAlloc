@@ -17,6 +17,16 @@
 #   * One sorted line per test:  name <TAB> verdict [<TAB> detail]
 #     Verdicts: PASS / FAIL / SKIP. FAIL detail is the exit code
 #     plus the first failure-looking output line, normalized.
+#     SKIP is decided from the suite's RESULT/verdict line, NOT
+#     from per-case skip lines: a suite may print per-case
+#     'SKIP <case> ...' lines (test_c007 prints 70) yet end with
+#     'RESULT: PASS' -- that suite is a PASS. SKIP is reserved
+#     for a target with NO RESULT line whose output reports
+#     SKIPPED / not-on-PATH (a genuine environment skip, e.g. a
+#     tool-guarded target exiting 0). [Fix for the defect found
+#     by W11R's determinism proof: the old rule classified any
+#     target with any SKIPPED line as SKIP, losing PASS/FAIL
+#     discrimination for suites with per-case skips.]
 #   * Normalization (applied to every detail line): repo path,
 #     $HOME, hex addresses, timings/durations, ISO timestamps and
 #     PIDs are replaced with placeholders; whitespace is collapsed;
@@ -143,13 +153,26 @@ for t in $TARGETS; do
   rc=$?
   [ -n "$KEEP_LOGS" ] && cp "$LOG" "$KEEP_LOGS/$t.log"
   if [ "$rc" -eq 0 ]; then
-    skip_line=$(first_line "$LOG" 'SKIPPED|not on PATH')
-    if [ -n "$skip_line" ]; then
-      printf '%s\tSKIP\t%s\n' "$t" "$(normalize "$skip_line")" >> "$LINES"
-      NSKIP=$((NSKIP + 1))
-    else
+    # Verdict line first: a RESULT: PASS/FAIL decides the verdict
+    # even when per-case SKIP lines are present (see header).
+    result_line=$(first_line "$LOG" 'RESULT:[[:space:]]*(PASS|FAIL)')
+    if printf '%s' "$result_line" | grep -qiE 'RESULT:[[:space:]]*FAIL'; then
+      printf '%s\tFAIL\texit=%s %s\n' "$t" "$rc" "$(normalize "$result_line")" >> "$LINES"
+      NFAIL=$((NFAIL + 1))
+    elif [ -n "$result_line" ]; then
       printf '%s\tPASS\n' "$t" >> "$LINES"
       NPASS=$((NPASS + 1))
+    else
+      # No RESULT line: only now may SKIPPED / not-on-PATH mark a
+      # genuine environment SKIP; otherwise the target passed.
+      skip_line=$(first_line "$LOG" 'SKIPPED|not on PATH')
+      if [ -n "$skip_line" ]; then
+        printf '%s\tSKIP\t%s\n' "$t" "$(normalize "$skip_line")" >> "$LINES"
+        NSKIP=$((NSKIP + 1))
+      else
+        printf '%s\tPASS\n' "$t" >> "$LINES"
+        NPASS=$((NPASS + 1))
+      fi
     fi
   else
     fail_line=$(first_line "$LOG" 'FAIL|error|assert|segmentation|abort|core dumped')
