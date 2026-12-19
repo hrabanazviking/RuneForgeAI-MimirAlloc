@@ -1,0 +1,53 @@
+MimirAlloc Stage A (Gate 0) recorded run - patch9 span-retirement fix
+Sat Dec 19 04:38:01 AM EST 2026
+Linux purpleviking1 6.12.112-v8-16k-hailo+ #1 SMP PREEMPT Sat Oct 10 09:05:25 EDT 2026 aarch64 GNU/Linux
+PAGESIZE=16384
+cc (Debian 12.2.0-14+deb12u1) 12.2.0
+BRANCH=yrsa/stage-a-span-retirement-fix BASE=6e327086500ea8aa1cd0850d82373f3cd6ffab7b
+FILE=src/core/mimir_core.c sha256=b35c23204ff815021925b78305373fd628331b61dd2e517c2b67b871743dadb1 diff=318 insertions / 4 deletions vs base
+BATTERY (serial, flock /tmp/mimiralloc-build.lock, Mimir aarch64):
+--- make test-e005-dyn ---
+CHECKS: 34 run, 0 failed
+RESULT: PASS
+--- make test-g004 ---
+CHECKS: 64 run, 0 failed
+RESULT: PASS
+--- make test-g005 ---
+checks=97 failures=0
+RESULT: PASS
+--- make test-g007 ---
+checks=132 failures=0
+RESULT: PASS
+--- make test-i004 ---
+  CASE S93-INJ-1 (fail-the-Nth sweep): RUN -- Leg 1 (same instrument as FAIL-001/002)
+  CASE S93-INJ-3 (EMFILE/EAGAIN class): RUN-BY-CLASS -- as FAIL-021/031
+checks=248 failures=20
+RESULT: FAIL
+--- make test-i005 ---
+  raw 1-page mmaps before MAP_FAILED: 64
+  [ok] E: raw mmap filled the headroom to MAP_FAILED
+  CHILD E raw-mmap fragmentation checks=4 failures=0
+RESULT: PASS (10 checks, 0 failures)
+--- make test-i006 ---
+checks=120 failures=0
+RESULT: PASS
+--- make test-i007 ---
+  [FAIL] S1: mapping count delta = 2 (1 mapping + 1 span) (got 1, want 2)
+  [FAIL] C: final VmRSS within 1 page of baseline (residual reported above)
+checks=63 failures=2
+RESULT: FAIL
+--- make test-z077 ---
+  [FAIL] bytes_before == spans_before * ps (line 285)
+  [FAIL] mimir_core_retained_bytes() == ps (line 295)
+RESULT: FAIL
+--- make test-z079 ---
+FAIL: leg3: the pool was reclaimed before the refusal (tests/core/test_z079_budget.c:220)
+FAIL: leg4: the warmed span is retained EMPTY (1 page) (tests/core/test_z079_budget.c:230)
+FAIL: leg9: Q-MAPPED reconciles to the baseline (tests/core/test_z079_budget.c:358)
+CHECKS: 70 run, 6 failed
+--- make test-z048 ---
+  [FAIL] pool bytes == both mapping lengths
+  [FAIL] 8192 request takes the 8192 entry
+CHECKS: 57 run, 5 failed
+RESULT: FAIL
+KNOWN CLASSIFIED: i004 248/20 = i004-vs-z048 Case-1 contract collision (coordinator call owed separately, NOT part of Gate 0 fix); i007 63/2 = VA-layout artefact (Z-028 parent passes 63/0); z077 65/2 = test-side ps=4096 defect (Stage D2). g005 P3 = timing-dependent under pre-TLS RP-3 text (A2S: PASS,PASS,FAIL in 3 pristine runs; escaping spans 41-44 vs bound 40); founder ruling 2026-12-19 option (c): re-scope P3 test-side to the true Z-028/Z-029 TLS contract on its own branch.

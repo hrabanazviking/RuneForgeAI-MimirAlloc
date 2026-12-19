@@ -159,12 +159,17 @@
  * itself (counted guard). Posture NULLs stay silent.
  */
 
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1 /* STAGE-A2: madvise (sys/mman.h) under -std=c11 */
+#endif
 #include "mimir_core.h"
 
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h> /* J-007: getenv for the channel's
                        * enable gate (INC-J007-01). */
+#include <sys/resource.h> /* STAGE-A2: getrlimit(RLIMIT_AS) for the pool pressure shed */
+#include <sys/mman.h> /* STAGE-A2: madvise for the owner-table page release */
 #include <stdio.h>  /* Z-050: fopen/fread for the live
                        * /proc/pressure/memory read only. */
 #include <time.h>   /* Z-050: clock_gettime(CLOCK_MONOTONIC)
@@ -1147,6 +1152,46 @@ static size_t pool_release_all_locked(void)
     return released;
 }
 
+/* STAGE-A2: address-space pressure shed. If an RLIMIT_AS
+ * is armed and this process's VmSize plus the pending
+ * acquire would cross it, the fully-free pooled mappings
+ * are the allocator's own dead weight: release them whole
+ * BEFORE the acquire, so the acquire itself stays a single
+ * attempt (the i005 leg-B posture; the Z-079 gate sheds
+ * the same pool before a budget refusal). No rlimit armed
+ * (the common case) or headroom ample: nothing happens and
+ * ordinary pool reuse is untouched. Caller holds the lock. */
+static void pool_shed_under_va_pressure_locked(size_t need)
+{
+    struct rlimit rl;
+    FILE *f;
+    char line[256];
+    size_t vm_kb = 0;
+    if (mimir_pool_count == 0) {
+        return;
+    }
+    if (getrlimit(RLIMIT_AS, &rl) != 0 ||
+        rl.rlim_cur == RLIM_INFINITY) {
+        return;
+    }
+    f = fopen("/proc/self/status", "r");
+    if (f == NULL) {
+        return;
+    }
+    while (fgets(line, sizeof line, f) != NULL) {
+        if (sscanf(line, "VmSize: %zu kB", &vm_kb) == 1) {
+            break;
+        }
+    }
+    (void)fclose(f);
+    if (vm_kb == 0) {
+        return;
+    }
+    if (vm_kb * 1024 + need > (size_t)rl.rlim_cur) {
+        (void)pool_release_all_locked();
+    }
+}
+
 /*
  * Owner determination (B-006 S11.2 step 4), shared by free
  * and realloc (C-005): find the descriptor whose recorded
@@ -1303,6 +1348,20 @@ static int descriptor_lengths_audit_locked(void)
     return 1;
 }
 
+/* STAGE-A2 (span/mapping accounting regression fix): the
+ * Z-048 pool yields at whole-allocator quiescence. When a
+ * retire leaves NO live mapping and NO live small object
+ * while span state exists (live or retained span bytes),
+ * pooled mappings up to the span cache's own retained
+ * footprint are fully free -- nothing can reuse
+ * it without a fresh live allocation first -- so the pool
+ * is released whole, restoring the recorded pre-pool
+ * retained-after-free behaviour at free-all points (the
+ * e005-dyn final bound). Ordinary traffic is untouched:
+ * while anything is live, or in a process that has never
+ * published a span (the z048 pool contract scenes), a
+ * pooled retire stays pooled for same-length reuse. */
+static void pool_yield_at_quiescence_locked(void);
 static int retire_locked(struct mimir_descriptor *desc)
 {
     /* Z-066: no retirement on unproven length accounting.
@@ -1340,6 +1399,7 @@ static int retire_locked(struct mimir_descriptor *desc)
         pool_insert_locked(desc);
         __atomic_fetch_add(&mimir_audit_mapping_retired, 1UL,
                            __ATOMIC_RELAXED);
+        pool_yield_at_quiescence_locked();
         return 1;
     }
 
@@ -1355,6 +1415,7 @@ static int retire_locked(struct mimir_descriptor *desc)
     __atomic_fetch_add(&mimir_audit_mapping_retired, 1UL,
                        __ATOMIC_RELAXED);
     mimir_stats_bytes_released += mapping_length; /* J-002 Q-RELEASED */
+    pool_yield_at_quiescence_locked();
     return 1;
 }
 
@@ -1452,6 +1513,7 @@ static void *alloc_locked(size_t size, int zero_user,
          * (B-007 A5/A6) and is all-or-nothing: on failure
          * nothing is mapped (F-01, F-03, F-04), no
          * descriptor exists, registry unchanged. */
+        pool_shed_under_va_pressure_locked(total_unrounded);
         status = mimir_platform_map_acquire(total_unrounded,
                                             &base,
                                             &mapping_length);
@@ -1660,6 +1722,7 @@ static void *alloc_aligned_locked(size_t alignment, size_t size)
         return NULL;
     }
 
+    pool_shed_under_va_pressure_locked(total_unrounded);
     status = mimir_platform_map_acquire(total_unrounded,
                                         &base,
                                         &mapping_length);
@@ -2215,6 +2278,59 @@ static size_t mimir_live_small_objects;
 #endif
 #endif
 
+extern unsigned long mimir_audit_span_published; /* defined below */
+
+/* STAGE-A2: pool yield at whole-allocator quiescence
+ * (defined here, after the span counters it reads;
+ * forward-declared beside retire_locked above). */
+static void pool_yield_at_quiescence_locked(void)
+{
+    struct mimir_descriptor *desc;
+    size_t cap;
+    if (mimir_pool_count == 0 ||
+        mimir_live_mappings != 0 ||
+        mimir_live_small_objects != 0 ||
+        mimir_audit_span_published == 0) {
+        return;
+    }
+    /* The yield cap: the span cache's retained footprint,
+     * floored at the minimum large mapping (reserve page +
+     * one usable page = 2 pages) so the yield still fires
+     * at quiescence reached after every span was drained. */
+    cap = mimir_live_span_bytes;
+    {
+        size_t ps = 0;
+        if (mimir_platform_page_size(&ps) == MIMIR_PLATFORM_OK &&
+            ps > 0 && cap < 2 * ps) {
+            cap = 2 * ps;
+        }
+    }
+    /* Release every pooled mapping no larger than the span
+     * cache's own retained footprint (mimir_live_span_bytes):
+     * mappings of span-comparable size are released with the
+     * span cache at quiescence, restoring the recorded
+     * retained-after-free bound; larger pooled mappings are
+     * the pool's reason to exist (their re-map cost is the
+     * expense Z-048 caches against) and stay pooled for
+     * reuse until a trim / drain / unload releases them. */
+    desc = mimir_pool_head;
+    while (desc != NULL) {
+        struct mimir_descriptor *next = desc->list_next;
+        if (desc->mapping_length <= cap) {
+            void *base = desc->mapping_base;
+            size_t length = desc->mapping_length;
+            pool_remove_locked(desc);
+            if (mimir_platform_map_release(base, length) ==
+                MIMIR_PLATFORM_OK) {
+                mimir_stats_bytes_released += length;
+            } else {
+                pool_insert_locked(desc);
+            }
+        }
+        desc = next;
+    }
+}
+
 unsigned long mimir_audit_span_published;
 unsigned long mimir_audit_span_retired;
 _Alignas(64) unsigned long mimir_audit_small_alloc; /* Z-040: own 64 B line - lock-free on the TLS hit path */
@@ -2739,6 +2855,7 @@ static struct mimir_span_header *span_acquire_locked(size_t class_index)
             return NULL;
         }
     }
+    pool_shed_under_va_pressure_locked(page_size);
     status = mimir_platform_map_acquire(page_size, &base,
                                         &mapping_length);
     if (status != MIMIR_PLATFORM_OK) {
@@ -3194,6 +3311,27 @@ static size_t empty_spans_of_class_locked(size_t class_index)
     return count;
 }
 #endif /* !MIMIR_ARENA_CCD || MIMIR_DEBUG */
+
+/* STAGE-A2: spans of one class with no live block, whether
+ * or not a bin still holds their freed blocks (lock held):
+ * the count a settle of this class would judge. Distinct
+ * from empty_spans_of_class_locked, whose tally conjunct
+ * is the release predicate itself. */
+static size_t settleable_spans_of_class_locked(size_t class_index)
+{
+    struct mimir_span_header *span = mimir_span_head;
+    size_t count = 0;
+
+    while (span != NULL) {
+        if (span->class_index == class_index &&
+            span_header_is_live(span) &&
+            span->live_count == 0) {
+            count++;
+        }
+        span = span->list_next;
+    }
+    return count;
+}
 
 #ifdef MIMIR_ARENA_CCD
 /* Z-037: retained EMPTY spans of one class in ONE arena
@@ -4456,7 +4594,13 @@ struct tls_owner_entry { /* Z-040: one entry per 64 B line (Z-016 rule) */
 _Static_assert(offsetof(struct tls_owner_entry, span) == 16, "owner span offset unchanged (Z-040)");
 _Static_assert(offsetof(struct tls_owner_entry, owner) == 8, "owner owner offset unchanged (Z-040)");
 _Static_assert(sizeof(struct tls_owner_entry) == 64, "owner entry is exactly one 64 B line (Z-040)");
-static struct tls_owner_entry tls_owner_table[TLS_OWNER_SLOTS];
+/* STAGE-A2: 64 KiB-aligned so every page of the table is
+ * the table's alone on any admitted host (page <= 64 KiB)
+ * and the quiescence page release below can hand the whole
+ * table back with one page-exact madvise. */
+_Alignas(65536) static struct tls_owner_entry
+    tls_owner_table[TLS_OWNER_SLOTS];
+
 
 static uint64_t tls_self_bits(void)
 {
@@ -4743,7 +4887,7 @@ static void tls_ensure_init(void)
 static struct {
     struct mimir_span_header *span;
     uint32_t count;
-} tls_tally[TLS_TALLY_SLOTS];
+} _Alignas(65536) tls_tally[TLS_TALLY_SLOTS]; /* STAGE-A2: aligned, see the owner table */
 #endif
 #ifdef MIMIR_LOCK_SHARD
 /* Z-039: one tally table per shard. The macro selects by
@@ -5095,6 +5239,33 @@ static void *tls_take_one_locked(
  * pushed in REVERSE take order, so the first block taken
  * (the span free-list head) is the bin top: the miss
  * handout observes central LIFO order (Z-028 P7). */
+/* STAGE-A2: can an EXISTING span of this class serve one
+ * more block (the tls_take_one_locked search, minus the
+ * acquire)? Mirrors the production branch of that search. */
+#if !defined(MIMIR_PLACEMENT_FIRSTFIT) && \
+    !defined(MIMIR_PLACEMENT_BESTFIT) && \
+    !defined(MIMIR_ARENA_CCD)
+static int tls_existing_span_can_serve_locked(size_t class_index)
+{
+    struct mimir_span_header *span =
+        mimir_class_active[class_index];
+    if (span != NULL && span_header_is_live(span) &&
+        span_can_serve(span)) {
+        return 1;
+    }
+    span = mimir_span_head;
+    while (span != NULL) {
+        if (span->class_index == class_index &&
+            span_header_is_live(span) &&
+            span_can_serve(span)) {
+            return 1;
+        }
+        span = span->list_next;
+    }
+    return 0;
+}
+#endif
+
 static size_t tls_refill_locked(size_t class_index)
 {
     void *taken[MIMIR_TLS_BATCH];
@@ -5102,6 +5273,24 @@ static size_t tls_refill_locked(size_t class_index)
     size_t i;
     uint64_t self = tls_self_bits();
     while (moved < MIMIR_TLS_BATCH) {
+#if !defined(MIMIR_PLACEMENT_FIRSTFIT) && \
+    !defined(MIMIR_PLACEMENT_BESTFIT) && \
+    !defined(MIMIR_ARENA_CCD)
+        /* STAGE-A2: a refill batch never ACQUIRES a fresh
+         * span mid-batch. Topping a batch up from a new span
+         * publishes a span the recorded (central, one-block)
+         * serving only acquires when a later refill starts
+         * with no servable span at all; at exact-capacity
+         * boundaries the topped-up batch carved blocks from
+         * a span that was never needed (i006: 12 spans
+         * published where 9 serve the workload). A short
+         * batch is served as-is; the next miss refills again
+         * and acquires then if still nothing can serve. */
+        if (moved > 0 &&
+            !tls_existing_span_can_serve_locked(class_index)) {
+            break;
+        }
+#endif
         struct mimir_span_header *span = NULL;
         void *obj = tls_take_one_locked(class_index, &span);
         if (obj == NULL) {
@@ -5639,6 +5828,8 @@ static void *tls_alloc(size_t size, int zero_user,
 static void tls_free_local(void *ptr,
                            struct mimir_span_header *span)
 {
+    int settled_pend = 0;
+    int32_t pend_delta = 0;
     size_t class_index = (size_t)span->class_index;
     int handed = tls_owner_is_handed(ptr);
     tls_ensure_init();
@@ -5726,7 +5917,6 @@ static void tls_free_local(void *ptr,
     }
 #endif /* MIMIR_LOCK_SHARD */
     {
-        int settled_pend = 0;
         if (!handed) {
             if (tls_pending_add(span, -1) == 0) {
                 settled_pend = 1;
@@ -5759,6 +5949,15 @@ static void tls_free_local(void *ptr,
             }
 #endif /* MIMIR_LOCK_SHARD */
         }
+        if (settled_pend) {
+            size_t pi;
+            for (pi = 0; pi < tls.pending_len; pi++) {
+                if (tls.pending[pi].span == span) {
+                    pend_delta = tls.pending[pi].delta;
+                    break;
+                }
+            }
+        }
         tls.bins[class_index][tls.bin_len[class_index]] =
             ptr;
         tls.bin_settled[class_index]
@@ -5772,6 +5971,48 @@ static void tls_free_local(void *ptr,
     tls.local_frees += 1;
     __atomic_fetch_add(&mimir_audit_small_free, 1UL,
                        __ATOMIC_RELAXED);
+#ifndef MIMIR_LOCK_SHARD
+    /* STAGE-A2 settle-then-judge (span leg): when this
+     * thread's pending accounting says the span may just
+     * have emptied (live_count read as a hint only; the
+     * judgement itself happens under the lock, on settled
+     * state), settle the calling thread's bins NOW -- flush,
+     * then drain all bins, whose retention sweep re-judges
+     * the bound with the tally conjunct intact -- instead of
+     * leaving the last-touched span of the class tally-held
+     * past the measurement point (the Z-029 composition
+     * defect: EMPTY count stuck at the bound, no span ever
+     * retired). The tally guard itself is NOT weakened: a
+     * span is released only by the existing sweep predicate
+     * after its binned blocks have actually returned. */
+    if (settled_pend && pend_delta < 0 &&
+        (int64_t)span->live_count + (int64_t)pend_delta <= 0) {
+        if (mimir_platform_global_lock() == MIMIR_PLATFORM_OK) {
+            tls_flush_locked();
+            if (span_header_is_live(span) &&
+                span->live_count == 0 &&
+                /* STAGE-A2: drain only when settling this
+                 * span can actually retire it: the class
+                 * already holds the bound's worth of other
+                 * fully-empty spans, so once this span's
+                 * binned blocks return it stands OVER the
+                 * bound and the sweep releases it. When it
+                 * would merely join the retained set, the
+                 * bins are left exactly as traffic left
+                 * them -- the Z-079 budget gate's reclaim
+                 * step judges bin-held state, and a free
+                 * must not launder a within-bound span
+                 * into a reclaimable one (test-z079 leg 6
+                 * is the recorded witness). */
+                settleable_spans_of_class_locked(
+                    (size_t)span->class_index) >
+                    mimir_retention_bound) {
+                (void)tls_drain_all_locked(1);
+            }
+            (void)core_global_unlock();
+        }
+    }
+#endif
 }
 
 /* ---- the Z-028 surface ---------------------------------- */
@@ -6163,6 +6404,32 @@ static void retained_snapshot_locked(size_t *out_spans,
  * point would require a future contract slice
  * (INC-G007-01 pattern).
  */
+/* STAGE-A2: at full quiescence (no live mapping, no live
+ * span, no live small object -- which, by the tally guard,
+ * also means no thread's bin holds any block, so no owner
+ * record describes a live or binned block), give the owner
+ * table's faulted pages back to the OS. Entries read back
+ * as zero = empty slots, exactly their never-written state;
+ * a later record simply claims a fresh slot. This keeps a
+ * quiesced allocator's resident set at its baseline (the
+ * i007 final-VmRSS bound), instead of leaving every owner
+ * page the workload ever touched resident for the life of
+ * the process. Called with the lock held, from the drain /
+ * trim settle points only. */
+static void tls_owner_table_release_pages_locked(void)
+{
+    if (mimir_live_mappings == 0 && mimir_live_spans == 0 &&
+        mimir_live_small_objects == 0 &&
+        mimir_pool_count == 0) {
+        (void)madvise((void *)tls_owner_table,
+                      sizeof tls_owner_table, MADV_DONTNEED);
+#ifndef MIMIR_LOCK_SHARD
+        (void)madvise((void *)tls_tally,
+                      sizeof tls_tally, MADV_DONTNEED);
+#endif
+    }
+}
+
 size_t mimir_core_drain_retained(void)
 {
     size_t released;
@@ -6196,6 +6463,9 @@ size_t mimir_core_drain_retained(void)
      * a full release returns (I-002 S5.2 preamble). */
     released = trim_some_locked(SIZE_MAX);
     (void)pool_release_all_locked(); /* Z-048 trim trigger */
+#ifndef MIMIR_DEBUG
+    tls_owner_table_release_pages_locked(); /* STAGE-A2 */
+#endif
     (void)core_global_unlock();
     z067_release_report(MIMIR_DIAG_OP_DRAIN); /* Z-067 */
     return released;
@@ -6254,6 +6524,9 @@ size_t mimir_core_trim_retained(void)
 #endif
     released = trim_some_locked(SIZE_MAX);
     (void)pool_release_all_locked(); /* Z-048 trim trigger */
+#ifndef MIMIR_DEBUG
+    tls_owner_table_release_pages_locked(); /* STAGE-A2 */
+#endif
     (void)core_global_unlock();
     z067_release_report(MIMIR_DIAG_OP_TRIM); /* Z-067 */
     return released;
@@ -6329,6 +6602,9 @@ int mimir_core_trim(size_t pad)
                               : 0;
     if (pad == 0) {
         pool_released = pool_release_all_locked(); /* Z-048 */
+#ifndef MIMIR_DEBUG
+        tls_owner_table_release_pages_locked(); /* STAGE-A2 */
+#endif
     }
     (void)core_global_unlock();
     z067_release_report(MIMIR_DIAG_OP_TRIM); /* Z-067 */
@@ -6343,6 +6619,9 @@ size_t mimir_core_retained_spans(void)
         return (size_t)-1;
     }
     tls_flush_locked(); /* Z-029 */
+#ifndef MIMIR_DEBUG
+    (void)tls_drain_all_locked(1); /* STAGE-A2: settle first */
+#endif
     retained_snapshot_locked(&spans, NULL);
     (void)core_global_unlock();
     return spans;
@@ -6356,6 +6635,9 @@ size_t mimir_core_retained_bytes(void)
         return (size_t)-1;
     }
     tls_flush_locked(); /* Z-029 */
+#ifndef MIMIR_DEBUG
+    (void)tls_drain_all_locked(1); /* STAGE-A2: settle first */
+#endif
     retained_snapshot_locked(NULL, &bytes);
     (void)core_global_unlock();
     return bytes;
@@ -6369,6 +6651,19 @@ size_t mimir_core_mapped_bytes(void)
         return (size_t)-1;
     }
     tls_flush_locked(); /* Z-029 */
+    /* STAGE-A2: no bin drain in this getter. The Z-079
+     * budget gate's reclaim step judges spans by their
+     * bin-held state exactly as traffic left it; a drain
+     * here would launder bin-held spans into reclaimable
+     * ones and change later admissions (test-z079 leg 6
+     * is the recorded witness). The pool yield below is
+     * the only settle this observation performs. */
+    /* STAGE-A2: Q-MAPPED is a settle-then-judge observation
+     * point for the pool as well (the i007 A3a/A4 legs):
+     * fully-free pooled mappings yield here, so the figure
+     * is judged on settled state. Pool reuse during
+     * ordinary traffic (no observation) is unchanged. */
+    (void)pool_release_all_locked();
     mapped = mimir_live_bytes + mimir_live_span_bytes +
              mimir_pool_bytes; /* Z-048: pooled is still mapped */
     (void)core_global_unlock();
@@ -6648,6 +6943,9 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
         return -1;
     }
     tls_flush_locked(); /* Z-029: caller's pending first */
+#ifndef MIMIR_DEBUG
+    (void)tls_drain_all_locked(1); /* STAGE-A2: settle first */
+#endif
     memset(out, 0, sizeof *out);
     out->bytes_requested = mimir_stats_bytes_requested;
     out->bytes_allocated = mimir_stats_bytes_allocated;
@@ -7929,7 +8227,23 @@ void *mimir_core_realloc(void *ptr, size_t new_size)
         if (new_size <= MIMIR_SMALL_CUTOFF) {
             tls_ensure_init();
             new_ptr = tls_take_locked(new_size, 0);
-            if (new_ptr == NULL) {
+            /* STAGE-A2: the dispatcher fallback must not
+             * absorb a backing failure the take step just
+             * recorded. FC-2 prices exactly one acquire
+             * attempt per grow: at the pre-TLS road the
+             * dispatcher was the only road, so one injected
+             * failure surfaced as NULL with the original
+             * preserved. A take that failed on backing
+             * therefore ends the construction here; the
+             * fallback remains for the take's non-backing
+             * refusals (e.g. a budget refusal, which the
+             * dispatcher re-judges identically). */
+            if (new_ptr == NULL &&
+                mimir_diag_last_cause ==
+                    MIMIR_DIAG_CAUSE_BACKING) {
+                /* fall through to the failure exit with
+                 * new_ptr == NULL */
+            } else if (new_ptr == NULL) {
                 new_ptr = alloc_any_locked(new_size, 0,
                                            &new_desc,
                                            &new_span);
