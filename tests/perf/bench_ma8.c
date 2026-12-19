@@ -174,7 +174,7 @@ int main(int argc,char **argv){
     /* external workloads may use names differing from symbol: also match by pointer presence fallback skipped */
     if(!wl){ fprintf(stderr,"unknown workload %s\n",wl_name); return 2; }
     /* validate params against spec */
-    if(wl->params) for(int i=0;wl->params[i].name;i++){ if(wl->params[i].dflt) param_set(&params,wl->params[i].name, ma8_param_get(&params,wl->params[i].name)?ma8_param_get(&params,wl->params[i].name):wl->params[i].dflt); if(wl->params[i].required && !ma8_param_get(&params,wl->params[i].name)){ fprintf(stderr,"missing required param %s\n",wl->params[i].name); return 2; } }
+    if(wl->params) for(int i=0;wl->params[i].name;i++){ if(wl->params[i].dflt && !ma8_param_get(&params,wl->params[i].name)) param_set(&params,wl->params[i].name, wl->params[i].dflt); /* MA10-R12 fix: the old form passed ma8_param_get()s pointer into param_set()s self-overwriting snprintf, emptying every user-supplied param that has a spec default (burst_count=3 arrived as burst_count=; statepage target_sessions arrived as 0 and init failed) */ if(wl->params[i].required && !ma8_param_get(&params,wl->params[i].name)){ fprintf(stderr,"missing required param %s\n",wl->params[i].name); return 2; } }
     for(int i=0;i<params.n;i++){ int known=0; if(wl->params) for(int j=0;wl->params[j].name;j++) if(!strcmp(params.kv[i].k,wl->params[j].name)) known=1; if(!known && strncmp(params.kv[i].k,"__",2)){ fprintf(stderr,"unknown --param %s for workload %s\n",params.kv[i].k,wl_name); return 2; } }
     char sb[32]; snprintf(sb,sizeof sb,"%llu",(unsigned long long)sample_every); param_set(&params,"__sample_every",sb);
     /* bench lock: exclusive non-blocking flock */

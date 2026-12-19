@@ -2835,7 +2835,7 @@ test-ma4-contract:
 # MA8 (churn harness, slice MA8-S3): one binary, CLI backend select.
 # Bench TUs at -O2; allocator objects keep shipped CFLAGS via $(LIBOBJS).
 # Standalone, NOT in `make test`.
-MA8OBJS = $(BUILD)/bench_ma8.o $(BUILD)/bench_ma8_hist.o $(BUILD)/bench_ma8_stats.o $(BUILD)/bench_ma8_wl_statepage.o $(BUILD)/bench_ma8_wl_kvspill.o
+MA8OBJS = $(BUILD)/bench_ma8.o $(BUILD)/bench_ma8_hist.o $(BUILD)/bench_ma8_stats.o $(BUILD)/bench_ma8_wl_statepage.o $(BUILD)/bench_ma8_wl_statepage_adapter.o $(BUILD)/bench_ma8_wl_kvspill.o
 $(BUILD)/bench_ma8.o: tests/perf/bench_ma8.c tests/perf/bench_ma8_core.h tests/perf/bench_ma8_hist.h tests/perf/bench_ma8_stats.h | $(BUILD)
 	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8.c -o $@
 $(BUILD)/bench_ma8_hist.o: tests/perf/bench_ma8_hist.c tests/perf/bench_ma8_hist.h | $(BUILD)
@@ -2844,6 +2844,8 @@ $(BUILD)/bench_ma8_stats.o: tests/perf/bench_ma8_stats.c tests/perf/bench_ma8_st
 	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8_stats.c -o $@
 $(BUILD)/bench_ma8_wl_statepage.o: tests/perf/bench_ma8_wl_statepage.c tests/perf/bench_ma8_wl_statepage.h tests/perf/bench_ma8_core.h | $(BUILD)
 	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8_wl_statepage.c -o $@
+$(BUILD)/bench_ma8_wl_statepage_adapter.o: tests/perf/bench_ma8_wl_statepage_adapter.c tests/perf/bench_ma8_core.h | $(BUILD)
+	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8_wl_statepage_adapter.c -o $@
 $(BUILD)/bench_ma8_wl_kvspill.o: tests/perf/bench_ma8_wl_kvspill.c tests/perf/bench_ma8_core.h | $(BUILD)
 	$(CC) $(CFLAGS) -O2 -c tests/perf/bench_ma8_wl_kvspill.c -o $@
 $(BUILD)/bench_ma8: $(LIBOBJS) $(MA8OBJS)
