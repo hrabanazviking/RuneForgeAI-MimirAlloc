@@ -219,5 +219,32 @@ int mimir_platform_map_decommit(void *base, size_t length);
 /* Live host available bytes (MemAvailable form), read at call
  * time, never cached. */
 int mimir_platform_host_available_bytes(uint64_t *out_bytes);
+/*
+ * MA4-W11 (additive, W15 R9): aligned mapping acquire for the KV
+ * host-spill arena. Over-maps and trims head/tail INSIDE L6 and
+ * returns a base aligned to `alignment` (a power of two, at least
+ * the system page size) with *out_length the exact page-rounded
+ * length of requested_bytes; the returned pair is releasable by
+ * mimir_platform_map_release unchanged. Upper layers never call
+ * mmap/madvise themselves. Failures: ERR_INVALID (bad arguments,
+ * alignment not a power of two >= page size), ERR_OVERFLOW
+ * (checked arithmetic), ERR_PAGESIZE, ERR_MAP (OS acquire or a
+ * trim release failed; nothing remains mapped on failure).
+ */
+int mimir_platform_map_acquire_aligned(size_t requested_bytes,
+                                       size_t alignment,
+                                       void **out_base,
+                                       size_t *out_length);
+
+/*
+ * MA4-W11 (additive, W15 R9): decommit a live mapping's pages in
+ * place (MADV_DONTNEED semantics): the mapping and its address
+ * range survive, the pages' contents are discarded and re-fault
+ * as zero. base must be non-NULL and length a non-zero whole
+ * number of system pages (the granularity of this facility).
+ * Failures: ERR_INVALID, ERR_PAGESIZE, ERR_MAP (OS call failed;
+ * the mapping is unchanged in extent either way).
+ */
+int mimir_platform_map_decommit_inplace(void *base, size_t length);
 
 #endif /* MIMIR_PLATFORM_H */
