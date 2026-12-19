@@ -655,20 +655,58 @@ static void mimir_stats_note_posture(void)
  */
 #define MIMIR_UARENA_MAX ((uint32_t)16) /* ids 0..15; 0 = default */
 #define MIMIR_UARENA_SLOTS ((size_t)16384)
+#define MIMIR_UARENA_MAX_THRESHOLDS ((uint32_t)8) /* W9 N=8 */
+struct mimir_uarena_threshold {
+    uint64_t basis_points; /* in (0, UINT64_MAX], increasing */
+    uint64_t band_above;   /* band reported at/above this bp */
+};
+struct mimir_uarena_last_refusal { /* W6 S4.2 / W9 S1.4 */
+    uint64_t seq;          /* process-wide monotone, no clock */
+    uint64_t requested_bytes;
+    uint64_t cost_bytes;
+    uint64_t mapped_before;
+    uint64_t projected_bytes; /* post-shed projection judged */
+    uint64_t budget_bytes;
+    uint64_t shed_bytes;
+    uint64_t reason;       /* MIMIR_REFUSAL_REASON_* */
+    uint64_t valid;        /* 0 until the first refusal */
+};
 struct mimir_uarena_record {
     uint32_t in_use;              /* slot 0: always 1 */
     uint64_t budget_mapped_bytes; /* 0 = unset/unlimited */
     uint64_t mapped_bytes;        /* incremental, see above */
-    uint64_t live_bytes;          /* snapshot-walk filled */
-    uint64_t cached_bytes;        /* snapshot-walk filled */
+    uint64_t live_bytes;          /* snapshot filled */
+    uint64_t cached_bytes;        /* snapshot filled */
     uint64_t peak_mapped;
     uint64_t refused_budget;
     uint64_t refused_os;
     uint64_t shed_events;
     uint64_t shed_bytes;
+    /* MA5-W13: the four W6 terms of mapped_bytes, each
+     * maintained incrementally under the lock at the same
+     * points that move its global twin (W6 S3.4), so the
+     * snapshot is an O(1) counter copy -- no registry walk.
+     * mapped_bytes(a) = live_map + live_span + retained_span
+     * + pooled_map, disjoint by construction (W6 S1.2). */
+    uint64_t live_map_bytes;
+    uint64_t live_span_bytes;     /* spans with live_count > 0 */
+    uint64_t retained_span_bytes; /* spans with live_count == 0 */
+    uint64_t pooled_map_bytes;
+    uint64_t live_objects_cnt;
+    uint64_t live_mappings_cnt;
+    uint64_t live_spans_cnt;
+    uint64_t empty_spans_cnt;
+    /* MA5-W13 (W9): caller-registered band thresholds and
+     * the last-refusal record (arena 0 = the shipped Z-079
+     * gate's refusals; other arenas fill when W12's per-arena
+     * admission lands). */
+    struct mimir_uarena_threshold thresholds[MIMIR_UARENA_MAX_THRESHOLDS];
+    uint32_t threshold_count;
+    uint32_t reserved32;
+    struct mimir_uarena_last_refusal last_refusal;
 };
 static struct mimir_uarena_record mimir_u_arenas[MIMIR_UARENA_MAX] = {
-    { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 } /* arena 0: the default */
+    { .in_use = 1 } /* arena 0: the default; rest zero */
 };
 /* Z-079: the global budget scalar is arena 0's field now. */
 #define mimir_budget_mapped_bytes (mimir_u_arenas[0].budget_mapped_bytes)
@@ -748,6 +786,39 @@ static void uarena_mapped_sub_locked(uint32_t a, uint64_t n)
         mimir_u_arenas[a].mapped_bytes >= n ? n
                                             : mimir_u_arenas[a].mapped_bytes;
 }
+/* MA5-W13 helpers (lock held): the four-term counters.
+ * live_map moves at descriptor publication/retirement and
+ * at mremap growth (count_delta 0 there: no new mapping). */
+static void uarena_live_map_add_locked(uint32_t a, uint64_t n,
+                                       int count_delta)
+{
+    if (a >= MIMIR_UARENA_MAX) { a = 0; }
+    mimir_u_arenas[a].live_map_bytes += n;
+    if (count_delta > 0) { mimir_u_arenas[a].live_mappings_cnt += 1; }
+}
+static void uarena_live_map_sub_locked(uint32_t a, uint64_t n)
+{
+    if (a >= MIMIR_UARENA_MAX) { a = 0; }
+    mimir_u_arenas[a].live_map_bytes -=
+        mimir_u_arenas[a].live_map_bytes >= n ? n
+                                              : mimir_u_arenas[a].live_map_bytes;
+    if (mimir_u_arenas[a].live_mappings_cnt > 0) {
+        mimir_u_arenas[a].live_mappings_cnt -= 1;
+    }
+}
+static uint64_t uarena_sat_sub(uint64_t x, uint64_t y)
+{
+    return x >= y ? x - y : 0;
+}
+/* Process-wide refusal sequence (W6 S4.4): incremented
+ * under the lock once per gate refusal; no clock exists in
+ * L6, so ordering is carried by this counter, never time. */
+static uint64_t mimir_uarena_refusal_seq;
+/* The requesting size of the in-flight gate judgement, set
+ * by each gate call site on its own thread before calling
+ * budget_admit_locked (span sites record the class size:
+ * span_acquire_locked receives no request size). */
+static _Thread_local uint64_t mimir_uarena_refusal_requested;
 /* (moved into mimir_u_arenas[0] above; the name is a macro now) */
 _Alignas(64) static uint64_t mimir_stats_budget_failures; /* Z-079: own 64 B line - post-unlock atomic (Z-016 rule) */
 static _Thread_local int mimir_budget_refused;
@@ -1234,6 +1305,15 @@ static void pool_insert_locked(struct mimir_descriptor *desc)
     mimir_pool_head = desc;
     mimir_pool_count += 1;
     mimir_pool_bytes += desc->mapping_length;
+    {   /* MA5-W13: pooled term of the owner's four-term
+         * mapped_bytes (W6 U3). Registration survives
+         * pooling, so the owner is readable here. */
+        uint32_t po = uarena_of_key(desc);
+        if (po < MIMIR_UARENA_MAX) {
+            mimir_u_arenas[po].pooled_map_bytes +=
+                (uint64_t)desc->mapping_length;
+        }
+    }
 }
 
 static void pool_remove_locked(struct mimir_descriptor *desc)
@@ -1250,6 +1330,14 @@ static void pool_remove_locked(struct mimir_descriptor *desc)
     desc->list_prev = NULL;
     mimir_pool_count -= 1;
     mimir_pool_bytes -= desc->mapping_length;
+    {   /* MA5-W13: pooled term leaves with the descriptor. */
+        uint32_t po = uarena_of_key(desc);
+        if (po < MIMIR_UARENA_MAX) {
+            mimir_u_arenas[po].pooled_map_bytes =
+                uarena_sat_sub(mimir_u_arenas[po].pooled_map_bytes,
+                               (uint64_t)desc->mapping_length);
+        }
+    }
 }
 
 /* Take a pooled mapping of exactly want_length out of the
@@ -1502,6 +1590,8 @@ static int retire_locked(struct mimir_descriptor *desc)
         mapping_length <= MIMIR_POOL_MAX_BYTES - mimir_pool_bytes) {
         desc->state = MIMIR_STATE_POOLED;
         pool_insert_locked(desc);
+        uarena_live_map_sub_locked(retire_owner,
+                                   (uint64_t)mapping_length); /* MA5-W13 */
         __atomic_fetch_add(&mimir_audit_mapping_retired, 1UL,
                            __ATOMIC_RELAXED);
         return 1;
@@ -1518,6 +1608,8 @@ static int retire_locked(struct mimir_descriptor *desc)
     }
     uarena_mapped_sub_locked(retire_owner,
                              (uint64_t)mapping_length); /* MA5-W11 */
+    uarena_live_map_sub_locked(retire_owner,
+                               (uint64_t)mapping_length); /* MA5-W13 */
     uarena_unregister_key(desc); /* MA5-W11 */
     __atomic_fetch_add(&mimir_audit_mapping_retired, 1UL,
                        __ATOMIC_RELAXED);
@@ -1608,6 +1700,7 @@ static void *alloc_locked(size_t size, int zero_user,
          * A refusal publishes nothing, acquires nothing,
          * and returns NULL with the refusal flag set; the
          * entry point counts Q-REFUSED-BUDGET (D-014). */
+        mimir_uarena_refusal_requested = (uint64_t)size; /* MA5-W13 */
         if (total_unrounded <= SIZE_MAX - (page_size - 1) &&
             !budget_admit_locked(
                 ((total_unrounded + page_size - 1) /
@@ -1740,6 +1833,8 @@ static void *alloc_locked(size_t size, int zero_user,
         uarena_register_key(desc, mimir_uarena_hint);
         uarena_mapped_add_locked(mimir_uarena_hint,
                                  (uint64_t)mapping_length);
+        uarena_live_map_add_locked(mimir_uarena_hint,
+                                   (uint64_t)mapping_length, 1);
     }
     __atomic_fetch_add(&mimir_audit_alloc_published, 1UL,
                        __ATOMIC_RELAXED);
@@ -1834,6 +1929,7 @@ static void *alloc_aligned_locked(size_t alignment, size_t size)
      * the fresh mapping grows Q-MAPPED by its checked
      * page round-up; a refusal acquires and publishes
      * nothing and returns NULL with the flag set. */
+    mimir_uarena_refusal_requested = (uint64_t)size; /* MA5-W13 */
     if (total_unrounded <= SIZE_MAX - (page_size - 1) &&
         !budget_admit_locked(
             ((total_unrounded + page_size - 1) /
@@ -1903,6 +1999,8 @@ static void *alloc_aligned_locked(size_t alignment, size_t size)
     uarena_register_key(desc, mimir_uarena_hint); /* MA5-W11 */
     uarena_mapped_add_locked(mimir_uarena_hint,
                              (uint64_t)mapping_length); /* MA5-W11 */
+    uarena_live_map_add_locked(mimir_uarena_hint,
+                               (uint64_t)mapping_length, 1); /* MA5-W13 */
     __atomic_fetch_add(&mimir_audit_alloc_published, 1UL,
                        __ATOMIC_RELAXED);
     mimir_stats_bytes_requested += size;
@@ -2870,6 +2968,46 @@ static void mimir_stats_peak_update_locked(void)
 static int arena_register(struct mimir_span_header *span,
                           size_t arena);
 #endif
+/* MA5-W13 (lock held): one live_count transition of one
+ * span, called immediately after every mutation site that
+ * is paired with a mimir_live_small_objects mutation (the
+ * complete set: small_alloc_locked, both small_free_locked
+ * courses, tls_flush_locked (pending + handed courses),
+ * tls_account_publication_locked, tls_retire_locked, and
+ * the two tls_free_local direct-account fallbacks). Moves
+ * the span's page between the retained and live terms on
+ * the 0<->positive edges and keeps live_objects exact;
+ * mapped_bytes does not move (W6 U6). */
+static void uarena_span_delta_locked(struct mimir_span_header *span,
+                                     int64_t delta)
+{
+    uint32_t a = uarena_of_key(span);
+    int64_t new_count;
+    int64_t old_count;
+    if (a >= MIMIR_UARENA_MAX || delta == 0) { return; }
+    new_count = (int64_t)span->live_count;
+    old_count = new_count - delta;
+    mimir_u_arenas[a].live_objects_cnt = (uint64_t)(
+        (int64_t)mimir_u_arenas[a].live_objects_cnt + delta);
+    if (old_count == 0 && new_count > 0) {
+        mimir_u_arenas[a].retained_span_bytes = uarena_sat_sub(
+            mimir_u_arenas[a].retained_span_bytes,
+            (uint64_t)span->mapping_length);
+        mimir_u_arenas[a].live_span_bytes +=
+            (uint64_t)span->mapping_length;
+        if (mimir_u_arenas[a].empty_spans_cnt > 0) {
+            mimir_u_arenas[a].empty_spans_cnt -= 1;
+        }
+    } else if (old_count > 0 && new_count == 0) {
+        mimir_u_arenas[a].live_span_bytes = uarena_sat_sub(
+            mimir_u_arenas[a].live_span_bytes,
+            (uint64_t)span->mapping_length);
+        mimir_u_arenas[a].retained_span_bytes +=
+            (uint64_t)span->mapping_length;
+        mimir_u_arenas[a].empty_spans_cnt += 1;
+    }
+}
+
 static struct mimir_span_header *span_acquire_locked(size_t class_index)
 {
 #ifdef MIMIR_LOCK_SHARD
@@ -2913,6 +3051,11 @@ static struct mimir_span_header *span_acquire_locked(size_t class_index)
             budget_len += page_size;
         }
 #endif
+        /* MA5-W13: span_acquire_locked receives no request
+         * size; the record carries the class size, the
+         * granularity the gate judged at. */
+        mimir_uarena_refusal_requested =
+            (uint64_t)mimir_class_sizes[class_index];
         if (!budget_admit_locked(budget_len,
 #ifdef MIMIR_LOCK_SHARD
                                  0
@@ -2990,6 +3133,13 @@ static struct mimir_span_header *span_acquire_locked(size_t class_index)
     uarena_register_key(span, mimir_uarena_hint); /* MA5-W11 */
     uarena_mapped_add_locked(mimir_uarena_hint,
                              (uint64_t)mapping_length); /* MA5-W11 */
+    /* MA5-W13: a fresh span is born EMPTY (live_count = 0
+     * above), so it enters the retained term first (W6 U4);
+     * the serving allocation's U6 transition moves it. */
+    mimir_u_arenas[mimir_uarena_hint].retained_span_bytes +=
+        (uint64_t)mapping_length;
+    mimir_u_arenas[mimir_uarena_hint].live_spans_cnt += 1;
+    mimir_u_arenas[mimir_uarena_hint].empty_spans_cnt += 1;
     span_registry_insert(span);
     mimir_live_spans += 1;
     mimir_live_span_bytes += mapping_length;
@@ -3328,6 +3478,19 @@ static int span_release_locked(struct mimir_span_header *span)
             mimir_u_arenas[span_owner].shed_events += 1;
             mimir_u_arenas[span_owner].shed_bytes +=
                 (uint64_t)mapping_length;
+            /* MA5-W13 (W6 U5): only retained spans are ever
+             * released, so the retained term and the span
+             * counts leave here, on release success only. */
+            mimir_u_arenas[span_owner].retained_span_bytes =
+                uarena_sat_sub(
+                    mimir_u_arenas[span_owner].retained_span_bytes,
+                    (uint64_t)mapping_length);
+            if (mimir_u_arenas[span_owner].empty_spans_cnt > 0) {
+                mimir_u_arenas[span_owner].empty_spans_cnt -= 1;
+            }
+            if (mimir_u_arenas[span_owner].live_spans_cnt > 0) {
+                mimir_u_arenas[span_owner].live_spans_cnt -= 1;
+            }
         }
         uarena_unregister_key(span);
     }
@@ -4280,6 +4443,7 @@ static void *small_alloc_locked(size_t size, int zero_user,
 
     span->live_count += 1;
     mimir_live_small_objects += 1;
+    uarena_span_delta_locked(span, 1); /* MA5-W13 */
     /* J-002: requested = admitted size, allocated = the
      * class extent actually granted. */
     mimir_stats_bytes_requested += size;
@@ -4337,6 +4501,7 @@ static void small_free_locked(void *ptr)
     debug_poison_fill(ptr, span->class_size);
     span->live_count -= 1;
     mimir_live_small_objects -= 1;
+    uarena_span_delta_locked(span, -1); /* MA5-W13 */
     __atomic_fetch_add(&mimir_audit_small_free, 1UL,
                        __ATOMIC_RELAXED);
     debug_quarantine_insert_locked(ptr, span);
@@ -4371,6 +4536,7 @@ static void small_free_locked(void *ptr)
 #endif
     span->live_count -= 1;
     mimir_live_small_objects -= 1;
+    uarena_span_delta_locked(span, -1); /* MA5-W13 */
     __atomic_fetch_add(&mimir_audit_small_free, 1UL,
                        __ATOMIC_RELAXED);
 
@@ -5046,6 +5212,7 @@ static void tls_flush_locked(void)
         mimir_live_small_objects =
             (size_t)((int64_t)mimir_live_small_objects +
                      delta);
+        uarena_span_delta_locked(span, delta); /* MA5-W13 */
         tally_add(span, -delta);
         if (delta < 0) {
             /* The converted units are tally-counted now:
@@ -5095,6 +5262,7 @@ static void tls_flush_locked(void)
                 tls.handed[i].span;
             span->live_count += 1;
             mimir_live_small_objects += 1;
+            uarena_span_delta_locked(span, 1); /* MA5-W13 */
             tally_add(span, -1);
             mimir_stats_bytes_requested +=
                 (uint64_t)tls.handed[i].req;
@@ -5467,6 +5635,7 @@ static void tls_account_publication_locked(
 {
     span->live_count += 1;
     mimir_live_small_objects += 1;
+    uarena_span_delta_locked(span, 1); /* MA5-W13 */
     mimir_stats_bytes_requested += size;
     mimir_stats_bytes_allocated += class_size;
     tally_add(span, -1);
@@ -5619,6 +5788,7 @@ static void tls_retire_locked(
 #endif
     span->live_count -= 1;
     mimir_live_small_objects -= 1;
+    uarena_span_delta_locked(span, -1); /* MA5-W13 */
     tally_add(span, 1);
     __atomic_fetch_add(&mimir_audit_small_free, 1UL,
                        __ATOMIC_RELAXED);
@@ -5937,6 +6107,7 @@ static void tls_free_local(void *ptr,
                 tls_flush_locked();
                 span->live_count -= 1;
                 mimir_live_small_objects -= 1;
+                uarena_span_delta_locked(span, -1); /* MA5-W13 */
                 tally_add(span, 1);
                 (void)core_global_unlock();
             }
@@ -5951,6 +6122,7 @@ static void tls_free_local(void *ptr,
                     tls_flush_locked();
                     span->live_count -= 1;
                     mimir_live_small_objects -= 1;
+                    uarena_span_delta_locked(span, -1); /* MA5-W13 */
                     tally_add(span, 1);
                     (void)core_shard_unlock(
                         shard_of_class(class_index));
@@ -6171,10 +6343,20 @@ static int budget_admit_locked(size_t new_length,
     size_t budget = mimir_budget_mapped_bytes;
     size_t mapped;
     size_t projected;
+    size_t mapped_before;
+    size_t shed_bytes = 0;
+    size_t page_size = 0;
 
     if (budget == 0) {
         return 1;
     }
+    /* MA5-W13: shed accounting for the last-refusal record
+     * only; the judgement below is byte-for-byte the shipped
+     * Z-079 procedure. Page size is read only on the
+     * budget-set path (the unset path above pays nothing). */
+    (void)mimir_platform_page_size(&page_size);
+    mapped_before = mimir_live_bytes + mimir_live_span_bytes +
+                    mimir_pool_bytes;
     for (;;) {
         mapped = mimir_live_bytes + mimir_live_span_bytes +
                  mimir_pool_bytes;
@@ -6184,11 +6366,19 @@ static int budget_admit_locked(size_t new_length,
         if (projected <= budget) {
             return 1;
         }
-        if (!may_reclaim || trim_some_locked(1) == 0) {
+        if (!may_reclaim) {
             break;
+        }
+        {
+            size_t rel = trim_some_locked(1);
+            if (rel == 0) {
+                break;
+            }
+            shed_bytes += rel * page_size;
         }
     }
     if (may_reclaim && mimir_pool_bytes > 0) {
+        shed_bytes += mimir_pool_bytes;
         (void)pool_release_all_locked();
         mapped = mimir_live_bytes + mimir_live_span_bytes +
                  mimir_pool_bytes;
@@ -6198,6 +6388,27 @@ static int budget_admit_locked(size_t new_length,
         if (projected <= budget) {
             return 1;
         }
+    }
+    /* MA5-W13 (W6 S4.2 / W9 S1.4): the last-refusal record
+     * of arena 0 -- this gate IS the default arena's gate.
+     * Written under the lock at the refusal point, read by
+     * the pressure poll as part of the same locked instant.
+     * No timestamp: L6 has no clock (W6 S4.4); refusal_seq
+     * carries the ordering. The counted tally still moves
+     * post-unlock via budget_consume_refusal (Z-079). */
+    {
+        struct mimir_uarena_last_refusal *lr =
+            &mimir_u_arenas[0].last_refusal;
+        mimir_uarena_refusal_seq += 1;
+        lr->seq = mimir_uarena_refusal_seq;
+        lr->requested_bytes = mimir_uarena_refusal_requested;
+        lr->cost_bytes = (uint64_t)new_length;
+        lr->mapped_before = (uint64_t)mapped_before;
+        lr->projected_bytes = (uint64_t)projected;
+        lr->budget_bytes = (uint64_t)budget;
+        lr->shed_bytes = (uint64_t)shed_bytes;
+        lr->reason = MIMIR_REFUSAL_REASON_BUDGET;
+        lr->valid = 1;
     }
     mimir_budget_refused = 1;
     return 0;
@@ -6314,15 +6525,61 @@ int mimir_core_arena_configure(uint32_t arena_id,
     return 0;
 }
 
+/* MA5-W13: the snapshot fill, lock held, arena known in
+ * use. ONE locked O(1) read (W8 S4.1): the four W6 terms
+ * and every count are maintained counters, copied here --
+ * at most 15 scalar loads and 4 arithmetic operations, no
+ * registry walk, no allocation, no syscall, no callback.
+ * mapped_bytes is DERIVED as the four-term sum (never a
+ * fifth stored quantity that could disagree with its
+ * terms); live_bytes = live_map + live_span and
+ * cached_bytes = retained_span + pooled_map follow W11's
+ * published field meanings. */
+static void uarena_snapshot_fill_locked(uint32_t arena_id,
+                                        struct mimir_arena_stats *tmp)
+{
+    const struct mimir_uarena_record *rec =
+        &mimir_u_arenas[arena_id];
+    uint64_t live_span_plus_retained =
+        rec->live_span_bytes + rec->retained_span_bytes;
+    memset(tmp, 0, sizeof *tmp);
+    tmp->arena_id = (uint64_t)arena_id;
+    tmp->budget_mapped_bytes = rec->budget_mapped_bytes;
+    tmp->mapped_bytes = rec->live_map_bytes +
+                        live_span_plus_retained +
+                        rec->pooled_map_bytes;
+    tmp->live_bytes = rec->live_map_bytes + rec->live_span_bytes;
+    tmp->cached_bytes = rec->retained_span_bytes +
+                        rec->pooled_map_bytes;
+    tmp->headroom_bytes =
+        tmp->budget_mapped_bytes == 0
+            ? UINT64_MAX /* unset = unlimited sentinel */
+            : (tmp->budget_mapped_bytes >= tmp->mapped_bytes
+                   ? tmp->budget_mapped_bytes - tmp->mapped_bytes
+                   : 0); /* saturating */
+    tmp->peak_mapped = rec->peak_mapped;
+    tmp->refused_budget =
+        arena_id == 0
+            ? __atomic_load_n(&mimir_stats_budget_failures,
+                              __ATOMIC_RELAXED)
+            : rec->refused_budget;
+    tmp->refused_os =
+        arena_id == 0
+            ? __atomic_load_n(&mimir_stats_alloc_failures,
+                              __ATOMIC_RELAXED)
+            : rec->refused_os;
+    tmp->shed_events = rec->shed_events;
+    tmp->shed_bytes = rec->shed_bytes;
+    tmp->live_objects = rec->live_objects_cnt;
+    tmp->live_mappings = rec->live_mappings_cnt;
+    tmp->live_spans = rec->live_spans_cnt;
+    tmp->empty_spans = rec->empty_spans_cnt;
+}
+
 int mimir_core_arena_snapshot(uint32_t arena_id,
                               struct mimir_arena_stats *out)
 {
-    struct mimir_descriptor *desc;
-    struct mimir_span_header *span;
     struct mimir_arena_stats tmp;
-    uint64_t live_map_bytes = 0;
-    uint64_t live_span_bytes = 0;
-    uint64_t cached_bytes = 0;
 
     if (out == NULL || arena_id >= MIMIR_UARENA_MAX) {
         return -1;
@@ -6334,66 +6591,177 @@ int mimir_core_arena_snapshot(uint32_t arena_id,
         (void)core_global_unlock();
         return -1; /* *out untouched */
     }
-    tls_flush_locked(); /* Z-029: live_count exact below */
-    memset(&tmp, 0, sizeof tmp);
-    tmp.arena_id = (uint64_t)arena_id;
-    desc = mimir_registry_head;
-    while (desc != NULL) {
-        if (uarena_of_key(desc) == arena_id) {
-            tmp.live_mappings += 1;
-            live_map_bytes += (uint64_t)desc->mapping_length;
-        }
-        desc = desc->list_next;
-    }
-    desc = mimir_pool_head;
-    while (desc != NULL) {
-        if (uarena_of_key(desc) == arena_id) {
-            cached_bytes += (uint64_t)desc->mapping_length;
-        }
-        desc = desc->list_next;
-    }
-    span = mimir_span_head;
-    while (span != NULL) {
-        if (uarena_of_key(span) == arena_id) {
-            tmp.live_spans += 1;
-            tmp.live_objects += (uint64_t)span->live_count;
-            if (span->live_count == 0) {
-                tmp.empty_spans += 1;
-                cached_bytes +=
-                    (uint64_t)span->mapping_length;
-            } else {
-                live_span_bytes +=
-                    (uint64_t)span->mapping_length;
-            }
-        }
-        span = span->list_next;
-    }
-    tmp.budget_mapped_bytes =
-        mimir_u_arenas[arena_id].budget_mapped_bytes;
-    tmp.mapped_bytes = mimir_u_arenas[arena_id].mapped_bytes;
-    tmp.live_bytes = live_map_bytes + live_span_bytes;
-    tmp.cached_bytes = cached_bytes;
-    tmp.headroom_bytes =
-        tmp.budget_mapped_bytes == 0
-            ? UINT64_MAX /* unset = unlimited sentinel */
-            : (tmp.budget_mapped_bytes >= tmp.mapped_bytes
-                   ? tmp.budget_mapped_bytes - tmp.mapped_bytes
-                   : 0); /* saturating */
-    tmp.peak_mapped = mimir_u_arenas[arena_id].peak_mapped;
-    tmp.refused_budget =
-        arena_id == 0
-            ? __atomic_load_n(&mimir_stats_budget_failures,
-                              __ATOMIC_RELAXED)
-            : mimir_u_arenas[arena_id].refused_budget;
-    tmp.refused_os =
-        arena_id == 0
-            ? __atomic_load_n(&mimir_stats_alloc_failures,
-                              __ATOMIC_RELAXED)
-            : mimir_u_arenas[arena_id].refused_os;
-    tmp.shed_events = mimir_u_arenas[arena_id].shed_events;
-    tmp.shed_bytes = mimir_u_arenas[arena_id].shed_bytes;
+    tls_flush_locked(); /* Z-029: settle this thread's TLS
+                         * accounting so the counters below
+                         * describe one exact instant */
+    uarena_snapshot_fill_locked(arena_id, &tmp);
     mimir_u_arenas[arena_id].live_bytes = tmp.live_bytes;
     mimir_u_arenas[arena_id].cached_bytes = tmp.cached_bytes;
+    *out = tmp;
+    (void)core_global_unlock();
+    return 0;
+}
+
+/* MA5-W13 (W9): caller-registered band thresholds.
+ * Validation (all failures change nothing): n <= 8;
+ * basis points strictly increasing, each in (0, UINT64_MAX];
+ * band values in [0, 3] and non-decreasing along the list
+ * (a later threshold may repeat a band -- an observation
+ * point -- but never lower it). Bands are FACTS at caller
+ * thresholds, never rungs: no hysteresis, no dwell, no
+ * policy lives in the allocator (W9 S1.2). */
+int mimir_core_arena_set_thresholds(
+    uint32_t arena_id, const uint64_t *basis_points,
+    const uint64_t *band_above, uint32_t count)
+{
+    uint32_t i;
+    if (arena_id >= MIMIR_UARENA_MAX || count > MIMIR_UARENA_MAX_THRESHOLDS) {
+        return -1;
+    }
+    if (count > 0 && (basis_points == NULL || band_above == NULL)) {
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        if (basis_points[i] == 0) { return -1; }
+        if (band_above[i] > MIMIR_PRESSURE_BAND_HARD) { return -1; }
+        if (i > 0 && basis_points[i] <= basis_points[i - 1]) {
+            return -1;
+        }
+        if (i > 0 && band_above[i] < band_above[i - 1]) {
+            return -1;
+        }
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return -2;
+    }
+    if (!mimir_u_arenas[arena_id].in_use) {
+        (void)core_global_unlock();
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        mimir_u_arenas[arena_id].thresholds[i].basis_points =
+            basis_points[i];
+        mimir_u_arenas[arena_id].thresholds[i].band_above =
+            band_above[i];
+    }
+    mimir_u_arenas[arena_id].threshold_count = count;
+    (void)core_global_unlock();
+    return 0;
+}
+
+int mimir_core_arena_get_thresholds(
+    uint32_t arena_id, uint64_t *basis_points_out,
+    uint64_t *band_above_out, uint32_t capacity,
+    uint32_t *count_out)
+{
+    uint32_t i;
+    uint32_t n;
+    if (count_out == NULL || arena_id >= MIMIR_UARENA_MAX) {
+        return -1;
+    }
+    if (capacity > 0 &&
+        (basis_points_out == NULL || band_above_out == NULL)) {
+        return -1;
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return -2;
+    }
+    if (!mimir_u_arenas[arena_id].in_use) {
+        (void)core_global_unlock();
+        return -1;
+    }
+    n = mimir_u_arenas[arena_id].threshold_count;
+    *count_out = n;
+    if (capacity < n) {
+        (void)core_global_unlock();
+        return -1; /* arrays untouched; count still reported */
+    }
+    for (i = 0; i < n; i++) {
+        basis_points_out[i] =
+            mimir_u_arenas[arena_id].thresholds[i].basis_points;
+        band_above_out[i] =
+            mimir_u_arenas[arena_id].thresholds[i].band_above;
+    }
+    (void)core_global_unlock();
+    return 0;
+}
+
+/* MA5-W13 (W9 S1): the pressure poll -- an EXTENSION of the
+ * snapshot, never a second snapshot: one locked read fills
+ * the embedded snapshot, then the pressure facts are
+ * derived in the same locked section. used_basis_points
+ * uses widened (128-bit) arithmetic and saturates at
+ * UINT64_MAX; budget unset => 0 BY DEFINITION, and callers
+ * must branch on budget_bytes == 0 first (W9 S1.1). Band:
+ * band_above of the highest threshold at or below the
+ * usage -- equality belongs to the upper band. No try
+ * variant exists: no L6 try-lock primitive exists at this
+ * base (see NOTES_MA5_W13). */
+int mimir_core_arena_pressure_poll(uint32_t arena_id,
+                                   struct mimir_arena_pressure *out)
+{
+    struct mimir_arena_pressure tmp;
+    const struct mimir_uarena_record *rec;
+    uint32_t i;
+
+    if (out == NULL || arena_id >= MIMIR_UARENA_MAX) {
+        return -1;
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return -1;
+    }
+    if (!mimir_u_arenas[arena_id].in_use) {
+        (void)core_global_unlock();
+        return -1; /* *out untouched */
+    }
+    tls_flush_locked(); /* Z-029, as the snapshot */
+    rec = &mimir_u_arenas[arena_id];
+    memset(&tmp, 0, sizeof tmp);
+    uarena_snapshot_fill_locked(arena_id, &tmp.snapshot);
+    if (tmp.snapshot.budget_mapped_bytes == 0) {
+        tmp.used_basis_points = 0; /* defined: no budget */
+        tmp.band = MIMIR_PRESSURE_BAND_BELOW_WATCH;
+    } else {
+        unsigned __int128 num =
+            (unsigned __int128)tmp.snapshot.mapped_bytes * 10000u;
+        uint64_t bp = (uint64_t)(num /
+                      tmp.snapshot.budget_mapped_bytes);
+        if (num / tmp.snapshot.budget_mapped_bytes > UINT64_MAX) {
+            bp = UINT64_MAX; /* saturate, never wrap */
+        }
+        tmp.used_basis_points = bp;
+        tmp.band = MIMIR_PRESSURE_BAND_BELOW_WATCH;
+        for (i = 0; i < rec->threshold_count; i++) {
+            if (bp >= rec->thresholds[i].basis_points) {
+                tmp.band = rec->thresholds[i].band_above;
+            }
+        }
+    }
+    tmp.thresholds_in_force = rec->threshold_count;
+    tmp.last_refusal_seq = rec->last_refusal.seq;
+    tmp.last_refusal_requested_bytes =
+        rec->last_refusal.requested_bytes;
+    tmp.last_refusal_cost_bytes = rec->last_refusal.cost_bytes;
+    tmp.last_refusal_mapped_bytes =
+        rec->last_refusal.mapped_before;
+    tmp.last_refusal_projected_bytes =
+        rec->last_refusal.projected_bytes;
+    tmp.last_refusal_budget_bytes = rec->last_refusal.budget_bytes;
+    tmp.last_refusal_shed_bytes = rec->last_refusal.shed_bytes;
+    tmp.last_refusal_reason = rec->last_refusal.reason;
+    /* Shed-needed estimate (W9 S1.5): shed_available is
+     * cached_bytes restated -- an UPPER bound on sheddable
+     * bytes (eligibility is a subset of retained), never a
+     * promise; the shed call's own return is the exact
+     * figure. */
+    tmp.shed_available_bytes = tmp.snapshot.cached_bytes;
+    tmp.excess_over_budget_bytes =
+        tmp.snapshot.budget_mapped_bytes == 0
+            ? 0
+            : uarena_sat_sub(tmp.snapshot.mapped_bytes,
+                             tmp.snapshot.budget_mapped_bytes);
+    tmp.shed_shortfall_bytes = uarena_sat_sub(
+        tmp.excess_over_budget_bytes, tmp.shed_available_bytes);
     *out = tmp;
     (void)core_global_unlock();
     return 0;
@@ -6416,6 +6784,18 @@ int mimir_core_arena_destroy(uint32_t arena_id)
         return -1;
     }
     tls_flush_locked(); /* Z-029 */
+    /* MA5-W13 (bug fix, found by test_ma5_snapshot): drain
+     * THIS thread's TLS bins before any release below. A
+     * binned block of one of this arena's retained spans
+     * would otherwise keep pointing into the span after
+     * span_release_locked unmaps it, and the thread-exit
+     * drain (tls_tss_destructor) would dereference the
+     * unmapped page. Draining is cache-only: binned blocks
+     * return to their spans' free lists, live_count does
+     * not move, and other arenas are unaffected but for
+     * their bins emptying early. (Other threads' bins are
+     * the caller's quiescence obligation, as before.) */
+    (void)tls_drain_all_locked(0);
     /* Live blocks refuse the destroy: NOTHING is released
      * on this path (the defined error return). */
     desc = mimir_registry_head;
@@ -8130,6 +8510,7 @@ static void *grow_mremap_locked(struct mimir_descriptor *desc,
      * and counts the refusal exactly once if it also
      * refuses (a pool-hit move grows nothing and may
      * still succeed, in which case no refusal happened). */
+    mimir_uarena_refusal_requested = (uint64_t)new_size; /* MA5-W13 */
     if (!budget_admit_locked(delta, 1)) {
         return NULL;
     }
@@ -8162,6 +8543,7 @@ static void *grow_mremap_locked(struct mimir_descriptor *desc,
             uarena_register_key(desc, grow_owner);
         }
         uarena_mapped_add_locked(grow_owner, (uint64_t)delta);
+        uarena_live_map_add_locked(grow_owner, (uint64_t)delta, 0); /* MA5-W13 */
     }
     /* J-002: the grow admits the requested delta and
      * grants the usable delta; no other counter moves
