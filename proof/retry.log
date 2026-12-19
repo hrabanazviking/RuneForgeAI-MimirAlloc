@@ -1,0 +1,58 @@
+=== attempt 1 2026-12-19T00:15:22-05:00 ===
+gate: uptime_s=1845 (need >=1800)
+gate: MemAvailable_kB=119366664 (need >104857600)
+gate: load1=0.39 nproc=32 (need load1 < nproc)
+gate: ALL PASS
+lock: held on /home/volmarr/src/.gufo-sr-gpu.lock
+gate: uptime_s=1845 (need >=1800)
+gate: MemAvailable_kB=119366160 (need >104857600)
+gate: load1=0.39 nproc=32 (need load1 < nproc)
+gate: ALL PASS
+fetch: github yrsa/ma2-port-audit-core
+From https://github.com/hrabanazviking/RuneForgeAI-MimirAlloc
+ * branch            yrsa/ma2-port-audit-core -> FETCH_HEAD
+ * [new branch]      yrsa/ma2-port-audit-core -> github/yrsa/ma2-port-audit-core
+Note: switching to 'FETCH_HEAD'.
+
+You are in 'detached HEAD' state. You can look around, make experimental
+changes and commit them, and you can discard any commits you make in this
+state without impacting any branches by switching back to a branch.
+
+If you want to create a new branch to retain commits you create, you may
+do so (now or later) by using -c with the switch command. Example:
+
+  git switch -c <new-branch-name>
+
+Or undo this operation with:
+
+  git switch -
+
+Turn off this advice by setting config variable advice.detachedHead to false
+
+HEAD is now at 6e32708 Merge branch 'yrsa/mimiralloc-team-08' into main — repo banking sweep 2026-12-10
+results written: proof/x86-64-results-6e327086500e.txt (make_test_exit=0)
+# MimirAlloc x86-64 proof battery — MA3/W13
+arch: x86_64
+commit: 6e327086500ea8aa1cd0850d82373f3cd6ffab7b
+branch-param: yrsa/ma2-port-audit-core
+date: 2026-12-19T00:15:22-05:00
+host: purpleraider
+gcc: gcc (Ubuntu 15.3.0-4ubuntu1) 15.3.0
+clang: Ubuntu clang version 22.1.8 (1ubuntu1)
+make: GNU Make 4.4.1
+cmake: cmake version 4.3.4
+uptime_s: 1845
+MemAvailable_kB: 119343432
+loadavg: 0.36 0.28 0.40 1/1278 55841
+make_test_exit: 0
+test_smoke: exit=0 | SMOKE 18/18 checks passed
+test_core: exit=0 | CHECKS: 29 run, 0 failed
+test_b007: exit=0 | CHECKS: 69 run, 0 failed
+test_c005: exit=0 | CHECKS: 95 run, 0 failed
+test_c006: exit=0 | CHECKS: 23 run, 0 failed
+test_c007: exit=0 | CHECKS: 122 run, 0 failed
+test_c008: exit=0 | CHECKS: 42 run, 0 failed, 7 skipped-not-yet
+test_d004: exit=0 | CHECKS: 4590 run, 0 failed
+TOTAL (summed per-binary): CHECKS: 4970 run, 0 failed
+test_g008: make_exit=2 | 
+attempt 1 exit=0
