@@ -833,6 +833,69 @@ int mimir_arena_snapshot(struct mimir_arena_snapshot *out);
  * fails. */
 size_t mimir_arena_current(void);
 #endif /* MIMIR_ARENA_CCD */
+/* MA5-W11 (MEMORY SWARM crew MA5, slice A): per-arena
+ * registry + accounting core. Internal only, INC-E001-07
+ * shape (b) exactly like the Z-079 budget surface: declared
+ * here, re-declared for tests only in
+ * tests/core/mimir_arena_ma5.h, bound local in the shared
+ * library (nm -D stays exactly 13). Arena 0 is the DEFAULT
+ * arena: it implicitly backs the legacy global path, its
+ * budget field IS the Z-079 global budget scalar, and it
+ * can never be destroyed. Budget quantity is per-arena
+ * mapped bytes (live mappings + live spans + retained-
+ * cached spans / pooled mappings attributable to the
+ * arena); budget 0 = unset/unlimited. This slice is
+ * registry + accounting ONLY: no per-arena admission
+ * enforcement (W12) and no shed policy (W14).
+ * - mimir_core_arena_create(budget): register a new arena,
+ *   returns its id (> 0), or -1 on lock failure / registry
+ *   full (16 arenas, ids 0..15).
+ * - mimir_core_arena_configure(id, budget): set the budget
+ *   scalar (no release performed, I-002 S3.4); 0 ok, -1
+ *   unknown id, -2 lock failure.
+ * - mimir_core_arena_destroy(id): -1 (nothing released)
+ *   when the arena holds live blocks, when id is 0 or
+ *   unknown; on an empty arena it releases the arena's
+ *   retained spans through the existing span release path
+ *   and its pooled mappings through the pool release path,
+ *   frees the record, and returns 0 (-2 lock failure).
+ * - mimir_core_arena_alloc(id, size): mimir_core_alloc
+ *   with the calling thread's serving hint set to id for
+ *   the duration of the call, so every span/mapping the
+ *   call publishes is attributed to id at the publication
+ *   points. Blocks are freed by mimir_core_free as usual:
+ *   retirement routes by the recorded owner, never by the
+ *   freeing call. NULL on unknown id or legacy failure.
+ * - mimir_core_arena_snapshot(id, out): one locked
+ *   snapshot (blocking lock, J-002 posture); -1 with *out
+ *   untouched on NULL out, unknown id, or lock failure.
+ *   headroom_bytes is saturating: budget - mapped floored
+ *   at 0, and UINT64_MAX when the budget is unset. */
+struct mimir_arena_stats {
+    uint64_t arena_id;
+    uint64_t budget_mapped_bytes;
+    uint64_t mapped_bytes;
+    uint64_t live_bytes;
+    uint64_t cached_bytes;
+    uint64_t headroom_bytes;
+    uint64_t peak_mapped;
+    uint64_t refused_budget;
+    uint64_t refused_os;
+    uint64_t shed_events;
+    uint64_t shed_bytes;
+    uint64_t live_objects;
+    uint64_t live_mappings;
+    uint64_t live_spans;
+    uint64_t empty_spans;
+};
+int mimir_core_arena_create(uint64_t budget_mapped_bytes);
+int mimir_core_arena_configure(uint32_t arena_id,
+                               uint64_t budget_mapped_bytes);
+int mimir_core_arena_destroy(uint32_t arena_id);
+int mimir_core_arena_snapshot(uint32_t arena_id,
+                              struct mimir_arena_stats *out);
+void *mimir_core_arena_alloc(uint32_t arena_id, size_t size);
+
 size_t mimir_tls_cache_bin_capacity(size_t class_index);
 size_t mimir_tls_cache_batch(size_t class_index);
 void mimir_tls_cache_drain_thread(void);
