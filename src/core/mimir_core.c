@@ -655,9 +655,11 @@ static void mimir_stats_note_posture(void)
  * and the live_* fields) and stored back into the record.
  * shed_* move only in span_release_locked /
  * pool_release_all_locked (bytes actually returned to
- * the OS through the retained-release path). This slice
- * is accounting ONLY: no per-arena admission enforcement
- * (W12) and no shed policy (W14) live here.
+ * the OS through the retained-release path). W11's slice
+ * was accounting ONLY; MA5-W12 (slice B) added the
+ * per-arena admission enforcement on this record (the
+ * generalised budget_admit_locked below); the caller-
+ * driven bounded shed surface remains W14's.
  */
 #define MIMIR_UARENA_MAX ((uint32_t)16) /* ids 0..15; 0 = default */
 #define MIMIR_UARENA_SLOTS ((size_t)16384)
@@ -757,7 +759,18 @@ static void uarena_mapped_sub_locked(uint32_t a, uint64_t n)
 /* (moved into mimir_u_arenas[0] above; the name is a macro now) */
 _Alignas(64) static uint64_t mimir_stats_budget_failures; /* Z-079: own 64 B line - post-unlock atomic (Z-016 rule) */
 static _Thread_local int mimir_budget_refused;
-static int budget_admit_locked(size_t new_length,
+/* MA5-W12: the refusal flag carries the refusing arena
+ * (W6 S4.1 / W7 G4): the gate is the only place that knows
+ * which arena refused, so it records the id alongside the
+ * flag and the post-unlock consume step increments THAT
+ * arena's refused_budget. mimir_refusals_consumed counts
+ * this thread's consumed refusals so the arena_alloc
+ * wrapper can tell a budget refusal (already counted) from
+ * an OS/arithmetic NULL (counted per-arena as refused_os). */
+static _Thread_local uint32_t mimir_budget_refused_arena;
+static _Thread_local uint64_t mimir_refusals_consumed;
+static int budget_admit_locked(uint32_t arena,
+                               size_t new_length,
                                int may_reclaim);
 
 static void mimir_stats_note_budget(void)
@@ -771,11 +784,25 @@ static void mimir_stats_note_budget(void)
  * the entry point just ran was refused by the budget. */
 static int budget_consume_refusal(void)
 {
+    uint32_t arena;
     if (!mimir_budget_refused) {
         return 0;
     }
+    arena = mimir_budget_refused_arena;
     mimir_budget_refused = 0;
+    mimir_budget_refused_arena = 0;
     mimir_stats_note_budget();
+    /* MA5-W12: the same refusal, counted once in the
+     * refusing arena's own counter (the partition sum of
+     * the per-arena counters is the global tally above,
+     * W6 invariant I6). Atomic add, post-unlock, exactly
+     * the Z-079 discipline of the global counter. */
+    if (arena < MIMIR_UARENA_MAX) {
+        __atomic_fetch_add(
+            &mimir_u_arenas[arena].refused_budget, 1ULL,
+            __ATOMIC_RELAXED);
+    }
+    mimir_refusals_consumed += 1;
     return 1;
 }
 
@@ -1390,6 +1417,53 @@ static void pool_shed_under_va_pressure_locked(size_t need)
     }
 }
 
+/* MA5-W12: release every pooled mapping attributed to ONE
+ * arena (the per-arena form of pool_release_all_locked,
+ * W7 S3 rule 5: the admission shed's pool leg is whole but
+ * own-arena only -- a pooled mapping attributed to another
+ * arena is never released, counted, or consulted here).
+ * Same discipline as the global release: each entry is
+ * unlinked and accounted BEFORE its munmap; a failed
+ * release re-pools the still-mapped entry. Returns how
+ * many mappings were actually released. */
+static size_t pool_release_arena_locked(uint32_t arena)
+{
+    size_t released = 0;
+    struct mimir_descriptor *desc = mimir_pool_head;
+    while (desc != NULL) {
+        struct mimir_descriptor *next = desc->list_next;
+        void *base;
+        size_t length;
+        uint32_t pool_owner;
+        if (uarena_of_key(desc) != arena) {
+            desc = next;
+            continue;
+        }
+        base = desc->mapping_base;
+        length = desc->mapping_length;
+        pool_owner = arena;
+        pool_remove_locked(desc);
+        if (mimir_platform_map_release(base, length) ==
+            MIMIR_PLATFORM_OK) {
+            mimir_stats_bytes_released += length;
+            uarena_mapped_sub_locked(pool_owner,
+                                     (uint64_t)length);
+            if (pool_owner < MIMIR_UARENA_MAX) {
+                mimir_u_arenas[pool_owner].shed_events += 1;
+                mimir_u_arenas[pool_owner].shed_bytes +=
+                    (uint64_t)length;
+            }
+            uarena_unregister_key(desc);
+            released += 1;
+        } else {
+            pool_insert_locked(desc);
+        }
+        desc = next;
+    }
+    return released;
+
+}
+
 /*
  * Owner determination (B-006 S11.2 step 4), shared by free
  * and realloc (C-005): find the descriptor whose recorded
@@ -1710,6 +1784,7 @@ static void *alloc_locked(size_t size, int zero_user,
          * entry point counts Q-REFUSED-BUDGET (D-014). */
         if (total_unrounded <= SIZE_MAX - (page_size - 1) &&
             !budget_admit_locked(
+                mimir_uarena_hint, /* MA5-W12: caller's arena */
                 ((total_unrounded + page_size - 1) /
                  page_size) * page_size, 1)) {
             return NULL;
@@ -1937,6 +2012,7 @@ static void *alloc_aligned_locked(size_t alignment, size_t size)
      * nothing and returns NULL with the flag set. */
     if (total_unrounded <= SIZE_MAX - (page_size - 1) &&
         !budget_admit_locked(
+            mimir_uarena_hint, /* MA5-W12: caller's arena */
             ((total_unrounded + page_size - 1) /
              page_size) * page_size, 1)) {
         return NULL;
@@ -3084,7 +3160,7 @@ static struct mimir_span_header *span_acquire_locked(size_t class_index)
             budget_len += page_size;
         }
 #endif
-        if (!budget_admit_locked(budget_len,
+        if (!budget_admit_locked(mimir_uarena_hint, budget_len,
 #ifdef MIMIR_LOCK_SHARD
                                  0
 #else
@@ -6478,7 +6554,9 @@ size_t mimir_tune_get_retention_bound(void)
  * with the next class (I-002 S5.2.4). Returns the number
  * of spans actually released.
  */
-static size_t trim_some_locked(size_t max_spans)
+static size_t trim_some_filtered_locked(size_t max_spans,
+                                        uint32_t arena_id,
+                                        int arena_filter)
 {
     size_t released = 0;
 
@@ -6498,7 +6576,14 @@ static size_t trim_some_locked(size_t max_spans)
 
             while (span != NULL) {
                 if (span->class_index == class_index &&
-                    span->live_count == 0
+                    span->live_count == 0 &&
+                    /* MA5-W12: in the filtered (admission
+                     * shed) form, only spans attributed to
+                     * the caller's own arena are victims
+                     * (W7 S3 rule 1); the unfiltered form
+                     * keeps the shipped global walk. */
+                    (!arena_filter ||
+                     uarena_of_key(span) == arena_id)
 #ifdef MIMIR_DEBUG
                     /* J-005: never a quarantine holder. */
                     && debug_span_quarantine_count_locked(span) == 0
@@ -6525,6 +6610,13 @@ static size_t trim_some_locked(size_t max_spans)
         }
     }
     return released;
+}
+
+/* The shipped walk: no arena filter (trim / drain / tune
+ * callers keep their process-wide behaviour unchanged). */
+static size_t trim_some_locked(size_t max_spans)
+{
+    return trim_some_filtered_locked(max_spans, 0, 0);
 }
 
 /*
@@ -6555,41 +6647,75 @@ static size_t trim_some_locked(size_t max_spans)
  * read and admits everything, so unconfigured behaviour
  * is byte-for-byte the banked behaviour.
  */
-static int budget_admit_locked(size_t new_length,
+/* MA5-W12 (MEMORY SWARM crew MA5, slice B): the SAME
+ * procedure, generalised per-arena (W7 normative G0-G4,
+ * costs per W6 C1-C7 / update points U1-U8). Every quantity
+ * Z-079 read globally is now read from the CALLER's arena
+ * record: budget(a), and mapped_bytes(a) -- the four-term
+ * quantity (live mappings + live spans + retained spans +
+ * pooled mappings attributable to a) that MA5-W11 maintains
+ * incrementally in the arena record at the publication /
+ * retirement points. The shed (G3) is restricted to arena
+ * a's OWN retained EMPTY spans (the one trim walk, arena-
+ * filtered, class-fair, one at a time, re-judged after each
+ * release, stop exactly at need) and then to a's OWN pooled
+ * mappings released whole with one re-judge. Still over:
+ * G4 refuses -- the refusal flag carries a, nothing is
+ * acquired or published, and the entry point's post-unlock
+ * consume step increments refused_budget(a) exactly once
+ * (plus the global tally, whose value is the partition sum).
+ * Arena 0 IS the legacy arena: its budget field is the
+ * shipped Z-079 scalar (the macro above), its spans and
+ * mappings are every span and mapping the legacy path has
+ * ever made, so for a legacy-only process mapped_bytes(0)
+ * equals the shipped Q-MAPPED sum term for term and the
+ * arena-0 walk is the shipped process-wide walk -- legacy
+ * behaviour is byte-for-byte the banked behaviour. The
+ * gate never blocks, retries, sleeps, or falls back to
+ * another arena or allocator. */
+static int budget_admit_locked(uint32_t arena,
+                               size_t new_length,
                                int may_reclaim)
 {
-    size_t budget = mimir_budget_mapped_bytes;
+    size_t budget;
     size_t mapped;
     size_t projected;
 
+    if (arena >= MIMIR_UARENA_MAX) {
+        arena = 0;
+    }
+    budget = (size_t)mimir_u_arenas[arena].budget_mapped_bytes;
     if (budget == 0) {
-        return 1;
+        return 1; /* G1: unset admits (per arena) */
     }
     for (;;) {
-        mapped = mimir_live_bytes + mimir_live_span_bytes +
-                 mimir_pool_bytes;
+        mapped = (size_t)mimir_u_arenas[arena].mapped_bytes;
         projected = new_length > SIZE_MAX - mapped
                         ? SIZE_MAX
                         : mapped + new_length;
         if (projected <= budget) {
-            return 1;
+            return 1; /* G2: equality admitted */
         }
-        if (!may_reclaim || trim_some_locked(1) == 0) {
-            break;
-        }
-    }
-    if (may_reclaim && mimir_pool_bytes > 0) {
-        (void)pool_release_all_locked();
-        mapped = mimir_live_bytes + mimir_live_span_bytes +
-                 mimir_pool_bytes;
-        projected = new_length > SIZE_MAX - mapped
-                        ? SIZE_MAX
-                        : mapped + new_length;
-        if (projected <= budget) {
-            return 1;
+        if (!may_reclaim ||
+            trim_some_filtered_locked(1, arena, 1) == 0) {
+            break; /* G3 span leg exhausted */
         }
     }
-    mimir_budget_refused = 1;
+    if (may_reclaim) {
+        /* G3 pool leg: this arena's pooled mappings, whole,
+         * re-judged once (never another arena's pool). */
+        if (pool_release_arena_locked(arena) > 0) {
+            mapped = (size_t)mimir_u_arenas[arena].mapped_bytes;
+            projected = new_length > SIZE_MAX - mapped
+                            ? SIZE_MAX
+                            : mapped + new_length;
+            if (projected <= budget) {
+                return 1;
+            }
+        }
+    }
+    mimir_budget_refused = 1; /* G4 */
+    mimir_budget_refused_arena = arena;
     return 0;
 }
 
@@ -6774,7 +6900,10 @@ int mimir_core_arena_snapshot(uint32_t arena_id,
         arena_id == 0
             ? __atomic_load_n(&mimir_stats_budget_failures,
                               __ATOMIC_RELAXED)
-            : mimir_u_arenas[arena_id].refused_budget;
+            : __atomic_load_n(
+                  &mimir_u_arenas[arena_id].refused_budget,
+                  __ATOMIC_RELAXED); /* MA5-W12: post-unlock
+                  * atomic increments (consume step) */
     tmp.refused_os =
         arena_id == 0
             ? __atomic_load_n(&mimir_stats_alloc_failures,
@@ -6898,6 +7027,7 @@ void *mimir_core_arena_alloc(uint32_t arena_id, size_t size)
 {
     void *result;
     uint32_t saved;
+    uint64_t consumed_before;
     if (arena_id >= MIMIR_UARENA_MAX) {
         return NULL;
     }
@@ -6909,14 +7039,20 @@ void *mimir_core_arena_alloc(uint32_t arena_id, size_t size)
         return NULL;
     }
     (void)core_global_unlock();
+    consumed_before = mimir_refusals_consumed;
     saved = mimir_uarena_hint;
     mimir_uarena_hint = arena_id;
     result = mimir_core_alloc(size);
     mimir_uarena_hint = saved;
-    if (result == NULL && arena_id != 0) {
-        /* No per-arena admission exists yet (W12): a NULL
-         * here is an OS/arithmetic failure of the legacy
-         * path, counted per-arena as refused_os. */
+    if (result == NULL && arena_id != 0 &&
+        mimir_refusals_consumed == consumed_before) {
+        /* MA5-W12: a NULL with no refusal consumed by this
+         * call is an OS/arithmetic failure of the legacy
+         * path, counted per-arena as refused_os. A budget
+         * refusal was already counted exactly once in this
+         * arena's refused_budget by the consume step -- the
+         * two counters stay disjoint (W6 S4.3), so it must
+         * NOT be counted again here. */
         if (mimir_platform_global_lock() == MIMIR_PLATFORM_OK) {
             mimir_u_arenas[arena_id].refused_os += 1;
             (void)core_global_unlock();
@@ -8593,7 +8729,12 @@ static void *grow_mremap_locked(struct mimir_descriptor *desc,
      * and counts the refusal exactly once if it also
      * refuses (a pool-hit move grows nothing and may
      * still succeed, in which case no refusal happened). */
-    if (!budget_admit_locked(delta, 1)) {
+    /* MA5-W12: an mremap growth is judged against the
+     * arena that OWNS the growing mapping (its recorded
+     * owner), on the delta alone -- the legacy entry's
+     * serving hint is not the owner when an arena block is
+     * realloc'd through the global API. */
+    if (!budget_admit_locked(uarena_of_key(desc), delta, 1)) {
         return NULL;
     }
 
