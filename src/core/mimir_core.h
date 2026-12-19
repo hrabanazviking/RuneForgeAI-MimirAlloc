@@ -898,6 +898,42 @@ int mimir_core_arena_destroy(uint32_t arena_id);
 int mimir_core_arena_snapshot(uint32_t arena_id,
                               struct mimir_arena_stats *out);
 void *mimir_core_arena_alloc(uint32_t arena_id, size_t size);
+/* E2-AMEND (MA10-R6, FREEZE-E1-7): helpers for the W9 budget
+ * arena layer (src/core/mimir_arena.c). Internal only,
+ * INC-E001-07 shape (b) exactly like the arena surface above:
+ * declared here, bound local in the shared library (nm -D
+ * stays exactly 13).
+ * - mimir_core_arena_hint_set(id): set the calling thread's
+ *   serving hint (the attribution input mimir_core_arena_alloc
+ *   sets for one call) and return the previous hint, so a
+ *   caller can attribute ONE calloc/aligned/realloc call --
+ *   the entry points arena_alloc does not wrap -- to a core
+ *   arena and restore the hint afterwards.
+ * - mimir_core_projected_mapped_cost(size, alignment): the
+ *   FULL acquisition cost, in mapped bytes, that one fresh
+ *   acquisition of this shape adds to mapped_bytes if it
+ *   reuses no already-mapped backing, computed from the
+ *   core's own geometry: small path (size <= 1024 through
+ *   the plain routing) = one whole span page; large mapping
+ *   = page-rounded (reserve page + size); aligned above the
+ *   page size = page-rounded (alignment + reserve page +
+ *   size), the alloc_aligned_locked worst case. Reuse is
+ *   NOT priced here (it costs 0 and is settled by the
+ *   caller's post-call snapshot); this is the projection
+ *   judged before admission. UINT64_MAX on an unrepresentable
+ *   total or a page-size query failure.
+ * - mimir_core_arena_reclaim_cached(id): release ONLY the
+ *   named arena's cached backing -- its retained EMPTY spans
+ *   through the span release path and its pooled mappings
+ *   through the pool release path, the two cached terms of
+ *   its mapped_bytes; live spans/mappings are never touched.
+ *   Returns the number of bytes released (a plain byte
+ *   count, saturating at the arena's mapped total): 0 when
+ *   the id is unknown/out of range, when nothing was
+ *   cached, or when the lock could not be taken. */
+uint32_t mimir_core_arena_hint_set(uint32_t arena_id);
+uint64_t mimir_core_projected_mapped_cost(size_t size, size_t alignment);
+size_t mimir_core_arena_reclaim_cached(uint32_t arena_id);
 
 /* MA5-W13 (MEMORY SWARM crew MA5, slice C): the snapshot
  * above is now the W8 form -- ONE locked O(1) read of

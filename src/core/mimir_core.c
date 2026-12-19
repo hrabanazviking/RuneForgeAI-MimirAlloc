@@ -7544,6 +7544,115 @@ void *mimir_core_arena_alloc(uint32_t arena_id, size_t size)
     return result;
 }
 
+/* E2-AMEND helpers (see mimir_core.h): the hint swap is a
+ * plain thread-local exchange (the hint is thread-local by
+ * construction); the projection is pure geometry over the
+ * L6 page size; the reclaim reuses the two existing cached-
+ * backing release paths under the one global lock. */
+uint32_t mimir_core_arena_hint_set(uint32_t arena_id)
+{
+    uint32_t saved = mimir_uarena_hint;
+    mimir_uarena_hint = arena_id;
+    return saved;
+}
+
+uint64_t mimir_core_projected_mapped_cost(size_t size, size_t alignment)
+{
+    size_t page_size;
+    size_t total;
+    if (size == 0) {
+        return 0;
+    }
+    if (mimir_platform_page_size(&page_size) != MIMIR_PLATFORM_OK ||
+        page_size == 0) {
+        return UINT64_MAX;
+    }
+    if (alignment > _Alignof(max_align_t)) {
+        /* mimir_core_aligned_alloc routing: at or below the
+         * page size the plain mapping construction serves
+         * (alloc_locked); above it, alloc_aligned_locked's
+         * worst-case total. */
+        if (alignment <= page_size) {
+            if (size > SIZE_MAX - page_size) {
+                return UINT64_MAX;
+            }
+            total = page_size + size;
+        } else {
+            if (alignment > SIZE_MAX - page_size ||
+                size > SIZE_MAX - page_size - alignment) {
+                return UINT64_MAX;
+            }
+            total = alignment + page_size + size;
+        }
+    } else if (size <= MIMIR_SMALL_CUTOFF) {
+        return (uint64_t)page_size; /* one fresh span page */
+    } else {
+        if (size > SIZE_MAX - page_size) {
+            return UINT64_MAX;
+        }
+        total = page_size + size;
+    }
+    if (total > SIZE_MAX - (page_size - 1)) {
+        return UINT64_MAX;
+    }
+    return (uint64_t)(((total + page_size - 1) / page_size) * page_size);
+}
+
+size_t mimir_core_arena_reclaim_cached(uint32_t arena_id)
+{
+    size_t before, after;
+    struct mimir_arena_stats st;
+    if (arena_id == 0 || arena_id >= MIMIR_UARENA_MAX) {
+        return 0; /* unknown/default id: nothing is reclaimed */
+    }
+    if (mimir_core_arena_snapshot(arena_id, &st) != 0) {
+        return 0;
+    }
+    before = (size_t)st.mapped_bytes;
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return 0;
+    }
+    tls_flush_locked(); /* Z-029 */
+#if !defined(MIMIR_DEBUG)
+    /* Drain THIS thread's TLS bins before any release below,
+     * for exactly the reason mimir_core_arena_destroy gives:
+     * a binned block of one of this arena's retained spans
+     * would otherwise keep pointing into the span after
+     * span_release_locked unmaps it, and the next TLS hit on
+     * that bin would dereference the unmapped page (found by
+     * test_ma4_arena_core churn under reclaim, E2-AMEND).
+     * Draining is cache-only: binned blocks return to their
+     * spans' free lists and live_count does not move.
+     * MIMIR_DEBUG builds have no TLS bins. */
+    (void)tls_drain_all_locked(0);
+#endif
+    for (;;) {
+        struct mimir_span_header *victim = NULL;
+        struct mimir_span_header *span = mimir_span_head;
+        while (span != NULL) {
+            if (uarena_of_key(span) == arena_id &&
+                span->live_count == 0) {
+                victim = span;
+                break;
+            }
+            span = span->list_next;
+        }
+        if (victim == NULL) {
+            break;
+        }
+        if (!span_release_locked(victim)) {
+            break; /* release rolled back; stop, keep the rest */
+        }
+    }
+    (void)pool_release_arena_locked(arena_id);
+    (void)core_global_unlock();
+    if (mimir_core_arena_snapshot(arena_id, &st) != 0) {
+        return 0;
+    }
+    after = (size_t)st.mapped_bytes;
+    return before >= after ? before - after : 0;
+}
+
 /*
  * MA5-W14 bounded per-arena shed (W10 design; arbitration
  * 2026-12-19 00:08 EST). Contract in mimir_core.h. The

@@ -17,10 +17,20 @@
  * deletes Ugla's StateLedger cap==0 => always-succeeds defect
  * (ledger.hpp TryCharge) by construction.
  *
- * Accounting basis (MA-ARENA-004): a charge is exactly the
- * requested byte count (calloc: the checked product; realloc:
- * the new requested count). Internal rounding, alignment
- * padding, metadata and fragmentation are NOT charged.
+ * Accounting basis (FREEZE-E1-7.1/7.2/7.3, replacing
+ * MA-ARENA-004): caps charge PROJECTED MAPPED COST, not
+ * requested bytes. Charged bytes are the arena's mapped
+ * bytes (live mappings + live spans + retained spans +
+ * pooled mappings, the MA5 four-term quantity) plus
+ * outstanding try-charge claims. A fresh large mapping
+ * charges its full page-rounded mapping length (reserve
+ * page included); a fresh small-path span charges the
+ * whole span page; reuse of already-mapped backing charges
+ * 0. Admission judges charged + full projected cost <=
+ * cap (equality admitted), after reclaim of the arena's
+ * own cached backing. realloc grow is judged at the full
+ * projected cost of the new block. try_charge bytes are a
+ * caller-projected mapped-cost amount.
  *
  * Thread safety (MA-ARENA-050): every call is safe from any
  * thread. The arena layer has ONE mutex of its own, distinct
