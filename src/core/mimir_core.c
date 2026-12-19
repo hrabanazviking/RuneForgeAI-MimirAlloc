@@ -7410,8 +7410,14 @@ int mimir_core_arena_destroy(uint32_t arena_id)
      * return to their spans' free lists, live_count does
      * not move, and other arenas are unaffected but for
      * their bins emptying early. (Other threads' bins are
-     * the caller's quiescence obligation, as before.) */
+     * the caller's quiescence obligation, as before.)
+     * MIMIR_DEBUG builds have no TLS bins at all (the debug
+     * free path bypasses the cache entirely), so there is
+     * nothing to drain there; the drain's definition is
+     * compiled only in !MIMIR_DEBUG builds. */
+#if !defined(MIMIR_DEBUG)
     (void)tls_drain_all_locked(0);
+#endif
     /* Live blocks refuse the destroy: NOTHING is released
      * on this path (the defined error return). */
     desc = mimir_registry_head;
@@ -7567,7 +7573,13 @@ void *mimir_core_arena_alloc(uint32_t arena_id, size_t size)
  * this loop -- the drain's loop minus its sweep and its
  * counters -- makes bin-held EMPTY spans walk-releasable
  * while the shed walk below stays the ONLY release path
- * of this entry, exactly as I-002 S5.1 requires. */
+ * of this entry, exactly as I-002 S5.1 requires. The
+ * definition is guarded to match its one call site: in a
+ * MIMIR_DEBUG build there are no TLS bins to settle (the
+ * debug free path bypasses the cache entirely), and the
+ * TLS owner/bin machinery it walks is compiled only in
+ * !MIMIR_DEBUG builds. */
+#if !defined(MIMIR_DEBUG)
 static void shed_settle_bins_locked(void)
 {
     size_t ci;
@@ -7588,6 +7600,7 @@ static void shed_settle_bins_locked(void)
         }
     }
 }
+#endif /* !MIMIR_DEBUG: shed_settle_bins_locked */
 
 int mimir_core_shed_retained(const struct mimir_shed_request *req,
                              struct mimir_shed_result *out)
