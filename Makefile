@@ -1386,6 +1386,34 @@ test-ma5-admission: $(BUILD)/test_ma5_admission
 	./$(BUILD)/test_ma5_admission
 
 .PHONY: test-ma5-admission
+# MA5-W13: per-arena snapshot (O(1) four-term accounting)
+# + pressure poll (basis points, caller band thresholds,
+# last-refusal facts, shed estimate) against the test-only
+# header tests/core/mimir_arena_ma5.h. Standalone via
+# `make test-ma5-snapshot`; NOT part of `make test`.
+$(BUILD)/test_ma5_snapshot.o: tests/core/test_ma5_snapshot.c include/mimir_alloc.h tests/core/mimir_arena_ma5.h tests/core/mimir_stats_j002.h tests/core/mimir_budget_z079.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/core/test_ma5_snapshot.c -o $@
+
+$(BUILD)/test_ma5_snapshot: $(LIBOBJS) $(BUILD)/test_ma5_snapshot.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_ma5_snapshot.o -o $@
+
+test-ma5-snapshot: $(BUILD)/test_ma5_snapshot
+	./$(BUILD)/test_ma5_snapshot
+
+.PHONY: test-ma5-snapshot
+
+# MA5-W13 cost bench (W17 ceilings): snapshot + pressure
+# poll per-call latency, throwaway evidence, NOT a test.
+$(BUILD)/bench_ma5_snapshot.o: tests/core/bench_ma5_snapshot.c include/mimir_alloc.h tests/core/mimir_arena_ma5.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/core/bench_ma5_snapshot.c -o $@
+
+$(BUILD)/bench_ma5_snapshot: $(LIBOBJS) $(BUILD)/bench_ma5_snapshot.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/bench_ma5_snapshot.o -o $@
+
+bench-ma5-snapshot: $(BUILD)/bench_ma5_snapshot
+	./$(BUILD)/bench_ma5_snapshot
+
+.PHONY: bench-ma5-snapshot
 
 # J-003: Phase 10 statistics BALANCE PROOF -- the test
 # under tests/core/ (test_j003.c) proves the J-001

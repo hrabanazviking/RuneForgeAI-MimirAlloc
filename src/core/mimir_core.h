@@ -899,6 +899,76 @@ int mimir_core_arena_snapshot(uint32_t arena_id,
                               struct mimir_arena_stats *out);
 void *mimir_core_arena_alloc(uint32_t arena_id, size_t size);
 
+/* MA5-W13 (MEMORY SWARM crew MA5, slice C): the snapshot
+ * above is now the W8 form -- ONE locked O(1) read of
+ * maintained counters (the four W6 terms of mapped_bytes:
+ * live mappings + live spans + retained-cached spans +
+ * pooled mappings, disjoint; <= 15 loads / <= 4 arithmetic
+ * ops, 0 syscalls / allocations / registry walks), and the
+ * pressure poll below EXTENDS it (W9): one locked read, the
+ * snapshot embedded, plus the pressure facts. Same shape
+ * (b): internal only, bound local, nm -D stays exactly 13.
+ * No try-lock variants exist: no L6 try-lock primitive
+ * exists at this base (BLOCKED-ON-PRIMITIVE, see
+ * tests/core/NOTES_MA5_W13.md) -- nothing here blocks
+ * pretending to be a try call.
+ * - mimir_core_arena_set_thresholds(id, bp, bands, n):
+ *   register caller band thresholds (W9 S1.2): n <= 8, bp
+ *   strictly increasing in (0, UINT64_MAX], bands in
+ *   [0, 3] non-decreasing; 0 ok, -1 invalid/unknown with
+ *   nothing changed, -2 lock failure. Bands are facts at
+ *   caller thresholds, never rungs; no hysteresis or dwell
+ *   lives in the allocator.
+ * - mimir_core_arena_get_thresholds: locked copy-out of
+ *   the registered list (diagnostics/tests); -1 with the
+ *   arrays untouched when capacity < count (count still
+ *   reported through count_out).
+ * - mimir_core_arena_pressure_poll(id, out): -1 with *out
+ *   untouched on NULL out, unknown id, or lock failure.
+ *   used_basis_points: floor(mapped * 10000 / budget) in
+ *   widened arithmetic, saturating, unclamped past 10000;
+ *   budget unset => 0 BY DEFINITION (branch on
+ *   budget_mapped_bytes == 0 first). band: band_above of
+ *   the highest threshold at or below the usage; equality
+ *   belongs to the upper band. Last-refusal facts carry a
+ *   monotone refusal_seq, NEVER a timestamp (L6 has no
+ *   clock). shed_available_bytes = cached_bytes restated:
+ *   an UPPER bound on sheddable bytes, not a promise. */
+#define MIMIR_PRESSURE_BAND_BELOW_WATCH ((uint64_t)0)
+#define MIMIR_PRESSURE_BAND_WATCH       ((uint64_t)1)
+#define MIMIR_PRESSURE_BAND_SHED        ((uint64_t)2)
+#define MIMIR_PRESSURE_BAND_HARD        ((uint64_t)3)
+#define MIMIR_REFUSAL_REASON_NONE       ((uint64_t)0)
+#define MIMIR_REFUSAL_REASON_BUDGET     ((uint64_t)1)
+#define MIMIR_REFUSAL_REASON_BACKING    ((uint64_t)2)
+#define MIMIR_REFUSAL_REASON_ARITHMETIC ((uint64_t)3)
+struct mimir_arena_pressure {
+    struct mimir_arena_stats snapshot; /* the W8 snapshot */
+    uint64_t used_basis_points;
+    uint64_t band; /* MIMIR_PRESSURE_BAND_* */
+    uint64_t thresholds_in_force; /* count, 0..8 */
+    uint64_t last_refusal_seq;
+    uint64_t last_refusal_requested_bytes;
+    uint64_t last_refusal_cost_bytes;
+    uint64_t last_refusal_mapped_bytes;
+    uint64_t last_refusal_projected_bytes;
+    uint64_t last_refusal_budget_bytes;
+    uint64_t last_refusal_shed_bytes;
+    uint64_t last_refusal_reason; /* MIMIR_REFUSAL_REASON_* */
+    uint64_t shed_available_bytes;
+    uint64_t excess_over_budget_bytes;
+    uint64_t shed_shortfall_bytes;
+};
+int mimir_core_arena_set_thresholds(
+    uint32_t arena_id, const uint64_t *basis_points,
+    const uint64_t *band_above, uint32_t count);
+int mimir_core_arena_get_thresholds(
+    uint32_t arena_id, uint64_t *basis_points_out,
+    uint64_t *band_above_out, uint32_t capacity,
+    uint32_t *count_out);
+int mimir_core_arena_pressure_poll(uint32_t arena_id,
+                                   struct mimir_arena_pressure *out);
+
 size_t mimir_tls_cache_bin_capacity(size_t class_index);
 size_t mimir_tls_cache_batch(size_t class_index);
 void mimir_tls_cache_drain_thread(void);
