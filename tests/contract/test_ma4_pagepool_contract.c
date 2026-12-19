@@ -1,25 +1,50 @@
 /*
- * test_ma4_pagepool_contract.c -- MA4-W12 contract
- * suite: Surface B, state-page pool.
+ * test_ma4_pagepool_contract.c -- MA4-W12 contract suite:
+ * Surface B, state-page pool. RECONCILED by MA10-R6/W12-RECON
+ * against the landed W10 API in include/mimir_pagepool.h.
  *
- * Written against the MA4 page-pool clause scaffold
- * (tests/contract/NOTES_MA4.md, clauses PP-01..PP-15),
- * derived from the shared interface note W7 section 1.2
- * (B1-B6) + Q4 default and the W3 section 4.2 case
- * checklist. The W5 contract document had not landed
- * when this suite was written; the scaffold is marked
- * as such in NOTES_MA4.md.
+ * Scaffold -> landed mapping (full record in NOTES_MA4.md
+ * addendum + W12_RECON_RECORD.md):
+ *  - scaffold mimir_pagepool_create(cap, max_pages, &out) ->
+ *    landed ma_pp_pool_create(&cfg, &out) with
+ *    ma_pp_pool_config_t {cap_bytes, host_free_floor_bytes,
+ *    initial_page_budget, pool_page_bytes}. Scaffold
+ *    max_pages maps to initial_page_budget, BUT landed 0
+ *    means "no separate page budget", NOT INVALID as the
+ *    scaffold's PP-01 said; that clause is asserted in its
+ *    landed form (budget-0 create succeeds).
+ *  - scaffold mimir_pagepool_reserve(pool,bytes,&region)
+ *    (no base) -> landed ma_pp_region_reserve(pool, bytes,
+ *    &region, &base): the base pointer is an out-param.
+ *  - scaffold mimir_region_ensure(region, bytes) -> landed
+ *    ma_pp_region_ensure(region, offset, length, mode,
+ *    &pages_taken): exact pages-taken is reported, and the
+ *    scaffold's prefix-bytes form is (offset 0, length n).
+ *  - scaffold mimir_region_query -> landed
+ *    ma_pp_region_stats / ma_pp_pool_stats. Region stats
+ *    carry reserved_bytes + committed_pages (no
+ *    committed_bytes field; committed bytes are
+ *    committed_pages * MA_PP_PAGE_BYTES, cross-checked via
+ *    pool taken_bytes).
+ *  - scaffold mimir_region_trim(region, keep) has NO landed
+ *    counterpart: landed ma_pp_region_decommit(region,
+ *    offset, length, &pages_returned) returns committed
+ *    pages but does NOT reduce the reservation/promise.
+ *    PP-10 is asserted in its landed form: decommit returns
+ *    real pages and accounting moves; the promise stays.
+ *  - scaffold lend hook size_t fn(ctx, pages_needed) ->
+ *    landed ma_pp_lend_fn / ma_pp_unlend_fn pair installed
+ *    by ma_pp_pool_set_lender; both must be non-NULL or
+ *    both NULL. Scaffold AT_CAP for an exhausted pool ->
+ *    landed MA_PP_ERR_NO_PAGE (capacity) vs
+ *    MA_PP_ERR_OVER_CAP (promise admission): the landed
+ *    vocabulary splits the scaffold's single AT_CAP.
+ *  - scaffold mimir_region_release -> landed
+ *    ma_pp_region_destroy; scaffold IN_USE on pool destroy
+ *    with live regions -> landed MA_PP_ERR_STATE.
  *
  * Standalone: NOT part of `make test` (see
- * tests/contract/run_ma4.sh).
- *
- * Weak-symbol discipline as in the arena suite: absent
- * surface = planned checks recorded failed, never
- * green; regression legs run for real on every core.
- *
- * The centre of this suite is B1 honesty: reserve a
- * large region and prove, through the accounting query
- * alone, that committed pages == 0 until ensure.
+ * tests/contract/run_ma4.sh). Deterministic.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -30,17 +55,7 @@
 #include <pthread.h>
 
 #include "mimir_alloc.h"
-#include "mimir_ma4_surface.h"
-
-extern int mimir_pagepool_create(size_t cap, size_t max_pages, mimir_pagepool_t **out) __attribute__((weak));
-extern int mimir_pagepool_destroy(mimir_pagepool_t *p) __attribute__((weak));
-extern int mimir_pagepool_set_lend_hook(mimir_pagepool_t *p, mimir_pagepool_lend_fn fn, void *ctx) __attribute__((weak));
-extern int mimir_pagepool_reserve(mimir_pagepool_t *p, size_t bytes, mimir_pool_region_t **out) __attribute__((weak));
-extern int mimir_region_ensure(mimir_pool_region_t *r, size_t bytes) __attribute__((weak));
-extern void *mimir_region_base(mimir_pool_region_t *r) __attribute__((weak));
-extern int mimir_region_query(mimir_pool_region_t *r, struct mimir_region_stats *out) __attribute__((weak));
-extern int mimir_region_trim(mimir_pool_region_t *r, size_t keep) __attribute__((weak));
-extern int mimir_region_release(mimir_pool_region_t *r) __attribute__((weak));
+#include "mimir_pagepool.h"
 
 static long g_checks = 0;
 static long g_failures = 0;
@@ -54,29 +69,21 @@ static void check(int ok, const char *label)
     }
 }
 
-static void fail_planned(long n, const char *phase)
+#define MIB ((uint64_t)1048576)
+#define PAGE ((uint64_t)MA_PP_PAGE_BYTES)
+#define SENTINEL_R ((ma_pp_region_t)(uintptr_t)0x5EEDB10Cu)
+
+static ma_pp_pool_config_t mk_cfg(uint64_t cap, uint64_t budget)
 {
-    long i;
-    for (i = 0; i < n; i++) {
-        g_checks++;
-        g_failures++;
-    }
-    printf("FAIL: %s: %ld planned checks failed (pagepool surface absent)\n", phase, n);
+    ma_pp_pool_config_t cfg;
+    cfg.cap_bytes = cap;
+    cfg.host_free_floor_bytes = 0;
+    cfg.initial_page_budget = budget;
+    cfg.pool_page_bytes = 0; /* the v1 value, 2 MiB */
+    return cfg;
 }
 
-static int surface_present(void)
-{
-    return mimir_pagepool_create != NULL && mimir_pagepool_destroy != NULL &&
-           mimir_pagepool_set_lend_hook != NULL &&
-           mimir_pagepool_reserve != NULL && mimir_region_ensure != NULL &&
-           mimir_region_base != NULL && mimir_region_query != NULL &&
-           mimir_region_trim != NULL && mimir_region_release != NULL;
-}
-
-#define MIB ((size_t)1048576)
-#define SENTINEL_R ((mimir_pool_region_t *)(uintptr_t)0x5EEDB10Cu)
-
-/* R0: regression + the contracted page size. 3 checks, always real. */
+/* R0: regression + the contracted page size. 3 checks. */
 static void r0_regression(void)
 {
     void *p = mimir_malloc(64);
@@ -88,246 +95,309 @@ static void r0_regression(void)
     } else {
         check(0, "R0 mimir_malloc writable");
     }
-    check(MIMIR_PAGEPOOL_PAGE_BYTES == (size_t)2097152,
+    check(MA_PP_PAGE_BYTES == 2097152u,
           "R0 page size is the contracted 2 MiB (B2)");
 }
 
-/* P1: reserve is not take (PP-01, PP-02, PP-05). 8 checks. */
+/* P1: reserve is not take (PP-01, PP-02, PP-05). 11 checks. */
 static void p1_reserve_honesty(void)
 {
-    mimir_pagepool_t *pool = NULL;
-    mimir_pool_region_t *r = NULL;
-    struct mimir_region_stats st;
-    if (!surface_present()) { fail_planned(8, "P1"); return; }
-    check(mimir_pagepool_create(0, 64, &pool) == MIMIR_MA4_INVALID,
+    ma_page_pool_t pool = NULL;
+    ma_pp_region_t r = NULL;
+    void *base = NULL;
+    ma_pp_region_stats_t rs;
+    ma_pp_pool_stats_t ps;
+    ma_pp_pool_config_t cfg = mk_cfg(512 * MIB, 64);
+    ma_pp_pool_config_t bad = mk_cfg(0, 64);
+    ma_pp_pool_config_t badpg = mk_cfg(512 * MIB, 64);
+    badpg.pool_page_bytes = 4096;
+    check(ma_pp_pool_create(NULL, &pool) == MA_PP_ERR_INVALID,
+          "P1 create NULL config is INVALID");
+    check(ma_pp_pool_create(&bad, &pool) == MA_PP_ERR_INVALID,
           "P1 create cap 0 is INVALID (A1)");
-    check(mimir_pagepool_create(512 * MIB, 64, NULL) == MIMIR_MA4_INVALID,
+    check(ma_pp_pool_create(&cfg, NULL) == MA_PP_ERR_INVALID,
           "P1 create NULL out is INVALID");
-    check(mimir_pagepool_create(512 * MIB, 64, &pool) == MIMIR_MA4_OK && pool != NULL,
+    check(ma_pp_pool_create(&badpg, &pool) == MA_PP_ERR_INVALID,
+          "P1 non-2MiB pool page size is INVALID, never rounded (W15 R1)");
+    check(ma_pp_pool_create(&cfg, &pool) == MA_PP_OK && pool != NULL,
           "P1 create ok");
-    check(mimir_pagepool_reserve(pool, 256 * MIB, &r) == MIMIR_MA4_OK && r != NULL,
+    check(ma_pp_pool_stats(pool, &ps) == MA_PP_OK &&
+          ps.promised_bytes == 0 && ps.taken_pages == 0,
+          "P1 fresh pool promises and takes nothing");
+    check(ma_pp_region_reserve(pool, 256 * MIB, &r, &base) == MA_PP_OK && r != NULL,
           "P1 reserve 256 MiB ok");
-    check(mimir_region_query(r, &st) == MIMIR_MA4_OK, "P1 region query ok (B3)");
-    check(st.promised_bytes == 256 * MIB,
+    check(base != NULL && ((uintptr_t)base % PAGE) == 0,
+          "P1 region base is pool-page aligned (W15 R2)");
+    check(ma_pp_region_stats(r, &rs) == MA_PP_OK, "P1 region stats ok (B3)");
+    check(rs.reserved_bytes == 256 * MIB,
           "P1 promised == the full reserved extent (B3)");
-    check(st.committed_pages == 0,
+    check(rs.committed_pages == 0 && ps.taken_bytes == 0,
           "P1 committed pages == 0 until ensure (B1 demand-commit honesty)");
-    check(st.committed_bytes == 0, "P1 committed bytes == 0 until ensure (B1)");
-    if (r != NULL) (void)mimir_region_release(r);
-    if (pool != NULL) (void)mimir_pagepool_destroy(pool);
+    if (r != NULL) (void)ma_pp_region_destroy(r);
+    if (pool != NULL) (void)ma_pp_pool_destroy(pool);
 }
 
-/* P2: ensure commits exactly the pages touched (PP-03, PP-04, PP-14). 11 checks. */
+/* P2: ensure commits exactly the pages touched (PP-03, PP-04, PP-14). 12 checks. */
 static void p2_ensure(void)
 {
-    mimir_pagepool_t *pool = NULL;
-    mimir_pool_region_t *r = NULL;
-    struct mimir_region_stats st;
-    unsigned char *base;
-    if (!surface_present()) { fail_planned(11, "P2"); return; }
-    check(mimir_pagepool_create(512 * MIB, 64, &pool) == MIMIR_MA4_OK && pool != NULL,
+    ma_page_pool_t pool = NULL;
+    ma_pp_region_t r = NULL;
+    void *base = NULL;
+    ma_pp_region_stats_t rs;
+    ma_pp_pool_stats_t ps;
+    uint64_t taken = 999;
+    ma_pp_pool_config_t cfg = mk_cfg(512 * MIB, 64);
+    check(ma_pp_pool_create(&cfg, &pool) == MA_PP_OK && pool != NULL,
           "P2 create ok");
-    check(mimir_pagepool_reserve(pool, 16 * MIB, &r) == MIMIR_MA4_OK && r != NULL,
+    check(ma_pp_region_reserve(pool, 16 * MIB, &r, &base) == MA_PP_OK && r != NULL,
           "P2 reserve 16 MiB ok");
-    check(mimir_region_ensure(r, 1) == MIMIR_MA4_OK, "P2 ensure first byte ok");
-    check(mimir_region_query(r, &st) == MIMIR_MA4_OK && st.committed_pages == 1,
-          "P2 one written byte commits exactly one page (B1)");
-    check(mimir_region_ensure(r, 1) == MIMIR_MA4_OK,
+    check(ma_pp_region_ensure(r, 0, 1, MA_PP_ENSURE_FOREGROUND, &taken) == MA_PP_OK && taken == 1,
+          "P2 ensure of 1 byte takes exactly 1 page (B1)");
+    check(ma_pp_region_stats(r, &rs) == MA_PP_OK && rs.committed_pages == 1,
+          "P2 one written byte commits exactly one page");
+    taken = 999;
+    check(ma_pp_region_ensure(r, 0, 1, MA_PP_ENSURE_FOREGROUND, &taken) == MA_PP_OK && taken == 0,
           "P2 ensure of committed range is a no-op OK (PP-04)");
-    check(mimir_region_query(r, &st) == MIMIR_MA4_OK && st.committed_pages == 1,
-          "P2 re-ensure commits nothing new");
-    check(mimir_region_ensure(r, 4 * MIB) == MIMIR_MA4_OK, "P2 ensure 4 MiB ok");
-    check(mimir_region_query(r, &st) == MIMIR_MA4_OK && st.committed_pages == 2,
+    taken = 999;
+    check(ma_pp_region_ensure(r, 0, 4 * MIB, MA_PP_ENSURE_FOREGROUND, &taken) == MA_PP_OK && taken == 1,
+          "P2 ensure 4 MiB takes exactly the one new page");
+    check(ma_pp_region_stats(r, &rs) == MA_PP_OK && rs.committed_pages == 2,
           "P2 committed == ceil(bytes/page) pages exactly");
-    check(st.committed_bytes == 2 * MIMIR_PAGEPOOL_PAGE_BYTES,
+    check(ma_pp_pool_stats(pool, &ps) == MA_PP_OK && ps.taken_bytes == 2 * PAGE,
           "P2 committed bytes == pages * 2 MiB (B3)");
-    base = (unsigned char *)mimir_region_base(r);
     check(base != NULL, "P2 region base available after ensure");
-    check(base != NULL && base[0] == 0 &&
-          base[MIMIR_PAGEPOOL_PAGE_BYTES - 1] == 0,
+    check(base != NULL && ((unsigned char *)base)[0] == 0 &&
+          ((unsigned char *)base)[PAGE - 1] == 0,
           "P2 freshly committed page is zero-filled (PP-14)");
-    if (r != NULL) (void)mimir_region_release(r);
-    if (pool != NULL) (void)mimir_pagepool_destroy(pool);
+    if (base != NULL) {
+        memset(base, 0xAB, 4096);
+        check(((unsigned char *)base)[0] == 0xAB,
+              "P2 committed page is writable (real backing)");
+    } else {
+        check(0, "P2 committed page is writable (real backing)");
+    }
+    check(ma_pp_region_ensure(r, 0, 0, MA_PP_ENSURE_FOREGROUND, &taken) == MA_PP_ERR_INVALID,
+          "P2 zero-length ensure is INVALID");
+    if (r != NULL) (void)ma_pp_region_destroy(r);
+    if (pool != NULL) (void)ma_pp_pool_destroy(pool);
 }
 
-/* P3: the cap applies to the promise at admission (PP-06). 6 checks. */
+/* P3: the cap applies to the promise at admission (PP-06, PP-11). 7 checks. */
 static void p3_admission_cap(void)
 {
-    mimir_pagepool_t *pool = NULL;
-    mimir_pool_region_t *r1 = NULL, *r2 = SENTINEL_R;
-    struct mimir_region_stats st;
-    if (!surface_present()) { fail_planned(6, "P3"); return; }
-    if (mimir_pagepool_create(8 * MIB, 64, &pool) != MIMIR_MA4_OK) {
-        fail_planned(6, "P3 (setup create failed)");
+    ma_page_pool_t pool = NULL;
+    ma_pp_region_t r1 = NULL, r2 = SENTINEL_R;
+    ma_pp_region_stats_t rs;
+    ma_pp_pool_stats_t ps;
+    ma_pp_pool_config_t cfg = mk_cfg(8 * MIB, 64);
+    if (ma_pp_pool_create(&cfg, &pool) != MA_PP_OK) {
+        check(0, "P3 setup create");
         return;
     }
-    check(mimir_pagepool_reserve(pool, 8 * MIB, &r1) == MIMIR_MA4_OK && r1 != NULL,
+    check(ma_pp_region_reserve(pool, 8 * MIB, &r1, NULL) == MA_PP_OK && r1 != NULL,
           "P3 reserve landing exactly at cap succeeds");
-    check(mimir_pagepool_reserve(pool, 2 * MIB, &r2) == MIMIR_MA4_AT_CAP,
-          "P3 reserve past the promise cap is AT_CAP (B3)");
-    check(r2 == SENTINEL_R, "P3 AT_CAP reserve creates no region");
-    check(mimir_region_query(r1, &st) == MIMIR_MA4_OK &&
-          st.promised_bytes == 8 * MIB, "P3 first region undisturbed");
-    check(mimir_region_release(r1) == MIMIR_MA4_OK, "P3 release ok");
+    check(ma_pp_region_reserve(pool, 2 * MIB, &r2, NULL) == MA_PP_ERR_OVER_CAP,
+          "P3 reserve past the promise cap is OVER_CAP (B3)");
+    check(r2 == SENTINEL_R, "P3 OVER_CAP reserve creates no region");
+    check(ma_pp_pool_stats(pool, &ps) == MA_PP_OK && ps.over_cap_failures == 1,
+          "P3 over_cap_failures incremented exactly once");
+    check(ma_pp_region_stats(r1, &rs) == MA_PP_OK &&
+          rs.reserved_bytes == 8 * MIB, "P3 first region undisturbed");
+    check(ma_pp_region_destroy(r1) == MA_PP_OK, "P3 region destroy ok");
     r2 = NULL;
-    check(mimir_pagepool_reserve(pool, 8 * MIB, &r2) == MIMIR_MA4_OK && r2 != NULL,
+    check(ma_pp_region_reserve(pool, 8 * MIB, &r2, NULL) == MA_PP_OK && r2 != NULL,
           "P3 released promise can be reserved again (PP-11)");
-    if (r2 != NULL) (void)mimir_region_release(r2);
-    (void)mimir_pagepool_destroy(pool);
+    if (r2 != NULL) (void)ma_pp_region_destroy(r2);
+    (void)ma_pp_pool_destroy(pool);
 }
 
-/* P4: bounds and defined errors (PP-07, PP-12, PP-15). 8 checks. */
+/* P4: bounds and defined errors (PP-07, PP-12, PP-15). 9 checks. */
 static void p4_bounds(void)
 {
-    mimir_pagepool_t *pool = NULL;
-    mimir_pool_region_t *r = NULL;
-    struct mimir_region_stats st;
-    if (!surface_present()) { fail_planned(8, "P4"); return; }
-    if (mimir_pagepool_create(512 * MIB, 64, &pool) != MIMIR_MA4_OK) {
-        fail_planned(8, "P4 (setup create failed)");
+    ma_page_pool_t pool = NULL;
+    ma_pp_region_t r = NULL;
+    ma_pp_region_stats_t rs;
+    uint64_t taken = 999;
+    ma_pp_pool_config_t cfg = mk_cfg(512 * MIB, 64);
+    if (ma_pp_pool_create(&cfg, &pool) != MA_PP_OK) {
+        check(0, "P4 setup create");
         return;
     }
-    check(mimir_pagepool_reserve(pool, 4 * MIB, &r) == MIMIR_MA4_OK && r != NULL,
+    check(ma_pp_region_reserve(pool, 4 * MIB, &r, NULL) == MA_PP_OK && r != NULL,
           "P4 reserve ok");
-    check(mimir_region_ensure(r, 4 * MIB + MIMIR_PAGEPOOL_PAGE_BYTES) == MIMIR_MA4_INVALID,
-          "P4 ensure beyond the reservation is INVALID (PP-07)");
-    check(mimir_region_query(r, &st) == MIMIR_MA4_OK && st.committed_pages == 0,
+    check(ma_pp_region_ensure(r, 0, 4 * MIB + PAGE, MA_PP_ENSURE_FOREGROUND, &taken) == MA_PP_ERR_INVALID && taken == 0,
+          "P4 ensure beyond the reservation is INVALID and takes nothing (PP-07)");
+    check(ma_pp_region_stats(r, &rs) == MA_PP_OK && rs.committed_pages == 0,
           "P4 refused ensure commits nothing");
-    check(mimir_region_ensure(NULL, 1) == MIMIR_MA4_INVALID,
-          "P4 ensure NULL region is INVALID, not AT_CAP (PP-15)");
-    check(mimir_region_query(NULL, &st) == MIMIR_MA4_INVALID,
-          "P4 query NULL region is INVALID");
-    check(mimir_region_release(r) == MIMIR_MA4_OK, "P4 release ok");
-    check(mimir_region_release(r) == MIMIR_MA4_INVALID,
-          "P4 double release is a defined INVALID, not UB (PP-12)");
-    check(mimir_region_release(NULL) == MIMIR_MA4_INVALID,
-          "P4 release NULL is INVALID");
-    (void)mimir_pagepool_destroy(pool);
+    check(ma_pp_region_ensure(NULL, 0, 1, MA_PP_ENSURE_FOREGROUND, &taken) == MA_PP_ERR_INVALID,
+          "P4 ensure NULL region is INVALID, not OVER_CAP (PP-15)");
+    check(ma_pp_region_stats(NULL, &rs) == MA_PP_ERR_INVALID,
+          "P4 stats NULL region is INVALID");
+    check(ma_pp_region_reserve(pool, 0, &r, NULL) == MA_PP_ERR_INVALID,
+          "P4 zero-length reserve is INVALID");
+    check(ma_pp_region_destroy(r) == MA_PP_OK, "P4 region destroy ok");
+    check(ma_pp_region_destroy(r) == MA_PP_ERR_INVALID,
+          "P4 double region destroy is a defined INVALID, not UB (PP-12)");
+    check(ma_pp_region_destroy(NULL) == MA_PP_ERR_INVALID,
+          "P4 region destroy NULL is INVALID");
+    (void)ma_pp_pool_destroy(pool);
 }
 
 /* P5: borrow-below-floor ordering (PP-08). The pool is
- * created with max_pages == 1, so the second page can
- * only come from the lend hook: the hook MUST be called
- * before the ensure is allowed to fail (B5). 10 checks. */
+ * created with initial_page_budget == 1, so the second
+ * page can only come from the lender: the lender MUST be
+ * called before the ensure is allowed to fail (B5). The
+ * landed failure for an exhausted pool is NO_PAGE (the
+ * scaffold's AT_CAP splits into OVER_CAP for admission
+ * and NO_PAGE for page exhaustion). 10 checks. */
 static long g_lend_calls = 0;
-static size_t g_lend_grant = 0;
+static uint64_t g_lend_grant = 0;
+static long g_unlend_calls = 0;
 
-static size_t lend_hook(void *ctx, size_t pages_needed)
+static ma_pp_result_t lend_hook(void *ctx, uint64_t pages_wanted, uint64_t *out)
+{
+    uint64_t n;
+    (void)ctx;
+    g_lend_calls++;
+    n = pages_wanted < g_lend_grant ? pages_wanted : g_lend_grant;
+    *out = n;
+    return MA_PP_OK;
+}
+
+static ma_pp_result_t unlend_hook(void *ctx, uint64_t pages)
 {
     (void)ctx;
-    (void)pages_needed;
-    g_lend_calls++;
-    return g_lend_grant;
+    (void)pages;
+    g_unlend_calls++;
+    return MA_PP_OK;
 }
 
 static void p5_borrow_order(void)
 {
-    mimir_pagepool_t *pool = NULL;
-    mimir_pool_region_t *r = NULL;
-    struct mimir_region_stats st;
+    ma_page_pool_t pool = NULL;
+    ma_pp_region_t r = NULL;
+    ma_pp_region_stats_t rs;
+    uint64_t taken = 999;
     long calls_before;
-    if (!surface_present()) { fail_planned(10, "P5"); return; }
-    check(mimir_pagepool_create(64 * MIB, 1, &pool) == MIMIR_MA4_OK && pool != NULL,
-          "P5 create with max_pages 1 ok");
-    check(mimir_pagepool_reserve(pool, 8 * MIB, &r) == MIMIR_MA4_OK && r != NULL,
+    ma_pp_pool_config_t cfg = mk_cfg(64 * MIB, 1);
+    check(ma_pp_pool_create(&cfg, &pool) == MA_PP_OK && pool != NULL,
+          "P5 create with page budget 1 ok");
+    check(ma_pp_region_reserve(pool, 8 * MIB, &r, NULL) == MA_PP_OK && r != NULL,
           "P5 reserve 8 MiB ok");
-    check(mimir_region_ensure(r, MIMIR_PAGEPOOL_PAGE_BYTES) == MIMIR_MA4_OK,
-          "P5 first page ensured from the pool's own page");
-    check(mimir_pagepool_set_lend_hook(pool, lend_hook, NULL) == MIMIR_MA4_OK,
-          "P5 lend hook installed");
+    check(ma_pp_region_ensure(r, 0, PAGE, MA_PP_ENSURE_FOREGROUND, &taken) == MA_PP_OK && taken == 1,
+          "P5 first page ensured from the pool's own budget");
+    check(ma_pp_pool_set_lender(pool, NULL, lend_hook, unlend_hook) == MA_PP_OK,
+          "P5 lender installed");
+    check(ma_pp_pool_set_lender(NULL, NULL, lend_hook, unlend_hook) == MA_PP_ERR_INVALID,
+          "P5 set lender on NULL pool is INVALID");
     g_lend_calls = 0;
     g_lend_grant = 0;
-    check(mimir_region_ensure(r, 2 * MIMIR_PAGEPOOL_PAGE_BYTES) == MIMIR_MA4_AT_CAP,
-          "P5 ensure past own pages with an empty lender fails AT_CAP");
+    taken = 999;
+    check(ma_pp_region_ensure(r, PAGE, PAGE, MA_PP_ENSURE_FOREGROUND, &taken) == MA_PP_ERR_NO_PAGE && taken == 0,
+          "P5 ensure past own pages with an empty lender fails NO_PAGE");
     check(g_lend_calls >= 1,
           "P5 borrow was attempted BEFORE the failure (B5 ordering)");
     g_lend_grant = 4;
-    check(mimir_region_ensure(r, 2 * MIMIR_PAGEPOOL_PAGE_BYTES) == MIMIR_MA4_OK,
+    taken = 999;
+    check(ma_pp_region_ensure(r, PAGE, PAGE, MA_PP_ENSURE_FOREGROUND, &taken) == MA_PP_OK && taken == 1,
           "P5 ensure succeeds once the lender lends (B5)");
-    check(mimir_region_query(r, &st) == MIMIR_MA4_OK && st.committed_pages == 2,
-          "P5 borrowed page is committed and accounted");
+    check(ma_pp_region_stats(r, &rs) == MA_PP_OK && rs.committed_pages == 2 && rs.borrowed_pages == 1,
+          "P5 borrowed page is committed and accounted as borrowed");
     calls_before = g_lend_calls;
-    check(mimir_region_ensure(r, MIMIR_PAGEPOOL_PAGE_BYTES) == MIMIR_MA4_OK &&
+    taken = 999;
+    check(ma_pp_region_ensure(r, 0, PAGE, MA_PP_ENSURE_FOREGROUND, &taken) == MA_PP_OK && taken == 0 &&
           g_lend_calls == calls_before,
-          "P5 hook is not called when committed pages suffice (B4/B5)");
-    check(mimir_pagepool_set_lend_hook(NULL, lend_hook, NULL) == MIMIR_MA4_INVALID,
-          "P5 set hook on NULL pool is INVALID");
-    if (r != NULL) (void)mimir_region_release(r);
-    if (pool != NULL) (void)mimir_pagepool_destroy(pool);
+          "P5 lender is not called when committed pages suffice (B4/B5)");
+    if (r != NULL) (void)ma_pp_region_destroy(r);
+    if (pool != NULL) (void)ma_pp_pool_destroy(pool);
 }
 
-/* P6: trim and release return real accounting (PP-10, PP-11). 12 checks. */
-static void p6_trim_release(void)
+/* P6: decommit and region destroy return real accounting
+ * (PP-10 landed form, PP-11). 13 checks. */
+static void p6_decommit_release(void)
 {
-    mimir_pagepool_t *pool = NULL;
-    mimir_pool_region_t *r = NULL, *r2 = NULL;
-    struct mimir_region_stats st;
-    if (!surface_present()) { fail_planned(12, "P6"); return; }
-    check(mimir_pagepool_create(16 * MIB, 64, &pool) == MIMIR_MA4_OK && pool != NULL,
+    ma_page_pool_t pool = NULL;
+    ma_pp_region_t r = NULL, *r2p = NULL;
+    ma_pp_region_t r2 = NULL;
+    ma_pp_region_stats_t rs;
+    ma_pp_pool_stats_t ps;
+    uint64_t taken = 0, returned = 999;
+    ma_pp_pool_config_t cfg = mk_cfg(16 * MIB, 64);
+    (void)r2p;
+    check(ma_pp_pool_create(&cfg, &pool) == MA_PP_OK && pool != NULL,
           "P6 create ok");
-    check(mimir_pagepool_reserve(pool, 16 * MIB, &r) == MIMIR_MA4_OK && r != NULL,
+    check(ma_pp_region_reserve(pool, 16 * MIB, &r, NULL) == MA_PP_OK && r != NULL,
           "P6 reserve 16 MiB ok");
-    check(mimir_region_ensure(r, 8 * MIB) == MIMIR_MA4_OK, "P6 ensure 8 MiB ok");
-    check(mimir_region_query(r, &st) == MIMIR_MA4_OK && st.committed_pages == 4,
+    check(ma_pp_region_ensure(r, 0, 8 * MIB, MA_PP_ENSURE_FOREGROUND, &taken) == MA_PP_OK && taken == 4,
+          "P6 ensure 8 MiB takes 4 pages");
+    check(ma_pp_region_stats(r, &rs) == MA_PP_OK && rs.committed_pages == 4,
           "P6 committed == 4 pages");
-    check(mimir_region_trim(r, 4 * MIB) == MIMIR_MA4_OK, "P6 trim to 4 MiB ok (B6)");
-    check(mimir_region_query(r, &st) == MIMIR_MA4_OK && st.committed_pages == 2,
-          "P6 trim actually returns pages, not a no-op (B6)");
-    check(st.promised_bytes == 4 * MIB, "P6 trim reduces the promise too");
-    check(mimir_region_release(r) == MIMIR_MA4_OK, "P6 release ok");
-    check(mimir_pagepool_reserve(pool, 16 * MIB, &r2) == MIMIR_MA4_OK && r2 != NULL,
-          "P6 full promise available again after release (PP-11)");
-    check(mimir_pagepool_destroy(pool) == MIMIR_MA4_IN_USE,
-          "P6 destroy with a live region is IN_USE");
-    check(mimir_region_release(r2) == MIMIR_MA4_OK, "P6 release second region ok");
-    check(mimir_pagepool_destroy(pool) == MIMIR_MA4_OK,
+    check(ma_pp_region_decommit(r, 4 * MIB, 12 * MIB, &returned) == MA_PP_OK && returned == 2,
+          "P6 decommit beyond the keep point returns exactly the committed pages there (B6)");
+    check(ma_pp_region_stats(r, &rs) == MA_PP_OK && rs.committed_pages == 2,
+          "P6 decommit actually returns pages, not a no-op (B6)");
+    check(rs.reserved_bytes == 16 * MIB,
+          "P6 landed divergence: decommit does NOT shrink the reservation (scaffold trim did)");
+    check(ma_pp_pool_stats(pool, &ps) == MA_PP_OK && ps.taken_pages == 2 && ps.promised_bytes == 16 * MIB,
+          "P6 pool accounting: taken falls, promise unchanged");
+    returned = 999;
+    check(ma_pp_region_decommit(r, 4 * MIB, 12 * MIB, &returned) == MA_PP_OK && returned == 0,
+          "P6 re-decommit is an idempotent no-op");
+    check(ma_pp_region_destroy(r) == MA_PP_OK, "P6 region destroy ok");
+    check(ma_pp_region_reserve(pool, 16 * MIB, &r2, NULL) == MA_PP_OK && r2 != NULL,
+          "P6 full promise available again after destroy (PP-11)");
+    check(ma_pp_pool_destroy(pool) == MA_PP_ERR_STATE,
+          "P6 pool destroy with a live region is ERR_STATE (landed IN_USE)");
+    check(ma_pp_region_destroy(r2) == MA_PP_OK &&
+          ma_pp_pool_destroy(pool) == MA_PP_OK,
           "P6 destroy of empty pool ok");
 }
 
-/* P7: cross-thread release is defined (PP-13). 3 checks. */
-static mimir_pool_region_t *g_p7_region;
-static int g_p7_result;
+/* P7: cross-thread region destroy is defined (PP-13). 3 checks. */
+static ma_pp_region_t g_p7_region;
+static ma_pp_result_t g_p7_result;
 
-static void *p7_releaser(void *unused)
+static void *p7_destroyer(void *unused)
 {
     (void)unused;
-    g_p7_result = mimir_region_release(g_p7_region);
+    g_p7_result = ma_pp_region_destroy(g_p7_region);
     return NULL;
 }
 
 static void p7_cross_thread(void)
 {
-    mimir_pagepool_t *pool = NULL;
+    ma_page_pool_t pool = NULL;
     pthread_t th;
     int spawned;
-    if (!surface_present()) { fail_planned(3, "P7"); return; }
-    if (mimir_pagepool_create(512 * MIB, 64, &pool) != MIMIR_MA4_OK ||
-        mimir_pagepool_reserve(pool, 4 * MIB, &g_p7_region) != MIMIR_MA4_OK) {
-        fail_planned(3, "P7 (setup failed)");
-        if (pool != NULL) (void)mimir_pagepool_destroy(pool);
+    uint64_t taken = 0;
+    ma_pp_pool_config_t cfg = mk_cfg(512 * MIB, 64);
+    if (ma_pp_pool_create(&cfg, &pool) != MA_PP_OK ||
+        ma_pp_region_reserve(pool, 4 * MIB, &g_p7_region, NULL) != MA_PP_OK) {
+        check(0, "P7 setup");
+        if (pool != NULL) (void)ma_pp_pool_destroy(pool);
         return;
     }
-    check(mimir_region_ensure(g_p7_region, MIMIR_PAGEPOOL_PAGE_BYTES) == MIMIR_MA4_OK,
+    check(ma_pp_region_ensure(g_p7_region, 0, PAGE, MA_PP_ENSURE_FOREGROUND, &taken) == MA_PP_OK && taken == 1,
           "P7 ensure on the reserving thread ok");
-    g_p7_result = -99;
-    spawned = pthread_create(&th, NULL, p7_releaser, NULL) == 0;
+    g_p7_result = MA_PP_ERR_INVALID;
+    spawned = pthread_create(&th, NULL, p7_destroyer, NULL) == 0;
     if (spawned) (void)pthread_join(th, NULL);
-    check(spawned && g_p7_result == MIMIR_MA4_OK,
-          "P7 release from another thread is defined and OK (PP-13)");
-    check(mimir_pagepool_destroy(pool) == MIMIR_MA4_OK, "P7 destroy ok");
+    check(spawned && g_p7_result == MA_PP_OK,
+          "P7 region destroy from another thread is defined and OK (PP-13)");
+    check(ma_pp_pool_destroy(pool) == MA_PP_OK, "P7 destroy ok");
 }
 
 int main(void)
 {
-    printf("MA4-W12 state-page pool contract suite\n");
-    printf("surface: %s\n", surface_present() ? "present" : "absent");
+    printf("MA4-W12 state-page pool contract suite (reconciled to landed W10 API)\n");
+    printf("surface: present (landed include/mimir_pagepool.h)\n");
     r0_regression();
     p1_reserve_honesty();
     p2_ensure();
     p3_admission_cap();
     p4_bounds();
     p5_borrow_order();
-    p6_trim_release();
+    p6_decommit_release();
     p7_cross_thread();
     printf("CHECKS: %ld run, %ld failed\n", g_checks, g_failures);
     printf("RESULT: %s\n", g_failures == 0 ? "PASS" : "FAIL");

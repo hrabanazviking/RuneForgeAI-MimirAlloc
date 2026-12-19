@@ -2823,3 +2823,12 @@ test-pagepool: | $(BUILD)
 	$(CC) $(CFLAGS) -c src/pagepool/mimir_pagepool.c -o $(BUILD)/pp_pool.o
 	$(CC) $(CFLAGS) tests/core/test_ma4_pagepool.c $(BUILD)/pp_pool.o $(BUILD)/pp_platform.o -o $(BUILD)/test_ma4_pagepool
 	./$(BUILD)/test_ma4_pagepool
+
+# MA4-W12 contract suites (tests/contract/test_ma4_*_contract.c),
+# reconciled to the landed W9/W10/W11 APIs by MA10-R6/W12-RECON.
+# Standalone via the runner (which self-locks through
+# /tmp/mimiralloc-build.lock); NOT part of `make test`.
+test-ma4-contract:
+	./tests/contract/run_ma4.sh
+
+.PHONY: test-ma4-contract

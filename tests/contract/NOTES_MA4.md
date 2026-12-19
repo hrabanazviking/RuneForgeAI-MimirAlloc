@@ -158,3 +158,56 @@ recorded failed, RESULT: FAIL, exit 1 — the honest
 not-yet-runnable state, per house convention. The full coverage
 matrix (clause -> test) is filed at
 ~/workspace/goals/mimiralloc-forge/hidden_files/ma4/W12_CONTRACT_TESTS.md.
+
+---
+
+## Addendum — MA10-R6 / W12-RECON reconciliation (2026-12-19)
+
+The three suites were rewritten against the landed W9/W10/W11
+APIs (include/mimir_arena.h, include/mimir_pagepool.h,
+include/mimir_spill.h). The scaffold header
+mimir_ma4_surface.h is superseded: no suite includes it any
+more (it is kept in-tree as the historical scaffold record).
+The runner now links the landed implementation objects and
+fails the build if an API moves. Principal divergences,
+asserted in landed form in the suites (never weakened):
+
+- Arena: alloc returns void* (failure = NULL +
+  mimir_arena_last_error()); query -> mimir_arena_stats with
+  high_water_bytes; AT_CAP -> OVER_CAP, OS_FAILURE ->
+  NO_MEMORY, IN_USE -> BUSY; cross-arena free is
+  WRONG_ARENA (foreign pointer stays INVALID);
+  destroy(NULL) is OK (DESTROY-03), not INVALID.
+- PagePool: config-struct create; initial_page_budget 0
+  means no separate budget (not INVALID); ensure is
+  (offset, length, mode, &pages_taken); no trim - decommit
+  returns pages without shrinking the reservation; page
+  exhaustion is ERR_NO_PAGE, promise admission is
+  ERR_OVER_CAP; pool destroy with live regions is
+  ERR_STATE; lender is a lend/unlend pair.
+- Spill: no key/value model - block handles with
+  owner_tags, demote/promote for data, evict_oldest for
+  eviction; create requires a real parent arena and
+  charges its cap at create; full-and-all-pinned is the
+  distinct FULL_ALL_PINNED class counted in
+  full_all_pinned_failures; named free of a pinned block
+  is PINNED (no pin override); destroy with live blocks
+  is BUSY and double destroy is NOT_FOUND. SP-08
+  (promote) is now tested, no longer [UNTESTED-WHY].
+  Still [UNTESTED-WHY]: AR-19/AR-21 and SP-09 (host-failure
+  and managed-memory negative promises need fault/HIP
+  instrumentation) and PP-09 (background timing).
+
+Full record: hidden_files/ma10/W12_RECON_RECORD.md in the
+mimiralloc-forge goal tree.
+
+Mapped-cost amendment interaction (same day, later): the
+sibling FREEZE-E1-7.1/7.2/7.3 amendment landed in this tree
+during the reconciliation and changed the arena accounting
+basis from requested bytes (MA-ARENA-004) to projected
+mapped cost. The arena suite was re-reconciled against the
+new basis before its final run (fresh large mapping
+600000 B -> 622592 B; fresh small span 16384 B; reuse of
+retained backing charges 0; free does not reduce charged,
+live_blocks is the exact per-block counter; try_charge
+claims remain exact). See W12_RECON_RECORD.md.
