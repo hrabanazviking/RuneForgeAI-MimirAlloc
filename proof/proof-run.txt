@@ -1,0 +1,23 @@
+MA3 W6 compare-results proof run
+host: purpleviking1 aarch64
+head: 6e327086500ea8aa1cd0850d82373f3cd6ffab7b branch: yrsa/ma3-diff-tool
+
+$ proof/compare-results.sh proof/fixtures/arm64-results.txt proof/fixtures/x86_64-results.txt
+compare-results: 9 ARM64 tests, 9 x86-64 tests, 5 divergence(s)
+DIV-001 | test=alloc_align | ARM64=PASS | x86-64=FAIL | class=VERDICT_CHANGED
+DIV-002 | test=alloc_class_change | ARM64=FAIL:ASSERT_ALIGNMENT | x86-64=FAIL:ASSERT_SIZE | class=FAILURE_CLASS_CHANGED
+DIV-003 | test=alloc_missing_arm | ARM64=MISSING | x86-64=PASS | class=MISSING_ON_ARM64
+DIV-004 | test=alloc_missing_x86 | ARM64=PASS | x86-64=MISSING | class=MISSING_ON_X86_64
+DIV-005 | test=alloc_realloc | ARM64=FAIL:OOM | x86-64=FAIL:OVERFLOW | class=FAILURE_CLASS_CHANGED
+exit=1
+
+$ diff -u proof/fixtures/expected-divergences.txt <(tool output)
+RESULT: EXACT MATCH -- exactly the 5 planted divergences, no more, no fewer
+
+$ proof/compare-results.sh proof/fixtures/arm64-results.txt proof/fixtures/arm64-results.txt (identical)
+compare-results: 9 ARM64 tests, 9 x86-64 tests, 0 divergence(s)
+exit=0 (expected 0, no output)
+
+$ proof/compare-results.sh (no args)
+usage: compare-results.sh <arm64-results> <x86_64-results>
+exit=2 (expected 2)

@@ -1,0 +1,10 @@
+# MA3 synthetic fixture -- ARM64 baseline (Mimir). Planted divergences: see expected-divergences.txt
+alloc_basic PASS took 12ms at 0x0000ffff80001000 in /home/pi/mimiralloc-forge/build/test_basic
+alloc_align PASS
+alloc_calloc PASS
+alloc_class_change FAIL class=ASSERT_ALIGNMENT at 0x0000ffff80002000 in /home/pi/build/x
+alloc_free FAIL class=NULL_DEREF at 0x0000ffff80003000 in /home/pi/build/test_free after 3ms
+alloc_missing_x86 PASS
+alloc_realloc FAIL class=OOM at 0x0000ffff80004000 after 9ms
+alloc_thread PASS took 44ms
+timing_only PASS took 5ms at 0x1234abcd in /home/pi/a/b
