@@ -1,0 +1,74 @@
+MimirAlloc Wave R regression fix - recorded run (WAVER-FIX, finished by WAVER-FIX-R)
+Sat Dec 19 06:03:48 AM EST 2026
+Linux purpleviking1 6.12.112-v8-16k-hailo+ #1 SMP PREEMPT Sat Oct 10 09:05:25 EDT 2026 aarch64 GNU/Linux
+PAGESIZE=16384
+cc (Debian 12.2.0-14+deb12u1) 12.2.0
+BRANCH=yrsa/wave-r-regression-fix BASE=eb3f277021f76837d19d99342954b0070fc46910
+FILE=src/core/mimir_core.c sha256=758348d45805bea0d4f3d56f734016c13d0689e792cb1bdf7110f29172b6d94d diff=182 insertions / 17 deletions vs base
+CONTEXT: MA6-R verdict on eb3f2770 = FAIL, 6 NEW regressions charged to Wave R patch9 (j005, z104, f005, f006, z066, z067). This battery is the WAVER-FIX-R independent serial re-run of the WAVER-FIX tree, flock /tmp/mimiralloc-build.lock, Mimir aarch64, 2026-12-19 ~05:54-06:03 EST. Logs: /tmp/waver-r/*.log on Mimir.
+BATTERY (serial, flock /tmp/mimiralloc-build.lock, Mimir aarch64):
+--- make test-j005 ---
+J005 SUMMARY: checks=81 failures=0
+RESULT: PASS
+--- make test-f005 ---
+CHECKS: 18 run, 0 failed
+F-005 DYNAMIC LEG RESULT: PASS
+CHECKS: 24 run, 0 failed
+F-005 AUDIT LEG RESULT: PASS
+--- make test-f006 ---
+F-005 DYNAMIC LEG RESULT: PASS
+WITH SUMMARY: builds_passed:5/5 runs_passed:5/5
+F-005 DYNAMIC LEG RESULT: PASS
+F-006 HARNESS RESULT: PASS (all builds and runs of both legs passed)
+--- make test-z066 ---
+test_z066_length: legs=5 failed=0 (parent checks=10 failures=0)
+--- make test-z067 ---
+test_z067_livecount: legs=7 failed=0 (parent checks=14 failures=0)
+--- make test-z104 ---
+WARN gate production suite counts: checks=4988 failed=0 skips=77
+  hardened RESULT: PASS (25 checks, 0 failures)
+  COVERAGE RESULT: boundary as expected - ASan redzones cover glibc heap, not mimir-served spans
+Z-104 MATRIX RESULT: PASS (all gated legs green; clang leg informational, filed as F-104-1)
+--- make test-e005-dyn ---
+CHECKS: 34 run, 0 failed
+RESULT: PASS
+--- make test-g004 ---
+CHECKS: 64 run, 0 failed
+RESULT: PASS
+--- make test-g005 ---
+checks=97 failures=0
+RESULT: PASS
+--- make test-g007 ---
+checks=132 failures=0
+RESULT: PASS
+--- make test-i003 ---
+checks=72 failures=0
+RESULT: PASS
+--- make test-i005 ---
+  CHILD C realloc failure atomic under limit checks=4 failures=0
+  CHILD D trim under pressure (largest level) checks=8 failures=0
+  CHILD E raw-mmap fragmentation checks=4 failures=0
+RESULT: PASS (10 checks, 0 failures)
+--- make test-i006 ---
+checks=120 failures=0
+RESULT: PASS
+--- make test-i008 ---
+  CHILD checks=213 failures=0
+RESULT: PASS (10 checks, 0 failures)
+--- make test-z048 ---
+CHECKS: 57 run, 5 failed
+RESULT: FAIL
+--- make test-z079 ---
+CHECKS: 70 run, 6 failed
+--- make test-g008 ---
+G008 load-unload: 214 checks, 1 failures
+RESULT: FAIL
+--- full gate: scripts/z13/run_gate.sh ---
+gate log: hidden_files/gate_20261219T110029Z.log (in worktree, uncommitted artefact)
+# make exit code: 0
+# GATE COUNTS: checks=4988 failed=0 skips=77
+# GATE RESULT: GREEN
+--- make lib + nm -D ---
+nm -D build/libmimiralloc.so T symbols = 13 (exactly)
+--- known pre-existing, unchanged ---
+test-z048 57/5 = base; test-z079 70/6 = base; test-g008 214/1 separate (INC-H001-01)

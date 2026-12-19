@@ -170,6 +170,7 @@
                        * enable gate (INC-J007-01). */
 #include <sys/resource.h> /* STAGE-A2: getrlimit(RLIMIT_AS) for the pool pressure shed */
 #include <sys/mman.h> /* STAGE-A2: madvise for the owner-table page release */
+#include <fcntl.h> /* WAVER-FIX: open/read of /proc/self/statm on the shed path (no stdio) */
 #include <stdio.h>  /* Z-050: fopen/fread for the live
                        * /proc/pressure/memory read only. */
 #include <time.h>   /* Z-050: clock_gettime(CLOCK_MONOTONIC)
@@ -1164,9 +1165,12 @@ static size_t pool_release_all_locked(void)
 static void pool_shed_under_va_pressure_locked(size_t need)
 {
     struct rlimit rl;
-    FILE *f;
-    char line[256];
-    size_t vm_kb = 0;
+    char buf[64];
+    size_t vm_bytes = 0;
+    int fd;
+    ssize_t got;
+    size_t i;
+    size_t page = 0;
     if (mimir_pool_count == 0) {
         return;
     }
@@ -1174,20 +1178,55 @@ static void pool_shed_under_va_pressure_locked(size_t need)
         rl.rlim_cur == RLIM_INFINITY) {
         return;
     }
-    f = fopen("/proc/self/status", "r");
-    if (f == NULL) {
+    /* WAVER-FIX: the VmSize reading itself must not
+     * allocate. Patch9 read /proc/self/status through
+     * stdio (fopen/fgets) on the acquire path: stdio
+     * allocates through the process allocator, and under
+     * an armed RLIMIT_AS in a sanitizer-instrumented
+     * process that allocation is exactly what the cap
+     * refuses -- the ASan runtime aborted the c008 rlimit
+     * child (exit 1, "Failed to mmap") before the shed
+     * decision was ever reached. Read /proc/self/statm
+     * (field 1: total program size, in pages) with raw
+     * open/read into a stack buffer instead: no heap, no
+     * stdio, no allocator re-entry. */
+    fd = open("/proc/self/statm", O_RDONLY);
+    if (fd < 0) {
         return;
     }
-    while (fgets(line, sizeof line, f) != NULL) {
-        if (sscanf(line, "VmSize: %zu kB", &vm_kb) == 1) {
-            break;
-        }
-    }
-    (void)fclose(f);
-    if (vm_kb == 0) {
+    got = read(fd, buf, sizeof buf - 1);
+    (void)close(fd);
+    if (got <= 0) {
         return;
     }
-    if (vm_kb * 1024 + need > (size_t)rl.rlim_cur) {
+    buf[got] = '\0';
+    for (i = 0; i < (size_t)got && buf[i] >= '0' && buf[i] <= '9';
+         i++) {
+        vm_bytes = vm_bytes * 10 + (size_t)(buf[i] - '0');
+    }
+    if (i == 0 ||
+        mimir_platform_page_size(&page) != MIMIR_PLATFORM_OK ||
+        page == 0) {
+        return;
+    }
+    vm_bytes *= page; /* statm reports pages; now VmSize bytes */
+    /* WAVER-FIX: VmSize is a sound shed basis only when it
+     * can plausibly be charged VA. Charged VA is hard-
+     * bounded by RLIMIT_AS itself (the kernel refuses the
+     * excess), so a VmSize beyond twice the cap is dominated
+     * by MAP_NORESERVE reservations that never charge the
+     * limit (an ASan shadow is the standing example: tens of
+     * TiB of VmSize against a 96 MiB cap). On such a process
+     * the comparison below would shed the pool before EVERY
+     * acquire and corrupt the recorded rlimit behaviour
+     * (test-c008 S93-2 under the Z-104 ASan leg). The shed
+     * therefore fires only on a plausible reading: VmSize at
+     * or below twice the cap (the i005 legs set the cap at
+     * VmSize + a small headroom, ratio ~1). */
+    if (vm_bytes > 2 * (size_t)rl.rlim_cur) {
+        return;
+    }
+    if (vm_bytes + need > (size_t)rl.rlim_cur) {
         (void)pool_release_all_locked();
     }
 }
@@ -2287,6 +2326,22 @@ static void pool_yield_at_quiescence_locked(void)
 {
     struct mimir_descriptor *desc;
     size_t cap;
+    /* WAVER-FIX: while an RLIMIT_AS cap is armed, pooled
+     * mappings are the allocator's VA reserve: a capped
+     * process cannot rely on re-acquiring VA it gave back
+     * (the cap, not the free list, decides), and the
+     * recorded pre-pool behaviour under a cap is reuse
+     * (test-c008 S93-2: free-all, then a fresh allocation
+     * under the same limit succeeds FROM the pool). The
+     * yield therefore stands down under an armed cap; its
+     * scene (e005-dyn's retained bound) carries no cap. */
+    {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_AS, &rl) == 0 &&
+            rl.rlim_cur != RLIM_INFINITY) {
+            return;
+        }
+    }
     if (mimir_pool_count == 0 ||
         mimir_live_mappings != 0 ||
         mimir_live_small_objects != 0 ||
@@ -3316,7 +3371,12 @@ static size_t empty_spans_of_class_locked(size_t class_index)
  * or not a bin still holds their freed blocks (lock held):
  * the count a settle of this class would judge. Distinct
  * from empty_spans_of_class_locked, whose tally conjunct
- * is the release predicate itself. */
+ * is the release predicate itself. WAVER-FIX: the only
+ * caller is the free-path settle in tls_free_local, which
+ * exists only in !MIMIR_DEBUG && !MIMIR_LOCK_SHARD builds;
+ * guard the definition to match, so a MIMIR_DEBUG build
+ * (test-j005) no longer fails -Werror=unused-function. */
+#if !defined(MIMIR_DEBUG) && !defined(MIMIR_LOCK_SHARD)
 static size_t settleable_spans_of_class_locked(size_t class_index)
 {
     struct mimir_span_header *span = mimir_span_head;
@@ -3332,6 +3392,7 @@ static size_t settleable_spans_of_class_locked(size_t class_index)
     }
     return count;
 }
+#endif /* !MIMIR_DEBUG && !MIMIR_LOCK_SHARD: settleable caller configs */
 
 #ifdef MIMIR_ARENA_CCD
 /* Z-037: retained EMPTY spans of one class in ONE arena
@@ -5825,6 +5886,71 @@ static void *tls_alloc(size_t size, int zero_user,
  * triggering block is always cached). On lock failure
  * for that drain the block stays LIVE and nothing is
  * counted (the F-07 posture of the legacy free). */
+/* WAVER-FIX: this thread's not-yet-flushed pending delta
+ * for one span (0 when the span has no pending entry). */
+static int32_t tls_pending_delta_of(
+    const struct mimir_span_header *span)
+{
+    size_t i;
+    for (i = 0; i < tls.pending_len; i++) {
+        if (tls.pending[i].span == span) {
+            return tls.pending[i].delta;
+        }
+    }
+    return 0;
+}
+
+/* WAVER-FIX: this thread's unconverted (handed) live
+ * handouts of one span: blocks already LIVE in the
+ * caller's hands whose live_count unit still sits in the
+ * span's binned tally until a flush converts them. */
+static size_t tls_handed_live_of(
+    const struct mimir_span_header *span)
+{
+    size_t i;
+    size_t n = 0;
+    for (i = 0; i < tls.handed_len; i++) {
+        if (tls.handed[i].ptr != NULL &&
+            tls.handed[i].span == span) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* WAVER-FIX: a span's EFFECTIVE live count as this thread
+ * can prove it without flushing: the committed live_count,
+ * plus this thread's pending delta for the span, plus its
+ * unconverted handed handouts of the span. This is exactly
+ * the live_count a tls_flush_locked() would leave behind
+ * for the span, computed without performing the flush. */
+static int64_t span_effective_live(
+    const struct mimir_span_header *span)
+{
+    return (int64_t)span->live_count +
+           (int64_t)tls_pending_delta_of(span) +
+           (int64_t)tls_handed_live_of(span);
+}
+
+/* WAVER-FIX: spans of one class whose EFFECTIVE live
+ * count is zero (the settleable count judged on effective
+ * counts, as span_effective_live defines them). */
+static size_t settleable_effective_spans_of_class_locked(
+    size_t class_index)
+{
+    struct mimir_span_header *span = mimir_span_head;
+    size_t count = 0;
+    while (span != NULL) {
+        if (span->class_index == class_index &&
+            span_header_is_live(span) &&
+            span_effective_live(span) == 0) {
+            count++;
+        }
+        span = span->list_next;
+    }
+    return count;
+}
+
 static void tls_free_local(void *ptr,
                            struct mimir_span_header *span)
 {
@@ -5986,9 +6112,32 @@ static void tls_free_local(void *ptr,
      * span is released only by the existing sweep predicate
      * after its binned blocks have actually returned. */
     if (settled_pend && pend_delta < 0 &&
-        (int64_t)span->live_count + (int64_t)pend_delta <= 0) {
+        span_effective_live(span) <= 0) {
         if (mimir_platform_global_lock() == MIMIR_PLATFORM_OK) {
-            tls_flush_locked();
+            /* WAVER-FIX: judge FIRST, on effective counts,
+             * and flush only when the judgement says this
+             * span will actually be retired by the drain.
+             * Patch9 flushed unconditionally on every
+             * candidate free: the flush commits this thread's
+             * pending accounting and converts its handed
+             * handouts, which (a) left a just-emptied span's
+             * header reading live_count == 0 while later
+             * bin-hit handouts of the same span were already
+             * live in callers' hands (test-f005/f006 span
+             * validation requires live_count >= 1 for a live
+             * block), and (b) committed the accounting the
+             * thread-exit retention sweep is wired to audit,
+             * so the sweep at exit tallied no detection
+             * (test-z067 leg_sweep). A candidate that will
+             * merely join the retained set now leaves every
+             * counter exactly as traffic left it. */
+            if (span_header_is_live(span) &&
+                span_effective_live(span) == 0 &&
+                settleable_effective_spans_of_class_locked(
+                    (size_t)span->class_index) >
+                    mimir_retention_bound) {
+                tls_flush_locked();
+            }
             if (span_header_is_live(span) &&
                 span->live_count == 0 &&
                 /* STAGE-A2: drain only when settling this
@@ -6415,7 +6564,12 @@ static void retained_snapshot_locked(size_t *out_spans,
  * i007 final-VmRSS bound), instead of leaving every owner
  * page the workload ever touched resident for the life of
  * the process. Called with the lock held, from the drain /
- * trim settle points only. */
+ * trim settle points only. WAVER-FIX: the tables it releases
+ * are defined only in the !MIMIR_DEBUG TLS section and every
+ * call site is #ifndef MIMIR_DEBUG; guard the definition the
+ * same way, so a MIMIR_DEBUG build (test-j005) no longer sees
+ * undeclared identifiers or an unused function. */
+#ifndef MIMIR_DEBUG
 static void tls_owner_table_release_pages_locked(void)
 {
     if (mimir_live_mappings == 0 && mimir_live_spans == 0 &&
@@ -6429,6 +6583,7 @@ static void tls_owner_table_release_pages_locked(void)
 #endif
     }
 }
+#endif /* !MIMIR_DEBUG */
 
 size_t mimir_core_drain_retained(void)
 {
@@ -6944,7 +7099,17 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
     }
     tls_flush_locked(); /* Z-029: caller's pending first */
 #ifndef MIMIR_DEBUG
-    (void)tls_drain_all_locked(1); /* STAGE-A2: settle first */
+    /* WAVER-FIX: no bin drain in the snapshot. Patch9's
+     * drain here returned the CALLER's binned blocks of
+     * every span -- including spans with live blocks -- to
+     * the central free lists at observation time, which
+     * destroyed the Z-028 bin-stock posture a later serve
+     * is contracted to observe (test-z066 leg_span: the
+     * pre-corruption bin stock of a live span must still
+     * serve from that span). The caller's pending flush
+     * above (Z-029, pre-patch9) is the snapshot's settle;
+     * bin drainage stays with the explicit drain/trim
+     * courses and the free-path settle. */
 #endif
     memset(out, 0, sizeof *out);
     out->bytes_requested = mimir_stats_bytes_requested;
