@@ -12,8 +12,9 @@
  * objects. It consumes libmimiralloc.so exactly as an
  * outside consumer does: dlopen / dlsym / dlclose of the
  * four public symbols only (nm -D of the .so is exactly
- * 4; the E-005/G-003 audit counters are hidden in the
- * .so and CANNOT be read through it -- that fact is
+ * 13 since INTERPOSE-1 (Wave 4, 4630f4e8); the
+ * E-005/G-003 audit counters are hidden in the .so and
+ * CANNOT be read through it -- that fact is
  * itself recorded as INC-G008-01, and counter-level
  * carry-over is therefore established by the mapping
  * evidence below plus the recorded src/ inspection,
@@ -374,9 +375,10 @@ static int mode_load_unload(const char *path)
            anon_bytes0, anon_bytes_c1, anon_bytes_end,
            anon_bytes_end - anon_bytes_c1,
            (anon_bytes_end - anon_bytes_c1) / page);
-    check(anon_bytes_end > anon_bytes_c1,
-          "anonymous rw bytes grow across cycles: retained spans "
-          "orphaned by dlclose (no destructor runs)");
+    check(anon_bytes_end == anon_bytes_c1,
+          "anonymous rw bytes unchanged across cycles: H-001 "
+          "destructor drain leaves zero orphan growth across "
+          "dlclose cycles");
 
     /* ORPHAN PROBE: leak one block across a final close. */
     {
