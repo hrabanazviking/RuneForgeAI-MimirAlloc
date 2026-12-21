@@ -12,6 +12,25 @@ docs/research/; Field NN = docs/field-notes/android-arm64-2026-11/.
 Pi-observed facts from this team are in Section 5 only, kept separate
 from document-derived claims.
 
+## Refresh addendum (2026-12-21, INC-M006-03 - all-fixes campaign E4)
+
+This addendum refreshes the inventory's standing to the current head;
+the A-003 inventory below is preserved unchanged as the point-in-time
+record at its base (b0b8374). Current head: `main` =
+`eace8b5819780f73eb838c02e12fb427044d94ee` (git ls-remote verified
+2026-12-21). At that head the Section 1 headline no longer holds:
+the allocator exists and is measured. Standing figures, each from its
+named record: `make test` 4590 run / 0 failed on both hosts at this
+head (INTEGRATE-3: purpleraider x86-64 and Mimir AArch64); the Z13
+hosted gate GREEN at 4988 checks / 0 failed / 77 skips (INTEGRATE-3);
+the MA3 x86-64 proof battery at this head: 8 core binaries, summed
+4970 run / 0 failed, test-g008 214/0 (closing-wave MA3 run,
+2026-12-21); the default library exports exactly 13 dynamic symbols
+(nm -D, INTEGRATE-3). Baselines B-01..B-08 below remain the Phase 0
+candidates as recorded; measured comparator results now live in the
+Phase 11 packet and the Z13 records, not in this inventory, and no
+figure here re-grades any phase.
+
 ## 1. The honest headline
 
 There is no measured baseline in this repository. No benchmark result,
