@@ -9,7 +9,11 @@
 #   DIV-001 | test=<id> | ARM64=<verdict> | x86-64=<verdict> | class=<CLASS>
 #   For FAILURE_CLASS_CHANGED, verdict fields carry FAIL:<class>.
 # Classes: VERDICT_CHANGED, MISSING_ON_X86_64, MISSING_ON_ARM64, FAILURE_CLASS_CHANGED
-# Summary goes to stderr. Exit: 0=no divergences, 1=divergences, 2=usage/io error.
+# Summary goes to stderr. Exit: 0=no divergences, 1=divergences, 2=usage/io error,
+# 3=input error (ALLFIX-A3): a file contained ZERO recognized result rows
+# (empty, or every non-blank non-# row unrecognized) -- comparing nothing is
+# never a success. Unrecognized rows in an otherwise valid file are counted
+# and reported on stderr; the comparison then proceeds with 0/1 semantics.
 # Normalization (applied to detail/class comparison): hex addresses (0x...),
 # absolute paths (/.../file), and timings (123ms, 1.2s, 3 sec, 45us/ns, elapsed=...)
 # are stripped, whitespace collapsed -- so a test differing only in those never diverges.
@@ -24,7 +28,7 @@ def norm(s):
     s=re.sub(r"\s+"," ",s).strip()
     return s
 def parse(path):
-    tests={}
+    tests={}; skipped=0
     try:
         lines=open(path,encoding="utf-8",errors="replace").read().splitlines()
     except OSError as e:
@@ -38,7 +42,8 @@ def parse(path):
             verdict=toks[0].upper(); test=toks[1]; rest=toks[2:]
         elif len(toks)>=2 and toks[1].upper() in VERDICTS:
             test=toks[0]; verdict=toks[1].upper(); rest=toks[2:]
-        else: continue
+        else:
+            skipped+=1; continue
         if verdict=="SKIPPED": verdict="SKIP"
         cls=None; detail=[]
         for t in rest:
@@ -50,11 +55,17 @@ def parse(path):
         else:
             cls=norm(cls)
         tests[test]=(verdict,cls)
-    return tests
+    if skipped:
+        print(f"compare-results: {path}: {skipped} unrecognized row(s) skipped",file=sys.stderr)
+    return tests,skipped
 def main():
     if len(sys.argv)!=3:
         print("usage: compare-results.sh <arm64-results> <x86_64-results>",file=sys.stderr); return 2
-    a=parse(sys.argv[1]); b=parse(sys.argv[2])
+    a,sa=parse(sys.argv[1]); b,sb=parse(sys.argv[2])
+    if not a or not b:
+        empty=[sys.argv[i+1] for i,t in enumerate((a,b)) if not t]
+        print(f"compare-results: input error: no recognized result rows in: {', '.join(empty)} -- nothing to compare",file=sys.stderr)
+        return 3
     divs=[]
     for t in sorted(set(a)|set(b)):
         if t not in b: divs.append((t,a[t][0],"MISSING","MISSING_ON_X86_64"))

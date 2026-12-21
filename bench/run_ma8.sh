@@ -13,7 +13,9 @@
 #  system ("Interactive authentication required") and --user ("Failed to
 #  connect to bus") modes, so it is NOT used. ulimit -v is a hard per-process
 #  ceiling the shell enforces with no daemon, bus, or privilege needed.
-# Launch: nohup, detached, log+pid files; wrapper polls every POLL_SEC (2s),
+# Launch: setsid + nohup, detached, log+pid files (the bench is a process-
+#  group leader, so the timeout path kills the whole group, never just the
+#  wrapper shell -- ALLFIX-A2); wrapper polls every POLL_SEC (2s),
 #  enforces TIMEOUT_SEC (default 0 = no timeout; run-book sets per-run caps),
 #  on completion copies log+header to the evidence dir and prints sha256.
 set -u
@@ -68,14 +70,14 @@ echo "preflight_other_bench: none" >> "$HEADER"; echo "result: ACCEPTED" >> "$HE
 # own ulimit -v, is nice'd, nohup'd, and writes its exit code to a done-file
 # so the poller never has to guess from log growth.
 DONEF="$OUTDIR/$RUN_ID.exit"; rm -f "$DONEF"
-nohup sh -c 'vm=$1; df=$2; nl=$3; shift 3; ulimit -v "$vm"; nice -n "$nl" "$@"; echo $? > "$df"' _ $((VMEM_MB*1024)) "$DONEF" "$NICE_LVL" "$@" > "$LOG" 2>&1 &
+setsid nohup sh -c 'vm=$1; df=$2; nl=$3; shift 3; ulimit -v "$vm"; nice -n "$nl" "$@"; echo $? > "$df"' _ $((VMEM_MB*1024)) "$DONEF" "$NICE_LVL" "$@" > "$LOG" 2>&1 &
 BPID=$!; echo $BPID > "$PIDF"
 echo "bench_pid: $BPID" >> "$HEADER"; echo "log_file: $LOG" >> "$HEADER"
 echo "run_ma8: launched pid $BPID run_id $RUN_ID log $LOG"
 ELAPSED=0
 while [ ! -f "$DONEF" ]; do
   if [ "$TIMEOUT_SEC" -gt 0 ] && [ "$ELAPSED" -ge "$TIMEOUT_SEC" ]; then
-    kill "$BPID" 2>/dev/null; sleep 2; kill -9 "$BPID" 2>/dev/null; echo 124 > "$DONEF"; echo "timeout: killed after ${TIMEOUT_SEC}s" >> "$HEADER"; break
+    kill -TERM -"$BPID" 2>/dev/null; sleep 2; kill -KILL -"$BPID" 2>/dev/null; sleep 1; kill -0 -"$BPID" 2>/dev/null && kill -KILL -"$BPID" 2>/dev/null; echo 124 > "$DONEF"; echo "timeout: killed process group $BPID after ${TIMEOUT_SEC}s" >> "$HEADER"; break
   fi
   sleep "$POLL_SEC"; ELAPSED=$((ELAPSED+POLL_SEC))
 done

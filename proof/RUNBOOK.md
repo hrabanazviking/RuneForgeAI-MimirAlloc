@@ -273,7 +273,7 @@ proof/compare-results.sh \
   proof/battery-results-aarch64.txt \
   proof/battery-results-x86_64.txt \
   > proof/divergences.txt 2> proof/compare-summary.txt
-echo "compare exit: $?"          # 0 = no divergences, 1 = divergences, 2 = usage/io error
+echo "compare exit: $?"          # 0 = no divergences, 1 = divergences, 2 = usage/io error, 3 = input error (a file with zero recognized result rows; ALLFIX-A3)
 cat proof/compare-summary.txt    # stderr summary: N ARM64 tests, M x86-64 tests, K divergence(s)
 cat proof/divergences.txt
 ```
