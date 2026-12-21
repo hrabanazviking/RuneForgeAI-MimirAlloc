@@ -42,12 +42,13 @@
  * bytes_mapped.
  *
  * Quantities that cannot be asserted exactly are NOT
- * silently skipped: D-LOCK (ABSENT, INC-J002-02) and
- * D-FAIL-BUDGET (0-by-absence, INC-I001-14) carry no
- * counter, and R10's free-slots clause needs the carved
- * count, which is not a named field; the test asserts
- * the ABSENT marker pair (0 / measured 0) in every
- * snapshot and the doc records the NOT-PROVABLE grades.
+ * silently skipped: D-FAIL-BUDGET (0-by-absence,
+ * INC-I001-14) carries no counter, and R10's free-slots
+ * clause needs the carved count, which is not a named
+ * field. D-LOCK was ABSENT at J-002 banking time
+ * (INC-J002-02); Z-076 has since shipped the measured
+ * lock-contention counter, so the test asserts the
+ * MEASURED marker (measured == 1) in every snapshot.
  * The disclosed J-002 narrowing -- a realloc
  * transfer-retire is NOT a cross-thread free -- is
  * asserted AS the documented behaviour in Leg 5.
@@ -222,6 +223,14 @@ static void script_drain(void)
 static struct mimir_stats snap_now(const char *label)
 {
     struct mimir_stats s;
+    /* Z-048 contract (DECISION_LEDGER D-014): a freed large mapping
+     * retires into the mapping pool and stays inside bytes_mapped
+     * until released. mimir_core_mapped_bytes() is the core's
+     * documented settle-then-judge observation point (STAGE-A2);
+     * settle BEFORE the snapshot so the script's release-at-free
+     * model and the core agree at the quiescent point, with every
+     * R assertion below unchanged. */
+    (void)mimir_core_mapped_bytes();
     int rc = mimir_core_stats_snapshot(&s);
     checks++;
     if (rc != 0) {
@@ -332,9 +341,8 @@ static void prove_all(const char *label)
     check_u64(s.alloc_posture_nulls, exp_posture, buf);
     snprintf(buf, sizeof buf, "%s cum cross_thread_frees == script (R11)", label);
     check_u64(s.cross_thread_frees, exp_xtf, buf);
-    snprintf(buf, sizeof buf, "%s D-LOCK ABSENT marker pair intact", label);
-    check(s.lock_contention == 0 &&
-          s.lock_contention_measured == 0, buf);
+    snprintf(buf, sizeof buf, "%s D-LOCK MEASURED marker intact (Z-076)", label);
+    check(s.lock_contention_measured == 1, buf);
     snprintf(buf, sizeof buf, "%s live tracked counts agree", label);
     check(s.live_mappings == (uint64_t)n_live_large &&
           s.live_small_objects == (uint64_t)n_live_small, buf);
@@ -769,10 +777,15 @@ int main(void)
     {
         struct mimir_stats a, b;
         unsigned long inj0, att0;
-        void *anchor = mimir_malloc(5000);
+        /* The anchor is pool-inadmissible (40 MiB > the Z-048 pool
+         * byte cap): the F-06 release-failure rollback below needs
+         * the free to take the release path; a pool-eligible free
+         * would retire into the mapping pool without any release
+         * attempt and the armed failure could never fire. */
+        void *anchor = mimir_malloc(40u * 1024u * 1024u);
         void *t;
         check(anchor != NULL, "leg3 anchor alloc");
-        script_pub(anchor, 5000);
+        script_pub(anchor, 40u * 1024u * 1024u);
         prove_all("leg3a anchor live");
         a = snap_now("leg3 pre");
         inj0 = mimir_fault_acquire_injected +
@@ -829,7 +842,7 @@ int main(void)
                   "leg3 rolled-back free leaves block live (R1)");
         prove_all("leg3c rollback reconciles with block live");
         mimir_free(anchor);
-        script_free(anchor, 5000);
+        script_free(anchor, 40u * 1024u * 1024u);
         prove_all("leg3d release succeeds on retry");
         quiesce("leg3z");
     }
@@ -953,11 +966,15 @@ int main(void)
               "leg5 xt4 worker created");
         check(pthread_join(th, NULL) == 0, "leg5 xt4 joined");
         script_free(p, 64);
+        exp_xtf += 1; /* Z-076 counts the small-path cross-thread
+                       * free too (INC-J002-01 discharged on the
+                       * Z13 line; LIMITATIONS register B4) */
         prove_all("leg5 xt4 small cross-thread free "
-                  "contributes 0 (PARTIAL, INC-J002-01)");
+                  "counted once (Z-076)");
         s = snap_now("leg5 total");
-        check_u64(s.cross_thread_frees, 2,
-                  "leg5 R11 total == the two Tier-1 frees exactly");
+        check_u64(s.cross_thread_frees, 3,
+                  "leg5 R11 total == the two Tier-1 frees + the "
+                  "small cross-thread free exactly");
         quiesce("leg5z");
     }
 
@@ -970,10 +987,14 @@ int main(void)
         uint64_t target;
         s = snap_now("leg6 pre");
         target = s.peak_mapped + 6 * P;
+        /* Drive blocks are 3 MiB: leg 3's pool-inadmissible anchor
+         * legitimately raised the high-water mark to ~40 MiB, and
+         * the drive must still reach peak + 6 pages inside the
+         * 16-block bound. The R8 assertions below are unchanged. */
         while (s.bytes_mapped < target && npk < 16) {
-            pk[npk] = mimir_malloc(5000);
+            pk[npk] = mimir_malloc(3u * 1024u * 1024u);
             check(pk[npk] != NULL, "leg6 peak-driving alloc");
-            script_pub(pk[npk], 5000);
+            script_pub(pk[npk], 3u * 1024u * 1024u);
             npk++;
             s = snap_now("leg6 driving");
         }
@@ -985,7 +1006,7 @@ int main(void)
         printf("  high-water locked at %llu bytes\n",
                (unsigned long long)peak_locked);
         mimir_free(pk[0]);
-        script_free(pk[0], 5000);
+        script_free(pk[0], 3u * 1024u * 1024u);
         prove_all("leg6 free-only sequence leaves peak exact");
         {
             void *tmp = mimir_malloc(64);
@@ -999,7 +1020,7 @@ int main(void)
         while (npk > 1) {
             npk--;
             mimir_free(pk[npk]);
-            script_free(pk[npk], 5000);
+            script_free(pk[npk], 3u * 1024u * 1024u);
         }
         script_drain();
         s = snap_now("leg6 end");
@@ -1078,8 +1099,8 @@ int main(void)
            "count NOT-PROVABLE by recorded choice (b)\n");
     printf("  R12 PROVEN (incl. under RLIMIT_AS pressure, "
            "Leg 7)\n");
-    printf("  D-LOCK NOT-PROVABLE (ABSENT, INC-J002-02; "
-           "marker pair asserted 0/0 in every snapshot)\n");
+    printf("  D-LOCK MEASURED (Z-076 discharged INC-J002-02; "
+           "measured marker asserted 1 in every snapshot)\n");
     printf("  D-FAIL-BUDGET NOT-PROVABLE (0-by-absence, "
            "INC-I001-14; no counter exists to assert)\n");
     printf("checks: %d, failures: %d\n", checks, failures);
