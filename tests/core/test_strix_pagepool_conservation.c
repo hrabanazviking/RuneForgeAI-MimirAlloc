@@ -32,6 +32,14 @@
  *       (x) bounded background first-touch (S9: exactly the chunk
  *       budget per tick, deadline expiry and stale generation stop
  *       future ticks and touch nothing).
+ * STRIX-C4 adds: (xi) the explicit async fence interface (S10:
+ *       fence-pending pages stay fully charged with zero reclaim
+ *       credit until completion; completion releases exactly once
+ *       through the shared release transition and only then does
+ *       reclaim credit appear; double completion changes nothing;
+ *       stale-generation completion is refused and the live
+ *       allocation is untouched; cancellation is NOT a release;
+ *       many fences completing out of order conserve exactly).
  *       counters folded into the S5 reference ledger (S5 uses no
  *       retire_begin or note_touched, so there pending==touched==0
  *       and released is the model's cumulative release count).
@@ -560,6 +568,138 @@ static void s9_bg_touch(void){
   CHECK(ma_pp_region_destroy(r3)==MA_PP_OK);
   CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
 }
+static void s10_fence(void){
+  /* STRIX-C4 (xi): explicit async fence interface. */
+  ma_page_pool_t pool=mkpool(64,64); CHECK(pool!=0);
+  ma_pp_region_t r=0; void*base=0;
+  CHECK(ma_pp_region_reserve(pool,6ull*PB,&r,&base)==MA_PP_OK);
+  uint64_t taken=0,mv=999,rel=999,ret=999,un=999;
+  CHECK(ma_pp_region_ensure(r,0,6ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_OK && taken==6);
+  ma_pp_pool_stats_t ps; ma_pp_snapshot_t sn; bool done=true;
+  ma_pp_fence_t f0={0,0}, fbad={999,1};
+  /* zero / unknown handles are INVALID everywhere */
+  CHECK(ma_pp_fence_poll(pool,f0,&done)==MA_PP_ERR_INVALID);
+  CHECK(ma_pp_fence_poll(pool,fbad,&done)==MA_PP_ERR_INVALID);
+  CHECK(ma_pp_fence_submit(pool,r,f0,0,PB,&mv)==MA_PP_ERR_INVALID && mv==0);
+  CHECK(ma_pp_fence_complete(pool,fbad,&rel)==MA_PP_ERR_INVALID && rel==0);
+  /* create + submit 3 of 6 pages: pending retire, STILL CHARGED, no credit */
+  ma_pp_fence_t f1={0,0};
+  CHECK(ma_pp_fence_create(pool,&f1)==MA_PP_OK && f1.fence_id!=0 && f1.generation!=0);
+  CHECK(ma_pp_fence_poll(pool,f1,&done)==MA_PP_OK && !done);
+  CHECK(ma_pp_fence_submit(pool,r,f1,0,3ull*PB,&mv)==MA_PP_OK && mv==3);
+  CHECK(ma_pp_fence_submit(pool,r,f1,0,3ull*PB,&mv)==MA_PP_OK && mv==0); /* re-submit binds nothing twice */
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==6 && ps.state_pending_retire_pages==3 && ps.state_logically_live_pages==3);
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK);
+  CHECK(sn.fence_pending_pages==3 && sn.fence_pending_retirements==1 && sn.reclaimable_pages==0 && sn.reclaim_acked_total_pages==0 && sn.fence_completed_total==0);
+  CHECK(sn.field_count==42 && sn.field_count==MA_PP_SNAPSHOT_FIELD_COUNT); /* C4: fixed shape grew by exactly the 4 fence fields */
+  /* no other release path releases a fence-bound page */
+  CHECK(ma_pp_region_retire_complete(r,&rel)==MA_PP_OK && rel==0);
+  CHECK(ma_pp_region_decommit(r,0,PB,&ret)==MA_PP_OK && ret==0);
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==6 && ps.state_actually_released_pages==0);
+  /* a fence that never completes never credits: still true after other churn */
+  CHECK(ma_pp_region_decommit(r,5ull*PB,PB,&ret)==MA_PP_OK && ret==1); /* unfenced live page releases normally */
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK);
+  CHECK(sn.fence_pending_pages==3 && sn.reclaimable_pages==1 && sn.reclaim_acked_total_pages==1); /* only the unfenced page acked */
+  /* completion: releases exactly once, credit appears exactly now */
+  CHECK(ma_pp_fence_complete(pool,f1,&rel)==MA_PP_OK && rel==3);
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==2 && ps.state_pending_retire_pages==0 && ps.state_actually_released_pages==4);
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK);
+  CHECK(sn.fence_pending_pages==0 && sn.fence_pending_retirements==0 && sn.fence_completed_total==1 && sn.reclaimable_pages==4 && sn.reclaim_acked_total_pages==4); /* acked 4 (3 fence + 1 decommit), no created-page commit since, so credit == acked */
+  CHECK(ma_pp_fence_poll(pool,f1,&done)==MA_PP_OK && done);
+  /* double completion: refused, changes nothing */
+  uint64_t refused_before=sn.fence_refusals_total;
+  CHECK(ma_pp_fence_complete(pool,f1,&rel)==MA_PP_ERR_STATE && rel==0);
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==2 && ps.state_actually_released_pages==4);
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK && sn.fence_refusals_total==refused_before+1 && sn.reclaimable_pages==4);
+  /* stale generation: recycle the slot, then complete with the OLD handle */
+  ma_pp_fence_t f2={0,0};
+  CHECK(ma_pp_fence_create(pool,&f2)==MA_PP_OK);
+  CHECK(f2.fence_id==f1.fence_id && f2.generation!=f1.generation); /* terminal slot recycled, generation bumped */
+  CHECK(ma_pp_fence_submit(pool,r,f2,3ull*PB,PB,&mv)==MA_PP_OK && mv==1); /* page 3 (still live) bound to the new fence */
+  CHECK(ma_pp_fence_complete(pool,f1,&rel)==MA_PP_ERR_STATE && rel==0); /* stale handle releases nothing */
+  CHECK(ma_pp_fence_poll(pool,f1,&done)==MA_PP_ERR_STATE);
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==2 && ps.state_pending_retire_pages==1); /* live allocation untouched */
+  CHECK(ma_pp_fence_complete(pool,f2,&rel)==MA_PP_OK && rel==1);
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==1 && ps.state_actually_released_pages==5);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+  /* cancel is NOT a release */
+  pool=mkpool(64,64); CHECK(pool!=0);
+  r=0; base=0;
+  CHECK(ma_pp_region_reserve(pool,4ull*PB,&r,&base)==MA_PP_OK);
+  CHECK(ma_pp_region_ensure(r,0,4ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_OK && taken==4);
+  ma_pp_fence_t f3={0,0};
+  CHECK(ma_pp_fence_create(pool,&f3)==MA_PP_OK);
+  CHECK(ma_pp_fence_submit(pool,r,f3,0,2ull*PB,&mv)==MA_PP_OK && mv==2);
+  CHECK(ma_pp_fence_cancel(pool,f3,&un)==MA_PP_OK && un==2);
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==4 && ps.state_pending_retire_pages==2 && ps.state_actually_released_pages==0); /* still charged, still pending */
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK && sn.reclaimable_pages==0 && sn.fence_pending_pages==0 && sn.fence_pending_retirements==0);
+  CHECK(ma_pp_fence_complete(pool,f3,&rel)==MA_PP_ERR_STATE && rel==0); /* a cancelled fence can never complete */
+  CHECK(ma_pp_fence_cancel(pool,f3,&un)==MA_PP_ERR_STATE && un==0); /* double cancel refused too */
+  CHECK(ma_pp_region_retire_complete(r,&rel)==MA_PP_OK && rel==2); /* unfenced again: ordinary completion releases at once (no-fence backend behaviour) */
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK && sn.reclaimable_pages==2);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+  /* keyed submit + stale C1 token */
+  pool=mkpool(64,64); CHECK(pool!=0);
+  r=0; base=0;
+  CHECK(ma_pp_region_reserve(pool,3ull*PB,&r,&base)==MA_PP_OK);
+  ma_pp_alloc_token_t tokA={0,0},tokB={0,0};
+  CHECK(ma_pp_region_ensure_keyed(r,0,3ull*PB,MA_PP_ENSURE_FOREGROUND,&tokA,&taken)==MA_PP_OK && taken==3);
+  ma_pp_fence_t f4={0,0};
+  CHECK(ma_pp_fence_create(pool,&f4)==MA_PP_OK);
+  CHECK(ma_pp_fence_submit_keyed(pool,r,tokA,f4,&mv)==MA_PP_OK && mv==3);
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==3 && ps.state_pending_retire_pages==3);
+  CHECK(ma_pp_region_decommit_keyed(r,tokA,&ret)==MA_PP_OK && ret==0); /* keyed release cannot release fence-bound pages */
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==3);
+  CHECK(ma_pp_fence_complete(pool,f4,&rel)==MA_PP_OK && rel==3); /* releases through the shared transition; allocation slot retires inside it */
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==0 && ps.state_actually_released_pages==3);
+  CHECK(ma_pp_region_ensure_keyed(r,0,3ull*PB,MA_PP_ENSURE_FOREGROUND,&tokB,&taken)==MA_PP_OK && taken==3);
+  CHECK(tokB.allocation_id==tokA.allocation_id && tokB.generation!=tokA.generation);
+  ma_pp_fence_t f5={0,0};
+  CHECK(ma_pp_fence_create(pool,&f5)==MA_PP_OK);
+  CHECK(ma_pp_fence_submit_keyed(pool,r,tokA,f5,&mv)==MA_PP_ERR_STATE && mv==0); /* stale token binds nothing */
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==3 && ps.state_pending_retire_pages==0 && ps.state_logically_live_pages==3); /* B untouched */
+  CHECK(ma_pp_region_decommit_keyed(r,tokB,&ret)==MA_PP_OK && ret==3);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+  /* borrowed pages: unlent only at fence completion */
+  pool=mkpool(64,1); CHECK(pool!=0); /* page budget 1: the rest must be borrowed */
+  Lender L={4,0,0}; CHECK(ma_pp_pool_set_lender(pool,&L,lend,unlend)==MA_PP_OK);
+  r=0; base=0;
+  CHECK(ma_pp_region_reserve(pool,3ull*PB,&r,&base)==MA_PP_OK);
+  CHECK(ma_pp_region_ensure(r,0,3ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_OK && taken==3);
+  ma_pp_fence_t f6={0,0};
+  CHECK(ma_pp_fence_create(pool,&f6)==MA_PP_OK);
+  CHECK(ma_pp_fence_submit(pool,r,f6,0,3ull*PB,&mv)==MA_PP_OK && mv==3);
+  CHECK(L.returned==0); /* borrowed NOT yet unlent while fence-pending */
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.borrowed_pages_outstanding==3 && ps.taken_pages==3);
+  CHECK(ma_pp_fence_complete(pool,f6,&rel)==MA_PP_OK && rel==3);
+  CHECK(L.returned==3); /* budget 1 forced all 3 pages to be borrowed; all 3 unlent exactly at completion, none before */
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.borrowed_pages_outstanding==0 && ps.taken_pages==0);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+  /* many fences, out-of-order completion, exact conservation at each step */
+  pool=mkpool(64,64); CHECK(pool!=0);
+  r=0; base=0;
+  CHECK(ma_pp_region_reserve(pool,12ull*PB,&r,&base)==MA_PP_OK);
+  CHECK(ma_pp_region_ensure(r,0,12ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_OK && taken==12);
+  ma_pp_fence_t fa={0,0},fb={0,0},fc={0,0};
+  CHECK(ma_pp_fence_create(pool,&fa)==MA_PP_OK && ma_pp_fence_create(pool,&fb)==MA_PP_OK && ma_pp_fence_create(pool,&fc)==MA_PP_OK);
+  CHECK(ma_pp_fence_submit(pool,r,fa,0,4ull*PB,&mv)==MA_PP_OK && mv==4);
+  CHECK(ma_pp_fence_submit(pool,r,fb,4ull*PB,4ull*PB,&mv)==MA_PP_OK && mv==4);
+  CHECK(ma_pp_fence_submit(pool,r,fc,8ull*PB,4ull*PB,&mv)==MA_PP_OK && mv==4);
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK && sn.fence_pending_pages==12 && sn.fence_pending_retirements==3 && sn.reclaimable_pages==0);
+  CHECK(ma_pp_fence_complete(pool,fb,&rel)==MA_PP_OK && rel==4); /* middle fence first */
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==8 && ps.state_pending_retire_pages==8 && ps.state_actually_released_pages==4);
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK && sn.fence_pending_pages==8 && sn.fence_pending_retirements==2 && sn.reclaimable_pages==4);
+  CHECK(ma_pp_fence_complete(pool,fa,&rel)==MA_PP_OK && rel==4);
+  CHECK(ma_pp_fence_complete(pool,fc,&rel)==MA_PP_OK && rel==4);
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==0 && ps.state_pending_retire_pages==0 && ps.state_actually_released_pages==12 && ps.state_logically_live_pages==0);
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK && sn.fence_pending_pages==0 && sn.fence_pending_retirements==0 && sn.fence_completed_total==3 && sn.reclaimable_pages==12);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+}
 int main(void){
   s1_fault_every_boundary();
   s1b_source_counter_rollback();
@@ -575,6 +715,7 @@ int main(void){
   s7_snapshot();
   s8_reclaim_trim();
   s9_bg_touch();
+  s10_fence();
   printf("checks=%d failures=%d gaps=%d\n",checks,failures,gaps);
   return (failures||gaps)?1:0;
 }

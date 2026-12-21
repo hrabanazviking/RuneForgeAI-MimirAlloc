@@ -216,7 +216,7 @@ typedef struct { uint64_t allocation_id; uint64_t generation; } ma_pp_alloc_toke
  * allocation remains, the grant completes and later ticks refuse. */
 #define MA_PP_SNAPSHOT_FLAG_APPROXIMATE 1ull
 #define MA_PP_TRIM_BUCKETS 5
-#define MA_PP_SNAPSHOT_FIELD_COUNT 38ull
+#define MA_PP_SNAPSHOT_FIELD_COUNT 42ull
 typedef struct { uint64_t source_sequence; uint64_t flags; uint64_t field_count;
                  uint64_t cap_bytes; uint64_t promised_bytes; uint64_t taken_pages; uint64_t taken_bytes;
                  uint64_t free_own_pages; uint64_t borrowed_pages_outstanding; uint64_t pages_borrowed_total; uint64_t pages_returned_total;
@@ -225,7 +225,8 @@ typedef struct { uint64_t source_sequence; uint64_t flags; uint64_t field_count;
                  uint64_t state_resident_estimate_pages; uint64_t state_logically_live_pages; uint64_t state_pending_retire_pages; uint64_t state_actually_released_pages;
                  uint64_t reclaimable_pages; uint64_t reclaimable_bytes; uint64_t reclaim_acked_total_pages;
                  uint64_t trim_ops; uint64_t trim_pages_total; uint64_t trim_latency_max_ns; uint64_t trim_latency_bucket[MA_PP_TRIM_BUCKETS];
-                 uint64_t bg_grants_issued; uint64_t bg_ticks; uint64_t bg_pages_touched_total; uint64_t bg_stops_expired; uint64_t bg_stops_stale; } ma_pp_snapshot_t;
+                 uint64_t bg_grants_issued; uint64_t bg_ticks; uint64_t bg_pages_touched_total; uint64_t bg_stops_expired; uint64_t bg_stops_stale;
+                 uint64_t fence_pending_pages; uint64_t fence_pending_retirements; uint64_t fence_completed_total; uint64_t fence_refusals_total; } ma_pp_snapshot_t;
 typedef struct { uint64_t allocation_id; uint64_t generation; uint64_t chunk_budget_pages; uint64_t deadline_ns; } ma_pp_bg_touch_grant_t;
 ma_pp_result_t ma_pp_pool_create(const ma_pp_pool_config_t *cfg, ma_page_pool_t *out);
 ma_pp_result_t ma_pp_pool_destroy(ma_page_pool_t pool);
@@ -252,6 +253,64 @@ ma_pp_result_t ma_pp_pool_snapshot_refresh(ma_page_pool_t pool);
 ma_pp_result_t ma_pp_pool_snapshot(ma_page_pool_t pool, ma_pp_snapshot_t *out);
 ma_pp_result_t ma_pp_bg_touch_grant_issue(ma_page_pool_t pool, ma_pp_region_t region, ma_pp_alloc_token_t token, uint64_t chunk_budget_pages, uint64_t deadline_ns, ma_pp_bg_touch_grant_t *grant_out);
 ma_pp_result_t ma_pp_bg_touch_tick(ma_page_pool_t pool, const ma_pp_bg_touch_grant_t *grant, uint64_t now_ns, uint64_t *pages_touched_out);
+/* STRIX-C4: explicit async fence interface (Saga Strix study,
+ * MimirAlloc dossier item 2: "an explicit async fence interface
+ * for backends that support it"; section 1 contract table:
+ * "Pending free: Submitted or queued for retirement; fence not
+ * complete -- Still charged. Never treat cancellation as free
+ * memory").
+ * A FENCE is a small explicit object {fence_id, generation},
+ * created by ma_pp_fence_create on a pool. fence_id names a pool
+ * fence slot (ids are recycled); generation is the slot incarnation
+ * counter, bumped when a completed/cancelled slot is recycled, so
+ * a handle from a previous incarnation can never match a live
+ * fence (the C1 keying discipline).
+ * SUBMIT (ma_pp_fence_submit / ma_pp_fence_submit_keyed) binds a
+ * pending retirement to a fence: the pages move to pending retire
+ * (C2 semantics -- STILL CHARGED: taken_pages unchanged, borrowed
+ * pages not yet unlent, NO reclaim credit) and are tagged with the
+ * fence. Only pages newly bound are counted in *moved_out; a page
+ * already bound to another fence is never stolen. While a page is
+ * fence-bound, NO other release path releases it: retire_complete,
+ * range decommit and keyed decommit all skip it (region destroy,
+ * teardown, still releases it physically and untags the fence).
+ * POLL (ma_pp_fence_poll) reports whether the fence has completed.
+ * COMPLETE (ma_pp_fence_complete) is the backend completion
+ * signal: it runs every page bound to the fence through the
+ * single shared C2 release transition, exactly once -- charge
+ * dropped, borrowed pages unlent exactly once, reclaim credit
+ * recognised exactly now (C3 acknowledgement rule). Completion
+ * is exactly-once: a second complete is refused MA_PP_ERR_STATE
+ * and changes nothing; a completion for a STALE generation
+ * (recycled slot) is refused MA_PP_ERR_STATE, releases nothing,
+ * and leaves every live allocation untouched.
+ * CANCEL (ma_pp_fence_cancel) detaches the fence from its pages:
+ * the pages REMAIN pending retire and STILL CHARGED, no reclaim
+ * credit appears, and the cancelled fence can never complete --
+ * cancellation is NOT a release. The pages can afterwards be
+ * released by the ordinary unfenced paths or bound to a new fence.
+ * A fence that never completes means its bytes are NEVER credited:
+ * there is no timeout, expiry or implicit completion here.
+ * BACKENDS WITHOUT ASYNC FENCES keep the C2 behaviour exactly:
+ * ma_pp_region_retire_complete with no fence (a retirement never
+ * submitted against a fence) releases at once.
+ * Refusals: a zero handle or an unknown fence id is
+ * MA_PP_ERR_INVALID; a stale generation, or a submit/complete/
+ * cancel against an already completed or cancelled fence, is
+ * MA_PP_ERR_STATE with NO state change (submit/complete/cancel
+ * refusals of that kind are counted in fence_refusals_total).
+ * The snapshot gains the fence view as fixed fields (C3
+ * discipline): fence_pending_pages (pages bound to fences, still
+ * charged), fence_pending_retirements (open fences holding at
+ * least one bound page), fence_completed_total and
+ * fence_refusals_total (both cumulative). */
+typedef struct { uint64_t fence_id; uint64_t generation; } ma_pp_fence_t;
+ma_pp_result_t ma_pp_fence_create(ma_page_pool_t pool, ma_pp_fence_t *fence_out);
+ma_pp_result_t ma_pp_fence_submit(ma_page_pool_t pool, ma_pp_region_t region, ma_pp_fence_t fence, uint64_t offset, uint64_t length, uint64_t *pages_moved_out);
+ma_pp_result_t ma_pp_fence_submit_keyed(ma_page_pool_t pool, ma_pp_region_t region, ma_pp_alloc_token_t token, ma_pp_fence_t fence, uint64_t *pages_moved_out);
+ma_pp_result_t ma_pp_fence_poll(ma_page_pool_t pool, ma_pp_fence_t fence, bool *completed_out);
+ma_pp_result_t ma_pp_fence_complete(ma_page_pool_t pool, ma_pp_fence_t fence, uint64_t *pages_released_out);
+ma_pp_result_t ma_pp_fence_cancel(ma_page_pool_t pool, ma_pp_fence_t fence, uint64_t *pages_untagged_out);
 #ifdef __cplusplus
 }
 #endif
