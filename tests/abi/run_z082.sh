@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Z-082 ABI recorded run: builds the default library and
 # the opt-in interposing variant from clean, files the
-# export proofs (default .so unchanged at exactly ten
-# namespaced names with NO standard name exported; the
-# interposing .so at exactly twenty), runs the symbol
+# export proofs (default .so unchanged at exactly
+# thirteen namespaced names with NO standard name exported;
+# the interposing .so at exactly twenty-six), runs the symbol
 # audit against this host's glibc malloc-family set
 # (every glibc family symbol is either INTERPOSED,
 # MISSING-NAMED in this script's list, or a libc-internal
@@ -24,10 +24,10 @@ LIBC=/lib/x86_64-linux-gnu/libc.so.6
 
 # The audit basis: the malloc-family symbol lists for
 # THIS host's glibc, classified by disposition (D-015).
-INTERPOSED="malloc free cfree calloc realloc reallocarray aligned_alloc posix_memalign malloc_usable_size malloc_trim"
-MISSING_NAMED="memalign valloc pvalloc mallopt mallinfo mallinfo2 malloc_info malloc_stats mcheck mcheck_pedantic mcheck_check_all mprobe mallwatch mtrace muntrace memalignment free_sized free_aligned_sized"
+INTERPOSED="malloc free cfree calloc realloc reallocarray aligned_alloc posix_memalign malloc_usable_size malloc_trim memalign valloc pvalloc"
+MISSING_NAMED="mallopt mallinfo mallinfo2 malloc_info malloc_stats mcheck mcheck_pedantic mcheck_check_all mprobe mallwatch mtrace muntrace memalignment free_sized free_aligned_sized"
 INTERNAL_ALIASES="__libc_malloc __libc_free __libc_calloc __libc_realloc __libc_reallocarray __libc_memalign __libc_valloc __libc_pvalloc __libc_mallinfo __libc_mallopt __malloc_hook __free_hook __realloc_hook __memalign_hook __malloc_initialize_hook"
-NAMESPACED="mimir_malloc mimir_free mimir_calloc mimir_realloc mimir_aligned_alloc mimir_posix_memalign mimir_usable_size mimir_stats_snapshot mimir_trim mimir_reallocarray"
+NAMESPACED="mimir_malloc mimir_free mimir_calloc mimir_realloc mimir_aligned_alloc mimir_posix_memalign mimir_usable_size mimir_stats_snapshot mimir_trim mimir_reallocarray mimir_memalign mimir_valloc mimir_pvalloc"
 
 has_sym() { # file sym -- exact defined dynamic symbol?
   nm -D --defined-only "$1" 2>/dev/null | awk '{print $NF}' | sed 's/@.*//' | grep -qx "$2"
@@ -51,11 +51,11 @@ make lib lib-interpose build/test_z082 build/test_z082_dyn build/test_z082_cpp b
 chk $? "make lib + lib-interpose + z082 consumers (log hidden_files/z082_build.log)"
 ls -la build/libmimiralloc.so build/libmimiralloc_interpose.so
 
-echo "=== S2 default library exports (nm -D) - exactly the 10 namespaced symbols, unchanged by Z-082 ==="
+echo "=== S2 default library exports (nm -D) - exactly the 13 namespaced symbols (10 at Z-082, +3 from Z-083) ==="
 nm -D --defined-only build/libmimiralloc.so
 echo "defined dynamic symbol count: $(nm -D --defined-only build/libmimiralloc.so | wc -l)"
-[ "$(nm -D --defined-only build/libmimiralloc.so | wc -l)" -eq 10 ]
-chk $? "count == 10"
+[ "$(nm -D --defined-only build/libmimiralloc.so | wc -l)" -eq 13 ]
+chk $? "count == 13"
 for sym in $NAMESPACED; do
   has_sym build/libmimiralloc.so "$sym"
   chk $? "exported: $sym"
@@ -69,11 +69,11 @@ for sym in $INTERPOSED; do
   fi
 done
 
-echo "=== S3 interposing library exports (nm -D) - exactly 20: 10 namespaced + 10 standard ==="
+echo "=== S3 interposing library exports (nm -D) - exactly 26: 13 namespaced + 13 standard ==="
 nm -D --defined-only build/libmimiralloc_interpose.so
 echo "defined dynamic symbol count: $(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)"
-[ "$(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)" -eq 20 ]
-chk $? "count == 20"
+[ "$(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l)" -eq 26 ]
+chk $? "count == 26"
 for sym in $NAMESPACED $INTERPOSED; do
   has_sym build/libmimiralloc_interpose.so "$sym"
   chk $? "interposing export: $sym"
