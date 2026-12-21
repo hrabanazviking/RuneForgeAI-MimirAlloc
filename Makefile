@@ -326,6 +326,26 @@ test-e002: $(BUILD)/test_e002
 
 .PHONY: lib test-e002
 
+# ------------------------------------------------------------------
+# ALLFIX E7: R3 consumer route (dlopen/dlsym) proof -
+# tests/abi/test_r3_dlopen.c, untested by decision since
+# Phase 5 (LIMITATIONS O-11). The consumer links NOTHING of
+# MimirAlloc (only -ldl): it dlopens the built default and
+# interpose libraries, resolves all thirteen public symbols
+# with dlsym, and runs alloc/free cycles through the
+# resolved pointers. Standalone via make test-r3-dlopen;
+# NOT part of make test (standing gate counts untouched).
+# ------------------------------------------------------------------
+$(BUILD)/test_r3_dlopen.o: tests/abi/test_r3_dlopen.c | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/abi/test_r3_dlopen.c -o $@
+
+$(BUILD)/test_r3_dlopen: $(BUILD)/test_r3_dlopen.o $(BUILD)/libmimiralloc.so $(BUILD)/libmimiralloc_interpose.so
+	$(CC) $(CFLAGS) $(BUILD)/test_r3_dlopen.o -ldl -o $@
+
+test-r3-dlopen: $(BUILD)/test_r3_dlopen
+	./$(BUILD)/test_r3_dlopen $(CURDIR)/$(BUILD)/libmimiralloc.so $(CURDIR)/$(BUILD)/libmimiralloc_interpose.so
+
+.PHONY: test-r3-dlopen
 
 # E-003: static library + static/dynamic link-route proof -
 # the archive target under build/libmimiralloc.a packages
