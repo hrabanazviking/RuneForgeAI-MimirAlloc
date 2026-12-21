@@ -232,6 +232,31 @@ int mimir_platform_global_lock(void)
     return MIMIR_PLATFORM_OK;
 }
 
+/*
+ * ALLFIX-L6: the non-blocking form of the one global lock
+ * (spec: tests/core/NOTES_MA5_W13.md). One attempt, never
+ * a wait: OK with the lock held, ERR_BUSY with the lock
+ * state untouched (another thread holds it; this call
+ * acquired nothing and releases nothing), ERR_LOCK when
+ * the attempt itself failed. The BUSY case is the same
+ * truthful contention event the blocking form's Z-076
+ * probe counts, so it feeds the same tally.
+ */
+int mimir_platform_global_trylock(void)
+{
+    int rc = pthread_mutex_trylock(&mimir_global_lock);
+
+    if (rc == 0) {
+        return MIMIR_PLATFORM_OK;
+    }
+    if (rc == EBUSY) {
+        __atomic_fetch_add(&mimir_lock_contention, 1ULL,
+                           __ATOMIC_RELAXED);
+        return MIMIR_PLATFORM_ERR_BUSY;
+    }
+    return MIMIR_PLATFORM_ERR_LOCK;
+}
+
 int mimir_platform_global_unlock(void)
 {
     if (pthread_mutex_unlock(&mimir_global_lock) != 0) {

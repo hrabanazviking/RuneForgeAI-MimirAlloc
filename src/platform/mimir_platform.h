@@ -49,7 +49,12 @@ enum mimir_platform_status {
                                           host value was not admitted */
     MIMIR_PLATFORM_ERR_MAP       = -4, /* OS mapping acquire failed   */
     MIMIR_PLATFORM_ERR_UNMAP     = -5, /* OS mapping release failed   */
-    MIMIR_PLATFORM_ERR_LOCK      = -6  /* global lock operation failed*/
+    MIMIR_PLATFORM_ERR_LOCK      = -6, /* global lock operation failed*/
+    MIMIR_PLATFORM_ERR_BUSY      = -7  /* global trylock found the lock
+                                          already held (ALLFIX-L6: the
+                                          distinct BUSY code the MA5-W13
+                                          spec requires; returned ONLY by
+                                          mimir_platform_global_trylock) */
 };
 
 /*
@@ -167,6 +172,26 @@ int mimir_platform_global_lock(void);
 int mimir_platform_global_unlock(void);
 
 /*
+ * ALLFIX-L6 (MA5-W13 spec, tests/core/NOTES_MA5_W13.md):
+ * one non-blocking attempt on the same global lock.
+ * Returns MIMIR_PLATFORM_OK with the lock held (release it
+ * with mimir_platform_global_unlock, exactly as for the
+ * blocking form), MIMIR_PLATFORM_ERR_BUSY when another
+ * thread holds the lock -- in which case the lock state is
+ * exactly as it was before the call, nothing was acquired
+ * and nothing is released -- or MIMIR_PLATFORM_ERR_LOCK
+ * when the attempt itself failed, so a caller can always
+ * distinguish BUSY from ERROR. A BUSY result is a truthful
+ * contention observation, so it feeds the same Z-076
+ * contention tally the blocking form's probe feeds. This
+ * entry is internal surface, like every entry in this
+ * header: it is declared in no public header and appears
+ * in no version script, so nm -D on the built library is
+ * unchanged by its existence.
+ */
+int mimir_platform_global_trylock(void);
+
+/*
  * Z-076 (INC-J002-02 closure): the contention tally of the
  * one global lock. mimir_platform_global_lock probes with
  * a trylock first; an acquisition that finds the mutex
@@ -218,8 +243,8 @@ uint64_t mimir_platform_shard_order_violations(void);
  * MIMIR_ARENA_CCD build; a production build of this header
  * is unchanged. Returns MIMIR_PLATFORM_OK and stores the
  * index; MIMIR_PLATFORM_ERR_INVALID for a NULL out-param;
- * a failed OS query returns -7, a prototype-local status
- * outside the banked enum (the arena caller treats every
+ * a failed OS query returns -7 in THIS function's own
+ * return domain (a prototype-local status; the arena caller treats every
  * non-OK status as CPU-unknown and falls back to arena 0,
  * so no banked status needed a second meaning).
  */

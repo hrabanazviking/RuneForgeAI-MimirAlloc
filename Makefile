@@ -1417,6 +1417,23 @@ bench-ma5-snapshot: $(BUILD)/bench_ma5_snapshot
 	./$(BUILD)/bench_ma5_snapshot
 
 .PHONY: bench-ma5-snapshot
+# ALLFIX-L6: L6 try-lock primitive evidence test --
+# mimir_platform_global_trylock (OK/BUSY/ERROR, state
+# untouched on BUSY, Z-076 tally pairing), the MA5-W13
+# snapshot/poll try variants (-2 LOCK_UNAVAILABLE, *out
+# poison-untouched) and the MA5-W14 shed TRY_LOCK leg
+# (lock-failure channel on contention). Standalone via
+# `make test-ma5-trylock`; NOT part of `make test`.
+$(BUILD)/test_ma5_trylock.o: tests/core/test_ma5_trylock.c include/mimir_alloc.h tests/core/mimir_arena_ma5.h tests/core/mimir_stats_j002.h src/platform/mimir_platform.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/core/test_ma5_trylock.c -o $@
+
+$(BUILD)/test_ma5_trylock: $(LIBOBJS) $(BUILD)/test_ma5_trylock.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_ma5_trylock.o -o $@
+
+test-ma5-trylock: $(BUILD)/test_ma5_trylock
+	./$(BUILD)/test_ma5_trylock
+
+.PHONY: test-ma5-trylock
 # MA5-W14: bounded per-arena shed evidence test -- the
 # test under tests/core/ (test_ma5_shed.c) proves W10's
 # T1..T10 against the 2026-12-19 00:08 arbitration:
