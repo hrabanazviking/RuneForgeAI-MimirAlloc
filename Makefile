@@ -2865,6 +2865,10 @@ bench-ma8: $(BUILD)/bench_ma8
 test-ma8: $(BUILD)/bench_ma8
 	./tests/perf/run_bench_ma8.sh --smoke
 .PHONY: test-ma8
+# ALLFIX-A2: run_ma8.sh timeout kills the whole bench process group.
+test-ma8-timeout:
+	./bench/test_run_ma8_timeout.sh
+.PHONY: test-ma8-timeout
 # ------------------------------------------------------------------
 # MA8-W10 (crew MA8, slice MA8-S3): arena-pattern fill-to-cap
 # workload + Z-079 budget cap probes (tests/perf/bench_ma8_wl_arena.c;
