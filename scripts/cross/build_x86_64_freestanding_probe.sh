@@ -24,8 +24,11 @@ echo "== compile (clang --target=x86_64-linux-gnu) =="
 clang --target=x86_64-linux-gnu -std=c11 -Wall -Wextra -Werror \
     -ffreestanding -nostdinc -c "$SRC" -o "$OBJ"
 file "$OBJ"
-echo "== link (ld.gold -m elf_x86_64) =="
-ld.gold -m elf_x86_64 -o "$BIN" "$OBJ"
+# ALLFIX M2 (PORT_AUDIT_BUILD M2): ld.gold is deprecated and absent
+# from many current distros; fall back to GNU ld when gold is absent.
+if command -v ld.gold >/dev/null 2>&1; then XLINK="ld.gold"; else XLINK="ld"; fi
+echo "== link ($XLINK -m elf_x86_64) =="
+$XLINK -m elf_x86_64 -o "$BIN" "$OBJ"
 file "$BIN"
 readelf -h "$BIN" | grep -E "Class|Type|Machine"
 echo "== run via binfmt (direct exec) =="

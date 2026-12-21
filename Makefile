@@ -223,7 +223,11 @@ test-d004: $(BUILD)/test_d004
 # allocator itself on x86-64 - no x86-64 libc sysroot exists
 # on the Pi. See docs/PHASE_4_CROSS_COMPILATION_AND_CI.md.
 test-d005:
-	./scripts/cross/build_x86_64_freestanding_probe.sh
+	@if [ "$(shell uname -m)" = "x86_64" ]; then \
+		echo "test-d005: native x86-64 host - the ARM-host freestanding cross probe is not applicable here; the native suite is 'make test' (PORT_AUDIT_BUILD M2)."; \
+	else \
+		./scripts/cross/build_x86_64_freestanding_probe.sh; \
+	fi
 
 # D-006: Android toolchain readiness probe - runs the
 # read-only probe (scripts/android/probe_android_
