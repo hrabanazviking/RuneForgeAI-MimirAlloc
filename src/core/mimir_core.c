@@ -5551,6 +5551,21 @@ static void tls_register_key(void)
     (void)tss_create(&tls_key, tls_tss_destructor);
 }
 
+/* ALLFIX-ATFORK (NOTES_ALLFIX_ATFORK.md hazard 6): perform the
+ * one call_once at load, from a constructor, so the TLS key is
+ * registered and the once flag complete before any user thread
+ * exists. Without this, a fork racing the first-ever
+ * tls_ensure_init on another thread could hand the child a
+ * call_once flag copied mid-registration, wedging the child's
+ * own first call_once. Priority 103: after the platform (101)
+ * and arena (102) atfork constructors; the relative order of
+ * this one is not load-bearing. */
+__attribute__((constructor(103)))
+static void tls_register_key_at_load(void)
+{
+    call_once(&tls_once, tls_register_key);
+}
+
 /* First-touch initialisation: zero-initialised static TLS
  * IS the empty cache; the only act is registering for the
  * thread-exit drain, through call_once, never under the

@@ -77,7 +77,11 @@
  *   recorded in INC-C005-01). An invalid ptr is
  *   undefined behaviour with no defined error
  *   (MA-6.1-REALLOC-05 by analogy).
- * - No async-signal-safety and no fork-safety is claimed.
+ * - No async-signal-safety is claimed. Fork-safety IS claimed
+ *   to exactly the extent stated in include/mimir_alloc.h
+ *   (ALLFIX-ATFORK: registered pthread_atfork handlers quiesce
+ *   the allocator and reinitialise its mutexes in the child;
+ *   see tests/core/NOTES_ALLFIX_ATFORK.md).
  *
  * Clean-room: written from the banked design documents
  * (B-006, B-007, B-008) and this repository's own C-001/C-002
