@@ -3590,9 +3590,13 @@ static int arena_registered(const struct mimir_span_header *span)
 /* The G-007 retention bound, split across the arenas
  * (Dossier S4.2 C5): per-arena bound = bound / 2 (floor),
  * so at the default bound 2 each arena retains at most
- * 1 empty span per class (2 spans = 8192 B per class in
- * total, exactly the banked global figure); at bound 16,
- * 8 per arena (16 spans = 64 KiB per class in total).
+ * 1 empty span per class (2 spans in total, exactly the
+ * banked global figure); at bound 16, 8 per arena (16 spans
+ * in total). A span is one system page, so the byte totals
+ * are page-size-derived: bound 2 = 2 pages per class (8 KiB
+ * on a 4 KiB-page host, 32 KiB on a 16 KiB-page host);
+ * bound 16 = 16 pages per class (64 KiB at 4 KiB pages,
+ * 256 KiB at 16 KiB pages).
  * An odd bound rounds DOWN (bound 1 -> 0 per arena):
  * the split never lets the total exceed the global
  * bound the operator set. */
