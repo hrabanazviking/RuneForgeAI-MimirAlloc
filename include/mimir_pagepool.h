@@ -32,7 +32,17 @@ typedef struct { uint64_t cap_bytes; uint64_t host_free_floor_bytes;
                  uint64_t pool_page_bytes;     /* create parameter (W15 R1); 0 or 2097152 in v1 */
                } ma_pp_pool_config_t;
 typedef struct { uint64_t reserved_bytes; uint64_t committed_pages;
-                 uint64_t borrowed_pages; uint64_t sequence; } ma_pp_region_stats_t;
+                 uint64_t borrowed_pages; uint64_t sequence;
+                 /* STRIX-C2 seven-state accounting (pages; see the state
+                  * model contract below). Appended: existing field offsets
+                  * are unchanged. */
+                 uint64_t state_virtual_reserved_pages;
+                 uint64_t state_permission_enabled_pages;
+                 uint64_t state_first_touched_pages;
+                 uint64_t state_resident_estimate_pages;
+                 uint64_t state_logically_live_pages;
+                 uint64_t state_pending_retire_pages;
+                 uint64_t state_actually_released_pages; } ma_pp_region_stats_t;
 typedef struct { uint64_t cap_bytes; uint64_t promised_bytes; uint64_t taken_pages;
                  uint64_t taken_bytes; uint64_t free_own_pages;
                  uint64_t borrowed_pages_outstanding;
@@ -41,7 +51,18 @@ typedef struct { uint64_t cap_bytes; uint64_t promised_bytes; uint64_t taken_pag
                  uint64_t background_stops; uint64_t pages_borrowed_total;
                  uint64_t pages_returned_total; uint64_t peak_promised_bytes;
                  uint64_t peak_taken_bytes; uint32_t region_count;
-                 uint32_t flags; uint64_t sequence; } ma_pp_pool_stats_t;
+                 uint32_t flags; uint64_t sequence;
+                 /* STRIX-C2 seven-state accounting (pages), summed over
+                  * all live regions of the pool; released is cumulative
+                  * over the pool lifetime. Appended: existing offsets
+                  * unchanged. */
+                 uint64_t state_virtual_reserved_pages;
+                 uint64_t state_permission_enabled_pages;
+                 uint64_t state_first_touched_pages;
+                 uint64_t state_resident_estimate_pages;
+                 uint64_t state_logically_live_pages;
+                 uint64_t state_pending_retire_pages;
+                 uint64_t state_actually_released_pages; } ma_pp_pool_stats_t;
 typedef ma_pp_result_t (*ma_pp_lend_fn)(void *lender_ctx, uint64_t pages_wanted, uint64_t *pages_lent_out);
 typedef ma_pp_result_t (*ma_pp_unlend_fn)(void *lender_ctx, uint64_t pages);
 /* STRIX-C1: generation-safe (keyed) refund contract.
@@ -67,6 +88,83 @@ typedef ma_pp_result_t (*ma_pp_unlend_fn)(void *lender_ctx, uint64_t pages);
  * keyed page by range shrinks its allocation, and the keyed release
  * afterwards returns only the pages that remain. */
 typedef struct { uint64_t allocation_id; uint64_t generation; } ma_pp_alloc_token_t;
+/* STRIX-C2: pagepool accounting state model (Saga Strix study,
+ * MimirAlloc dossier: "In ma_pp_region_ensure distinguish virtual
+ * reservation, permission-enabled, first touched, resident estimate,
+ * logically live, pending retire, and actually released; a successful
+ * mprotect is not physical residency").
+ * Every page of a region is in exactly one lifecycle stage; the seven
+ * fixed-width counters below (pages, per region in
+ * ma_pp_region_stats_t and summed per pool in ma_pp_pool_stats_t) are
+ * the accounting view of those stages. Transitions:
+ *   reserve            -> virtual reserved (address space only; no
+ *                         permission, no backing charge beyond the
+ *                         promise against cap)
+ *   ensure (commit ok) -> permission-enabled AND logically live
+ *                         (mprotect succeeded; the page is charged in
+ *                         taken_pages). A failed commit promotes and
+ *                         charges NOTHING (Slice B invariant (i)).
+ *   note_touched       -> first touched (caller reports the first
+ *                         write to a logically live page; idempotent
+ *                         per page until it is released)
+ *   retire_begin       -> pending retire (no longer logically live,
+ *                         but STILL CHARGED: taken_pages unchanged,
+ *                         borrowed pages not yet unlent -- the study's
+ *                         "Pending free: still charged" rule)
+ *   retire_complete / decommit / region_destroy -> actually released
+ *                         (backing decommitted, charge dropped,
+ *                         borrowed pages unlent exactly once; the
+ *                         released counter is cumulative and a page
+ *                         leaves every other counter exactly once)
+ * Invariants: permission_enabled == logically_live + pending_retire;
+ * first_touched <= permission_enabled; the pool charge taken_pages
+ * equals the sum over regions of (logically_live + pending_retire).
+ * resident_estimate == first_touched, and it is an ESTIMATE, honestly
+ * labelled: a permission-enabled page that was never touched counts
+ * as ZERO resident (an mprotect success is not physical residency),
+ * and a touched page is presumed resident even though the OS may
+ * have reclaimed it -- residency is never measured by this surface.
+ * An ensure never resurrects a pending-retire page; complete the
+ * retire first, then re-ensure.
+ *
+ * STRIX-C2: partial-batch contract (explicit; Slice B proved these
+ * semantics, this is where callers read them).
+ * ma_pp_region_ensure / ma_pp_region_ensure_keyed:
+ *   - Foreground, mapper (mprotect) failure mid-batch: the call
+ *     returns MA_PP_ERR_NO_PAGE and *pages_taken_out is the EXACT
+ *     COMMITTED PREFIX (pages before the failed chunk, in range
+ *     order); the failed chunk is neither promoted nor charged, and
+ *     its source counter (borrowed-held / free-own / created) is
+ *     restored exactly.
+ *   - Foreground, batch cannot be satisfied at all (page budget and
+ *     lender together too small): ALL-OR-NOTHING pre-commit failure --
+ *     MA_PP_ERR_NO_PAGE, *pages_taken_out == 0, nothing committed;
+ *     pages already borrowed stay accounted as held and can be
+ *     returned with ma_pp_pool_return_borrowed.
+ *   - Background: commits in range order while the clean check
+ *     passes; on clean-stop it returns MA_PP_ERR_NO_CLEAN_PAGE with
+ *     *pages_taken_out == the exact committed prefix; on a mapper
+ *     failure it returns MA_PP_ERR_NO_PAGE with the exact committed
+ *     prefix and the failed chunk's source restored.
+ *   - Lender-assisted batches are exact: a foreground batch takes
+ *     precisely budget pages + lent pages when the lender covers the
+ *     shortfall; a too-small lender fails all-or-nothing BEFORE any
+ *     commit (see above). ma_pp_pool_borrow itself returns exactly
+ *     the pages the lender lent (*pages_borrowed_out <= requested).
+ *   - Keyed ensure on a partial commit: the returned token covers
+ *     exactly the committed prefix (STRIX-C1 contract above).
+ * ma_pp_region_retire_begin(region, offset, length, out): moves the
+ *   fully-inside (decommit rounding) logically live pages of the
+ *   range to pending retire; *out = pages newly moved. Still charged.
+ * ma_pp_region_retire_complete(region, out): actually releases ALL
+ *   pending-retire pages of the region; *out = pages released.
+ *   Idempotent: a second call releases 0 and changes nothing.
+ * ma_pp_region_decommit is retire_begin + retire_complete for its
+ *   range in one call (its long-standing behaviour is unchanged).
+ * ma_pp_region_note_touched(region, offset, length, out): records
+ *   first touch for logically live pages of the range; *out = pages
+ *   newly first-touched (already-touched, pending, and uncommitted
+ *   pages count 0). */
 ma_pp_result_t ma_pp_pool_create(const ma_pp_pool_config_t *cfg, ma_page_pool_t *out);
 ma_pp_result_t ma_pp_pool_destroy(ma_page_pool_t pool);
 ma_pp_result_t ma_pp_region_reserve(ma_page_pool_t pool, uint64_t length_bytes, ma_pp_region_t *out, void **base_out);
@@ -83,6 +181,9 @@ ma_pp_result_t ma_pp_pool_get_floor(ma_page_pool_t pool, uint64_t *out);
 ma_pp_result_t ma_pp_pool_set_cap(ma_page_pool_t pool, uint64_t cap_bytes);
 ma_pp_result_t ma_pp_pool_get_cap(ma_page_pool_t pool, uint64_t *out);
 ma_pp_result_t ma_pp_can_create_without_reclaim(ma_page_pool_t pool, uint64_t pages, bool *out);
+ma_pp_result_t ma_pp_region_note_touched(ma_pp_region_t region, uint64_t offset, uint64_t length, uint64_t *pages_newly_touched_out);
+ma_pp_result_t ma_pp_region_retire_begin(ma_pp_region_t region, uint64_t offset, uint64_t length, uint64_t *pages_moved_out);
+ma_pp_result_t ma_pp_region_retire_complete(ma_pp_region_t region, uint64_t *pages_released_out);
 ma_pp_result_t ma_pp_region_stats(ma_pp_region_t region, ma_pp_region_stats_t *out);
 ma_pp_result_t ma_pp_pool_stats(ma_page_pool_t pool, ma_pp_pool_stats_t *out);
 #ifdef __cplusplus

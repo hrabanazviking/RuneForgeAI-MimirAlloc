@@ -18,7 +18,7 @@
 struct ma_pp_region {
   uint64_t magic; struct ma_page_pool *pool; void *base; uint64_t reserved_bytes;
   uint64_t page_count; uint8_t *committed; uint8_t *is_borrowed;
-  uint64_t committed_pages; uint64_t borrowed_pages; int destroyed; uint64_t *page_alloc; /* per-page keyed allocation id (slot+1), 0 = none (STRIX-C1) */
+  uint64_t committed_pages; uint64_t borrowed_pages; int destroyed; uint64_t *page_alloc; uint8_t *pending; uint8_t *touched; uint64_t touched_pages; uint64_t pending_pages; uint64_t released_pages; /* STRIX-C2: pending/touched bitmaps + counters; committed_pages counts LOGICALLY LIVE pages */ /* per-page keyed allocation id (slot+1), 0 = none (STRIX-C1) */
   struct ma_pp_region *next;
 };
 struct ma_pp_alloc { uint64_t generation; int live; struct ma_pp_region *region; uint64_t pages; }; /* STRIX-C1 allocation slot; generation bumps on retire */
@@ -29,7 +29,7 @@ struct ma_page_pool {
   void *lender_ctx; ma_pp_lend_fn lend; ma_pp_unlend_fn unlend;
   uint64_t ensure_failures, over_cap_failures, background_stops;
   uint64_t borrowed_total, returned_total, peak_promised, peak_taken;
-  uint32_t region_count; uint64_t sequence; struct ma_pp_region *regions; struct ma_pp_alloc *allocs; uint64_t alloc_count, alloc_cap;
+  uint32_t region_count; uint64_t sequence; struct ma_pp_region *regions; struct ma_pp_alloc *allocs; uint64_t alloc_count, alloc_cap; uint64_t st_pending, st_touched, st_released; /* STRIX-C2 pool totals: pending-retire + first-touched (current), actually-released (cumulative) */
 };
 static void bump(struct ma_page_pool *p){ p->sequence++; if(p->promised>p->peak_promised)p->peak_promised=p->promised; uint64_t tb=p->taken_pages*p->page_bytes; if(tb>p->peak_taken)p->peak_taken=tb; }
 static void log_fail(struct ma_page_pool *p, const char *kind, uint64_t req){
@@ -63,6 +63,28 @@ static void pp_alloc_page_retire(struct ma_page_pool *p, uint64_t id){
   struct ma_pp_alloc *a=&p->allocs[id-1];
   if(a->live && a->pages>0 && --a->pages==0){ a->live=0; a->generation++; a->region=NULL; }
 }
+/* STRIX-C2 transitions; pool lock held. begin: logically live ->
+ * pending retire (STILL CHARGED: taken_pages and borrowed_out are
+ * untouched; only the live counters move). release: pending retire ->
+ * actually released (backing decommitted, charge dropped, borrowed
+ * unlent via *unl, released counters bumped -- exactly once, because
+ * the pending flag is cleared here and nowhere else releases). */
+static int pp_begin_retire(struct ma_page_pool *p, struct ma_pp_region *r, uint64_t i){
+  if(!r->committed[i]||r->pending[i]) return 0;
+  r->pending[i]=1; r->pending_pages++; p->st_pending++;
+  r->committed_pages--; if(r->is_borrowed[i]) r->borrowed_pages--;
+  return 1;
+}
+static void pp_release_pending(struct ma_page_pool *p, struct ma_pp_region *r, uint64_t i, uint64_t *unl){
+  mimir_platform_map_decommit((char*)r->base+i*p->page_bytes,(size_t)p->page_bytes);
+  r->committed[i]=0; r->pending[i]=0; r->pending_pages--; p->st_pending--;
+  if(r->touched[i]){ r->touched[i]=0; r->touched_pages--; p->st_touched--; }
+  p->taken_pages--;
+  pp_alloc_page_retire(p, r->page_alloc[i]); r->page_alloc[i]=0;
+  if(r->is_borrowed[i]){ r->is_borrowed[i]=0; p->borrowed_out--; p->returned_total++; (*unl)++; }
+  else { p->created_pages--; }
+  r->released_pages++; p->st_released++;
+}
 ma_pp_result_t ma_pp_pool_create(const ma_pp_pool_config_t *cfg, ma_page_pool_t *out){
   if(!cfg||!out) return MA_PP_ERR_INVALID;
   if(cfg->cap_bytes==0) return MA_PP_ERR_INVALID; /* SPP-GEN-02 */
@@ -83,7 +105,7 @@ ma_pp_result_t ma_pp_pool_destroy(ma_page_pool_t pool){
   pthread_mutex_lock(&pool->lock);
   if(pool->region_count>0 || pool->borrowed_out>0){ pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_STATE; }
   struct ma_pp_region *r=pool->regions; /* only tombstones remain */
-  while(r){ struct ma_pp_region *n=r->next; free(r->committed); free(r->is_borrowed); free(r->page_alloc); free(r); r=n; }
+  while(r){ struct ma_pp_region *n=r->next; free(r->committed); free(r->is_borrowed); free(r->page_alloc); free(r->pending); free(r->touched); free(r); r=n; }
   free(pool->allocs);
   pool->magic=0; pthread_mutex_unlock(&pool->lock); pthread_mutex_destroy(&pool->lock); free(pool); return MA_PP_OK;
 }
@@ -100,8 +122,8 @@ ma_pp_result_t ma_pp_region_reserve(ma_page_pool_t pool, uint64_t length, ma_pp_
   if(mimir_platform_map_reserve((size_t)rounded,(size_t)pb,&base,&mlen)!=0){ pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_NO_PAGE; }
   struct ma_pp_region *r=calloc(1,sizeof *r); if(!r){ mimir_platform_map_release(base,mlen); pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_NO_PAGE; }
   r->magic=RG_MAGIC; r->pool=pool; r->base=base; r->reserved_bytes=rounded; r->page_count=rounded/pb;
-  r->committed=calloc((size_t)r->page_count,1); r->is_borrowed=calloc((size_t)r->page_count,1); r->page_alloc=calloc((size_t)r->page_count,sizeof(uint64_t));
-  if(!r->committed||!r->is_borrowed||!r->page_alloc){ mimir_platform_map_release(base,mlen); free(r->committed); free(r->is_borrowed); free(r->page_alloc); free(r); pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_NO_PAGE; }
+  r->committed=calloc((size_t)r->page_count,1); r->is_borrowed=calloc((size_t)r->page_count,1); r->page_alloc=calloc((size_t)r->page_count,sizeof(uint64_t)); r->pending=calloc((size_t)r->page_count,1); r->touched=calloc((size_t)r->page_count,1);
+  if(!r->committed||!r->is_borrowed||!r->page_alloc||!r->pending||!r->touched){ mimir_platform_map_release(base,mlen); free(r->committed); free(r->is_borrowed); free(r->page_alloc); free(r->pending); free(r->touched); free(r); pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_NO_PAGE; }
   r->next=pool->regions; pool->regions=r; pool->promised+=rounded; pool->region_count++; bump(pool);
   pthread_mutex_unlock(&pool->lock);
   *out=r; if(base_out) *base_out=base; return MA_PP_OK;
@@ -111,17 +133,20 @@ ma_pp_result_t ma_pp_region_destroy(ma_pp_region_t region){
   struct ma_page_pool *p=region->pool; uint64_t unl=0;
   pthread_mutex_lock(&p->lock);
   if(region->destroyed){ pthread_mutex_unlock(&p->lock); return MA_PP_ERR_INVALID; }
+  uint64_t phys=0; /* STRIX-C2: live + pending-retire pages are all actually released by destroy */
   for(uint64_t i=0;i<region->page_count;i++) if(region->committed[i]){
     mimir_platform_map_decommit((char*)region->base+i*p->page_bytes,(size_t)p->page_bytes);
+    phys++;
     if(region->is_borrowed[i]) unl++;
     pp_alloc_page_retire(p, region->page_alloc[i]); region->page_alloc[i]=0;
     /* own pages freed with the reservation below, so free_own credit is transient */
   }
-  p->created_pages -= region->committed_pages - region->borrowed_pages;
-  p->taken_pages -= region->committed_pages;
+  p->st_pending-=region->pending_pages; p->st_touched-=region->touched_pages; p->st_released+=phys;
+  p->created_pages -= phys - unl;
+  p->taken_pages -= phys;
   if(unl){ p->borrowed_out-=unl; p->returned_total+=unl; }
   p->promised-=region->reserved_bytes; p->region_count--; region->destroyed=1;
-  region->committed_pages=0; region->borrowed_pages=0; bump(p);
+  region->committed_pages=0; region->borrowed_pages=0; region->pending_pages=0; region->touched_pages=0; bump(p);
   void *base=region->base; uint64_t rlen=region->reserved_bytes;
   pthread_mutex_unlock(&p->lock);
   if(unl && p->unlend) p->unlend(p->lender_ctx,unl);
@@ -216,10 +241,12 @@ ma_pp_result_t ma_pp_region_decommit(ma_pp_region_t region, uint64_t off, uint64
   uint64_t unl=0, ret=0;
   pthread_mutex_lock(&p->lock);
   for(uint64_t i=first;i<end;i++){ if(!region->committed[i]) continue;
-    mimir_platform_map_decommit((char*)region->base+i*pb,(size_t)pb);
-    region->committed[i]=0; region->committed_pages--; p->taken_pages--; pp_alloc_page_retire(p, region->page_alloc[i]); region->page_alloc[i]=0;
-    if(region->is_borrowed[i]){ region->is_borrowed[i]=0; region->borrowed_pages--; p->borrowed_out--; p->returned_total++; unl++; }
-    else { p->created_pages--; /* physical backing discarded; budget capacity freed; VA reservation survives */ }
+    /* STRIX-C2: decommit = retire_begin + retire_complete for the
+     * range in one call; a page already pending from an explicit
+     * retire_begin is completed here. Release happens exactly once
+     * via pp_release_pending. */
+    pp_begin_retire(p, region, i);
+    pp_release_pending(p, region, i, &unl);
     ret++; }
   bump(p); pthread_mutex_unlock(&p->lock);
   if(unl && p->unlend) p->unlend(p->lender_ctx,unl);
@@ -260,19 +287,16 @@ ma_pp_result_t ma_pp_region_decommit_keyed(ma_pp_region_t region, ma_pp_alloc_to
   if(ret_out)*ret_out=0;
   if(!valid_region(region)) return MA_PP_ERR_INVALID;
   if(token.allocation_id==0||token.generation==0) return MA_PP_ERR_INVALID;
-  struct ma_page_pool *p=region->pool; uint64_t pb=p->page_bytes; uint64_t unl=0, ret=0;
+  struct ma_page_pool *p=region->pool; uint64_t unl=0, ret=0;
   pthread_mutex_lock(&p->lock);
   if(token.allocation_id>p->alloc_count){ pthread_mutex_unlock(&p->lock); return MA_PP_ERR_INVALID; }
   struct ma_pp_alloc *a=&p->allocs[token.allocation_id-1];
   if(a->region && a->region!=region){ pthread_mutex_unlock(&p->lock); return MA_PP_ERR_INVALID; }
   if(!a->live || a->generation!=token.generation){ pthread_mutex_unlock(&p->lock); return MA_PP_ERR_STATE; } /* stale: no state change */
   for(uint64_t i=0;i<region->page_count;i++){ if(region->page_alloc[i]!=token.allocation_id) continue;
-    if(region->committed[i]){ mimir_platform_map_decommit((char*)region->base+i*pb,(size_t)pb); region->committed[i]=0; region->committed_pages--; p->taken_pages--;
-      if(region->is_borrowed[i]){ region->is_borrowed[i]=0; region->borrowed_pages--; p->borrowed_out--; p->returned_total++; unl++; }
-      else { p->created_pages--; }
-      ret++; }
+    if(region->committed[i]){ pp_begin_retire(p, region, i); pp_release_pending(p, region, i, &unl); ret++; } /* STRIX-C2: via the shared begin/release transitions; alloc slot retired inside pp_release_pending */
     region->page_alloc[i]=0; }
-  a->live=0; a->generation++; a->region=NULL; a->pages=0; bump(p);
+  if(a->live){ a->live=0; a->generation++; a->region=NULL; a->pages=0; } bump(p); /* already retired by pp_release_pending if its last page was released above */
   pthread_mutex_unlock(&p->lock);
   if(unl && p->unlend) p->unlend(p->lender_ctx,unl);
   if(ret_out)*ret_out=ret;
@@ -315,11 +339,56 @@ ma_pp_result_t ma_pp_can_create_without_reclaim(ma_page_pool_t pool, uint64_t pa
   pthread_mutex_lock(&pool->lock); int c=clean_locked(pool,pages); pthread_mutex_unlock(&pool->lock);
   *out=(c!=0); return MA_PP_OK;
 }
+/* STRIX-C2: first-touch recording. Only logically live pages can be
+ * first-touched; idempotent per page until release. This is the sole
+ * input to the resident ESTIMATE (see header state model). */
+ma_pp_result_t ma_pp_region_note_touched(ma_pp_region_t region, uint64_t off, uint64_t len, uint64_t *new_out){
+  if(new_out)*new_out=0;
+  if(!valid_region(region)||len==0) return MA_PP_ERR_INVALID;
+  struct ma_page_pool *p=region->pool; uint64_t pb=p->page_bytes;
+  if(off>=region->reserved_bytes||len>region->reserved_bytes-off) return MA_PP_ERR_INVALID;
+  uint64_t first=off/pb, last=(off+len-1)/pb, nw=0;
+  pthread_mutex_lock(&p->lock);
+  for(uint64_t i=first;i<=last;i++) if(region->committed[i]&&!region->pending[i]&&!region->touched[i]){ region->touched[i]=1; region->touched_pages++; p->st_touched++; nw++; }
+  bump(p); pthread_mutex_unlock(&p->lock);
+  if(new_out)*new_out=nw;
+  return MA_PP_OK;
+}
+/* STRIX-C2: move fully-inside pages (decommit rounding) from
+ * logically live to pending retire. Still charged (study rule). */
+ma_pp_result_t ma_pp_region_retire_begin(ma_pp_region_t region, uint64_t off, uint64_t len, uint64_t *moved_out){
+  if(moved_out)*moved_out=0;
+  if(!valid_region(region)||len==0) return MA_PP_ERR_INVALID;
+  struct ma_page_pool *p=region->pool; uint64_t pb=p->page_bytes;
+  if(off>=region->reserved_bytes||len>region->reserved_bytes-off) return MA_PP_ERR_INVALID;
+  uint64_t first=(off+(pb-1))/pb, end=(off+len)/pb, moved=0;
+  pthread_mutex_lock(&p->lock);
+  for(uint64_t i=first;i<end;i++) moved+=(uint64_t)pp_begin_retire(p, region, i);
+  bump(p); pthread_mutex_unlock(&p->lock);
+  if(moved_out)*moved_out=moved;
+  return MA_PP_OK;
+}
+/* STRIX-C2: actually release ALL pending-retire pages of the region.
+ * Idempotent: with nothing pending it releases 0 and changes nothing,
+ * so a page leaves every counter exactly once. */
+ma_pp_result_t ma_pp_region_retire_complete(ma_pp_region_t region, uint64_t *rel_out){
+  if(rel_out)*rel_out=0;
+  if(!valid_region(region)) return MA_PP_ERR_INVALID;
+  struct ma_page_pool *p=region->pool; uint64_t unl=0, rel=0;
+  pthread_mutex_lock(&p->lock);
+  for(uint64_t i=0;i<region->page_count;i++) if(region->committed[i]&&region->pending[i]){ pp_release_pending(p, region, i, &unl); rel++; }
+  bump(p); pthread_mutex_unlock(&p->lock);
+  if(unl && p->unlend) p->unlend(p->lender_ctx,unl);
+  if(rel_out)*rel_out=rel;
+  return MA_PP_OK;
+}
 ma_pp_result_t ma_pp_region_stats(ma_pp_region_t region, ma_pp_region_stats_t *out){
   if(!region||region->magic!=RG_MAGIC||!out) return MA_PP_ERR_INVALID;
   struct ma_page_pool *p=region->pool; pthread_mutex_lock(&p->lock);
   if(region->destroyed){ pthread_mutex_unlock(&p->lock); return MA_PP_ERR_INVALID; }
   out->reserved_bytes=region->reserved_bytes; out->committed_pages=region->committed_pages; out->borrowed_pages=region->borrowed_pages; out->sequence=p->sequence;
+  out->state_virtual_reserved_pages=region->page_count; out->state_permission_enabled_pages=region->committed_pages+region->pending_pages; out->state_first_touched_pages=region->touched_pages; out->state_resident_estimate_pages=region->touched_pages; /* ESTIMATE: first-touched only; permission alone is not residency */
+  out->state_logically_live_pages=region->committed_pages; out->state_pending_retire_pages=region->pending_pages; out->state_actually_released_pages=region->released_pages;
   pthread_mutex_unlock(&p->lock); return MA_PP_OK;
 }
 ma_pp_result_t ma_pp_pool_stats(ma_page_pool_t pool, ma_pp_pool_stats_t *out){
@@ -333,5 +402,7 @@ ma_pp_result_t ma_pp_pool_stats(ma_page_pool_t pool, ma_pp_pool_stats_t *out){
   out->pages_borrowed_total=pool->borrowed_total; out->pages_returned_total=pool->returned_total;
   out->peak_promised_bytes=pool->peak_promised; out->peak_taken_bytes=pool->peak_taken;
   out->region_count=pool->region_count; out->flags=0; out->sequence=pool->sequence;
+  out->state_virtual_reserved_pages=pool->page_bytes?pool->promised/pool->page_bytes:0; out->state_permission_enabled_pages=pool->taken_pages; out->state_first_touched_pages=pool->st_touched; out->state_resident_estimate_pages=pool->st_touched; /* ESTIMATE, as above */
+  out->state_logically_live_pages=pool->taken_pages-pool->st_pending; out->state_pending_retire_pages=pool->st_pending; out->state_actually_released_pages=pool->st_released;
   pthread_mutex_unlock(&pool->lock); return MA_PP_OK;
 }
