@@ -8,10 +8,11 @@
  *       debited for it (foreground AND background paths);
  *  (ii) a partial batch returns the exact committed prefix;
  *  (iii) refund happens once: double decommit / double return_borrowed /
- *       double region_destroy never refund twice. The generation-keyed
- *       stale-release leg has NO surface in v1 (no allocation id or
- *       generation token exists in mimir_pagepool.h) -- it is probed
- *       and reported as a GAP, not silently passed (see S3b);
+ *       double region_destroy never refund twice. STRIX-C1 adds the
+ *       generation-keyed leg: a keyed release carries (allocation id,
+ *       generation); a stale token is refused with MA_PP_ERR_STATE and
+ *       no state change, so it cannot reclaim storage reused by a
+ *       later client (see S3b, flipped from GAP probe to real PASS);
  *  (iv) deterministic mapper failure at every chunk boundary (S1);
  *  (v)  close-vs-ensure and borrow/refund interleavings (S4);
  *  (vi) randomized sequences model-checked against an independent
@@ -154,20 +155,57 @@ static void s3_refund_once(void){
   CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
 }
 static void s3b_stale_reuse_probe(void){
-  /* GAP probe (not a CHECK): the v1 pagepool surface has no allocation
-   * id + generation token, so a stale range release after the page was
-   * re-ensured by a later client is indistinguishable from a fresh
-   * release. Record what actually happens. */
-  ma_page_pool_t pool=mkpool(64,64);
+  /* STRIX-C1: generation-safe refund witness (was the Slice B GAP).
+   * Client A keyed-ensures and keyed-releases; client B re-ensures the
+   * same page; A's STALE token must be refused (MA_PP_ERR_STATE, no
+   * pages returned, B's page untouched); B's current token releases
+   * exactly once; a second release of B's token is refused too. */
+  ma_page_pool_t pool=mkpool(64,64); CHECK(pool!=0);
   ma_pp_region_t r=0; void*base=0;
-  ma_pp_region_reserve(pool,PB,&r,&base);
-  uint64_t taken=0; ma_pp_region_ensure(r,0,PB,MA_PP_ENSURE_FOREGROUND,&taken);
-  uint64_t ret=0; ma_pp_region_decommit(r,0,PB,&ret);            /* client A release */
-  ma_pp_region_ensure(r,0,PB,MA_PP_ENSURE_FOREGROUND,&taken);    /* client B reuse */
-  ret=999; ma_pp_region_decommit(r,0,PB,&ret);                   /* stale A release */
-  if(ret==1){ gaps++; printf("GAP stale-release-after-reuse: stale decommit reclaimed reused page (ret=1) -- no generation token in v1 surface; Slice C leg\n"); }
-  else printf("stale-release-after-reuse: ret=%llu (protected)\n",(unsigned long long)ret);
-  ma_pp_region_destroy(r); ma_pp_pool_destroy(pool);
+  CHECK(ma_pp_region_reserve(pool,PB,&r,&base)==MA_PP_OK);
+  ma_pp_alloc_token_t tokA={0,0}, tokB={0,0}; uint64_t taken=0, ret=999;
+  CHECK(ma_pp_region_ensure_keyed(r,0,PB,MA_PP_ENSURE_FOREGROUND,&tokA,&taken)==MA_PP_OK && taken==1);
+  CHECK(tokA.allocation_id!=0 && tokA.generation!=0);
+  CHECK(ma_pp_region_decommit_keyed(r,tokA,&ret)==MA_PP_OK && ret==1);   /* client A release */
+  CHECK(ma_pp_region_ensure_keyed(r,0,PB,MA_PP_ENSURE_FOREGROUND,&tokB,&taken)==MA_PP_OK && taken==1); /* client B reuse */
+  CHECK(tokB.allocation_id!=tokA.allocation_id || tokB.generation!=tokA.generation);
+  ret=999;
+  CHECK(ma_pp_region_decommit_keyed(r,tokA,&ret)==MA_PP_ERR_STATE && ret==0); /* stale A refused */
+  ma_pp_region_stats_t rs; ma_pp_pool_stats_t ps;
+  CHECK(ma_pp_region_stats(r,&rs)==MA_PP_OK && rs.committed_pages==1);  /* B's page untouched */
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==1);
+  CHECK(ma_pp_region_decommit_keyed(r,tokB,&ret)==MA_PP_OK && ret==1);   /* B release works */
+  ret=999;
+  CHECK(ma_pp_region_decommit_keyed(r,tokB,&ret)==MA_PP_ERR_STATE && ret==0); /* refund once, keyed */
+  /* zero / unknown tokens are INVALID, never a silent success */
+  ma_pp_alloc_token_t zero={0,0}, bogus={9999,1};
+  CHECK(ma_pp_region_decommit_keyed(r,zero,&ret)==MA_PP_ERR_INVALID);
+  CHECK(ma_pp_region_decommit_keyed(r,bogus,&ret)==MA_PP_ERR_INVALID);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+}
+static void s3c_keyed_mixed_and_borrowed(void){
+  /* Mixed surface: range-keyed decommit of one page of a 2-page keyed
+   * allocation shrinks it; the keyed release then returns exactly the
+   * remaining page, once. Borrowed pages under a keyed allocation
+   * unlend exactly once, and a stale keyed release unlends nothing. */
+  ma_page_pool_t pool=mkpool(64,64); CHECK(pool!=0);
+  Lender L={4,0,0}; CHECK(ma_pp_pool_set_lender(pool,&L,lend,unlend)==MA_PP_OK);
+  uint64_t bor=0; CHECK(ma_pp_pool_borrow(pool,2,&bor)==MA_PP_OK && bor==2);
+  ma_pp_region_t r=0; void*base=0;
+  CHECK(ma_pp_region_reserve(pool,2ull*PB,&r,&base)==MA_PP_OK);
+  ma_pp_alloc_token_t tok={0,0}; uint64_t taken=0, ret=999;
+  CHECK(ma_pp_region_ensure_keyed(r,0,2ull*PB,MA_PP_ENSURE_FOREGROUND,&tok,&taken)==MA_PP_OK && taken==2);
+  ma_pp_region_stats_t rs; CHECK(ma_pp_region_stats(r,&rs)==MA_PP_OK && rs.borrowed_pages==2);
+  CHECK(ma_pp_region_decommit(r,0,PB,&ret)==MA_PP_OK && ret==1);        /* range release of page 0 */
+  CHECK(L.returned==1);
+  CHECK(ma_pp_region_decommit_keyed(r,tok,&ret)==MA_PP_OK && ret==1);   /* remaining page only */
+  CHECK(L.returned==2);
+  ret=999; CHECK(ma_pp_region_decommit_keyed(r,tok,&ret)==MA_PP_ERR_STATE && ret==0);
+  CHECK(L.returned==2);                                                  /* stale release unlend nothing */
+  ma_pp_pool_stats_t ps; CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==0 && ps.borrowed_pages_outstanding==0);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
 }
 static void s4_interleavings(void){
   ma_page_pool_t pool=mkpool(64,64); CHECK(pool!=0);
@@ -264,10 +302,11 @@ int main(void){
   s2_partial_and_lender();
   s3_refund_once();
   s3b_stale_reuse_probe();
+  s3c_keyed_mixed_and_borrowed();
   s4_interleavings();
   s5_model(0x5eed1ull,4000);
   s5_model(0x5eed2ull,4000);
   s5_model(0x5eed3ull,4000);
   printf("checks=%d failures=%d gaps=%d\n",checks,failures,gaps);
-  return failures?1:0;
+  return (failures||gaps)?1:0;
 }

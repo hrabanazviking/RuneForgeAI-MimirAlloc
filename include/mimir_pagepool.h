@@ -44,12 +44,37 @@ typedef struct { uint64_t cap_bytes; uint64_t promised_bytes; uint64_t taken_pag
                  uint32_t flags; uint64_t sequence; } ma_pp_pool_stats_t;
 typedef ma_pp_result_t (*ma_pp_lend_fn)(void *lender_ctx, uint64_t pages_wanted, uint64_t *pages_lent_out);
 typedef ma_pp_result_t (*ma_pp_unlend_fn)(void *lender_ctx, uint64_t pages);
+/* STRIX-C1: generation-safe (keyed) refund contract.
+ * A keyed ensure returns an allocation token {allocation_id, generation}
+ * identifying exactly the pages that call newly committed. allocation_id
+ * names a pool allocation slot (slot ids are recycled); generation is
+ * the slot's incarnation counter, bumped every time the slot is
+ * retired, so a token from a previous incarnation can never match a
+ * live allocation.
+ * ma_pp_region_decommit_keyed(region, token, out):
+ *   - token matches the live allocation: its remaining pages are
+ *     decommitted exactly once (borrowed pages unlend exactly once),
+ *     the slot is retired, MA_PP_OK, *out = pages returned;
+ *   - generation mismatch / already released: MA_PP_ERR_STATE,
+ *     *out = 0, NO state changes -- a stale release cannot reclaim
+ *     storage that has been reused by another client;
+ *   - zero token, unknown id, or another region's token:
+ *     MA_PP_ERR_INVALID, no state changes.
+ * A keyed ensure that newly commits no page returns token {0,0} (with
+ * the ensure result); on a partial commit (error result with
+ * pages_taken_out > 0) the token covers exactly the committed prefix.
+ * The range-keyed decommit stays for existing callers; decommitting a
+ * keyed page by range shrinks its allocation, and the keyed release
+ * afterwards returns only the pages that remain. */
+typedef struct { uint64_t allocation_id; uint64_t generation; } ma_pp_alloc_token_t;
 ma_pp_result_t ma_pp_pool_create(const ma_pp_pool_config_t *cfg, ma_page_pool_t *out);
 ma_pp_result_t ma_pp_pool_destroy(ma_page_pool_t pool);
 ma_pp_result_t ma_pp_region_reserve(ma_page_pool_t pool, uint64_t length_bytes, ma_pp_region_t *out, void **base_out);
 ma_pp_result_t ma_pp_region_destroy(ma_pp_region_t region);
 ma_pp_result_t ma_pp_region_ensure(ma_pp_region_t region, uint64_t offset, uint64_t length, ma_pp_ensure_mode_t mode, uint64_t *pages_taken_out);
 ma_pp_result_t ma_pp_region_decommit(ma_pp_region_t region, uint64_t offset, uint64_t length, uint64_t *pages_returned_out);
+ma_pp_result_t ma_pp_region_ensure_keyed(ma_pp_region_t region, uint64_t offset, uint64_t length, ma_pp_ensure_mode_t mode, ma_pp_alloc_token_t *token_out, uint64_t *pages_taken_out);
+ma_pp_result_t ma_pp_region_decommit_keyed(ma_pp_region_t region, ma_pp_alloc_token_t token, uint64_t *pages_returned_out);
 ma_pp_result_t ma_pp_pool_set_lender(ma_page_pool_t pool, void *ctx, ma_pp_lend_fn lend, ma_pp_unlend_fn unlend);
 ma_pp_result_t ma_pp_pool_borrow(ma_page_pool_t pool, uint64_t pages, uint64_t *pages_borrowed_out);
 ma_pp_result_t ma_pp_pool_return_borrowed(ma_page_pool_t pool, uint64_t pages);

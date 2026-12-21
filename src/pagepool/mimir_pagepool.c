@@ -18,9 +18,10 @@
 struct ma_pp_region {
   uint64_t magic; struct ma_page_pool *pool; void *base; uint64_t reserved_bytes;
   uint64_t page_count; uint8_t *committed; uint8_t *is_borrowed;
-  uint64_t committed_pages; uint64_t borrowed_pages; int destroyed;
+  uint64_t committed_pages; uint64_t borrowed_pages; int destroyed; uint64_t *page_alloc; /* per-page keyed allocation id (slot+1), 0 = none (STRIX-C1) */
   struct ma_pp_region *next;
 };
+struct ma_pp_alloc { uint64_t generation; int live; struct ma_pp_region *region; uint64_t pages; }; /* STRIX-C1 allocation slot; generation bumps on retire */
 struct ma_page_pool {
   uint64_t magic; pthread_mutex_t lock; uint64_t cap, floor, page_bytes, page_budget;
   uint64_t promised, taken_pages, free_own, created_pages;
@@ -28,7 +29,7 @@ struct ma_page_pool {
   void *lender_ctx; ma_pp_lend_fn lend; ma_pp_unlend_fn unlend;
   uint64_t ensure_failures, over_cap_failures, background_stops;
   uint64_t borrowed_total, returned_total, peak_promised, peak_taken;
-  uint32_t region_count; uint64_t sequence; struct ma_pp_region *regions;
+  uint32_t region_count; uint64_t sequence; struct ma_pp_region *regions; struct ma_pp_alloc *allocs; uint64_t alloc_count, alloc_cap;
 };
 static void bump(struct ma_page_pool *p){ p->sequence++; if(p->promised>p->peak_promised)p->peak_promised=p->promised; uint64_t tb=p->taken_pages*p->page_bytes; if(tb>p->peak_taken)p->peak_taken=tb; }
 static void log_fail(struct ma_page_pool *p, const char *kind, uint64_t req){
@@ -44,6 +45,23 @@ static int clean_locked(struct ma_page_pool *p, uint64_t pages){
   uint64_t hf = host_free_now(); uint64_t cost = need_new * p->page_bytes;
   if (hf < cost) return 0;
   return (hf - cost) >= p->floor;
+}
+/* STRIX-C1 helpers; pool lock held. pp_alloc_new returns slot id
+ * (index+1, never 0) or 0 on table OOM. A fresh slot starts at
+ * generation 1; a recycled slot keeps the generation bumped when it
+ * was retired, so stale tokens never match a new incarnation. */
+static uint64_t pp_alloc_new(struct ma_page_pool *p, struct ma_pp_region *r){
+  for(uint64_t i=0;i<p->alloc_count;i++) if(!p->allocs[i].live){ p->allocs[i].live=1; p->allocs[i].region=r; p->allocs[i].pages=0; return i+1; }
+  if(p->alloc_count==p->alloc_cap){ uint64_t nc=p->alloc_cap?p->alloc_cap*2:16; struct ma_pp_alloc *na=realloc(p->allocs,(size_t)nc*sizeof *na); if(!na) return 0; p->allocs=na; p->alloc_cap=nc; }
+  uint64_t id=p->alloc_count+1; p->allocs[p->alloc_count].generation=1; p->allocs[p->alloc_count].live=1; p->allocs[p->alloc_count].region=r; p->allocs[p->alloc_count].pages=0; p->alloc_count++; return id;
+}
+/* One page of allocation id leaves (range decommit / region destroy):
+ * shrink the allocation; retiring its last page retires the slot and
+ * bumps its generation, killing every outstanding token for it. */
+static void pp_alloc_page_retire(struct ma_page_pool *p, uint64_t id){
+  if(id==0||id>p->alloc_count) return;
+  struct ma_pp_alloc *a=&p->allocs[id-1];
+  if(a->live && a->pages>0 && --a->pages==0){ a->live=0; a->generation++; a->region=NULL; }
 }
 ma_pp_result_t ma_pp_pool_create(const ma_pp_pool_config_t *cfg, ma_page_pool_t *out){
   if(!cfg||!out) return MA_PP_ERR_INVALID;
@@ -65,7 +83,8 @@ ma_pp_result_t ma_pp_pool_destroy(ma_page_pool_t pool){
   pthread_mutex_lock(&pool->lock);
   if(pool->region_count>0 || pool->borrowed_out>0){ pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_STATE; }
   struct ma_pp_region *r=pool->regions; /* only tombstones remain */
-  while(r){ struct ma_pp_region *n=r->next; free(r->committed); free(r->is_borrowed); free(r); r=n; }
+  while(r){ struct ma_pp_region *n=r->next; free(r->committed); free(r->is_borrowed); free(r->page_alloc); free(r); r=n; }
+  free(pool->allocs);
   pool->magic=0; pthread_mutex_unlock(&pool->lock); pthread_mutex_destroy(&pool->lock); free(pool); return MA_PP_OK;
 }
 ma_pp_result_t ma_pp_region_reserve(ma_page_pool_t pool, uint64_t length, ma_pp_region_t *out, void **base_out){
@@ -81,8 +100,8 @@ ma_pp_result_t ma_pp_region_reserve(ma_page_pool_t pool, uint64_t length, ma_pp_
   if(mimir_platform_map_reserve((size_t)rounded,(size_t)pb,&base,&mlen)!=0){ pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_NO_PAGE; }
   struct ma_pp_region *r=calloc(1,sizeof *r); if(!r){ mimir_platform_map_release(base,mlen); pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_NO_PAGE; }
   r->magic=RG_MAGIC; r->pool=pool; r->base=base; r->reserved_bytes=rounded; r->page_count=rounded/pb;
-  r->committed=calloc((size_t)r->page_count,1); r->is_borrowed=calloc((size_t)r->page_count,1);
-  if(!r->committed||!r->is_borrowed){ mimir_platform_map_release(base,mlen); free(r->committed); free(r->is_borrowed); free(r); pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_NO_PAGE; }
+  r->committed=calloc((size_t)r->page_count,1); r->is_borrowed=calloc((size_t)r->page_count,1); r->page_alloc=calloc((size_t)r->page_count,sizeof(uint64_t));
+  if(!r->committed||!r->is_borrowed||!r->page_alloc){ mimir_platform_map_release(base,mlen); free(r->committed); free(r->is_borrowed); free(r->page_alloc); free(r); pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_NO_PAGE; }
   r->next=pool->regions; pool->regions=r; pool->promised+=rounded; pool->region_count++; bump(pool);
   pthread_mutex_unlock(&pool->lock);
   *out=r; if(base_out) *base_out=base; return MA_PP_OK;
@@ -95,6 +114,7 @@ ma_pp_result_t ma_pp_region_destroy(ma_pp_region_t region){
   for(uint64_t i=0;i<region->page_count;i++) if(region->committed[i]){
     mimir_platform_map_decommit((char*)region->base+i*p->page_bytes,(size_t)p->page_bytes);
     if(region->is_borrowed[i]) unl++;
+    pp_alloc_page_retire(p, region->page_alloc[i]); region->page_alloc[i]=0;
     /* own pages freed with the reservation below, so free_own credit is transient */
   }
   p->created_pages -= region->committed_pages - region->borrowed_pages;
@@ -197,11 +217,63 @@ ma_pp_result_t ma_pp_region_decommit(ma_pp_region_t region, uint64_t off, uint64
   pthread_mutex_lock(&p->lock);
   for(uint64_t i=first;i<end;i++){ if(!region->committed[i]) continue;
     mimir_platform_map_decommit((char*)region->base+i*pb,(size_t)pb);
-    region->committed[i]=0; region->committed_pages--; p->taken_pages--;
+    region->committed[i]=0; region->committed_pages--; p->taken_pages--; pp_alloc_page_retire(p, region->page_alloc[i]); region->page_alloc[i]=0;
     if(region->is_borrowed[i]){ region->is_borrowed[i]=0; region->borrowed_pages--; p->borrowed_out--; p->returned_total++; unl++; }
     else { p->created_pages--; /* physical backing discarded; budget capacity freed; VA reservation survives */ }
     ret++; }
   bump(p); pthread_mutex_unlock(&p->lock);
+  if(unl && p->unlend) p->unlend(p->lender_ctx,unl);
+  if(ret_out)*ret_out=ret;
+  return MA_PP_OK;
+}
+/* STRIX-C1: keyed ensure. Runs the proven range-keyed ensure, then
+ * tags exactly the pages this call newly committed with a fresh
+ * allocation slot and returns its token. Partial commits (error
+ * result, taken > 0) are covered for exactly the committed prefix;
+ * a call that newly commits nothing returns token {0,0}. */
+ma_pp_result_t ma_pp_region_ensure_keyed(ma_pp_region_t region, uint64_t off, uint64_t len, ma_pp_ensure_mode_t mode, ma_pp_alloc_token_t *token_out, uint64_t *taken_out){
+  if(token_out){ token_out->allocation_id=0; token_out->generation=0; }
+  if(taken_out) *taken_out=0;
+  if(!valid_region(region)||len==0||!token_out) return MA_PP_ERR_INVALID;
+  struct ma_page_pool *p=region->pool; uint64_t pb=p->page_bytes;
+  if(off>=region->reserved_bytes||len>region->reserved_bytes-off) return MA_PP_ERR_INVALID;
+  uint64_t first=off/pb, last=(off+len-1)/pb;
+  uint8_t *was=calloc((size_t)(last-first+1),1); if(!was) return MA_PP_ERR_NO_PAGE;
+  pthread_mutex_lock(&p->lock); for(uint64_t i=first;i<=last;i++) was[i-first]=region->committed[i]; pthread_mutex_unlock(&p->lock);
+  uint64_t taken=0; ma_pp_result_t rc=ma_pp_region_ensure(region,off,len,mode,&taken);
+  if(taken_out) *taken_out=taken;
+  pthread_mutex_lock(&p->lock);
+  uint64_t nnew=0; for(uint64_t i=first;i<=last;i++) if(!was[i-first]&&region->committed[i]) nnew++;
+  if(nnew==0){ pthread_mutex_unlock(&p->lock); free(was); return rc; }
+  uint64_t id=pp_alloc_new(p,region);
+  if(id==0){ pthread_mutex_unlock(&p->lock); free(was); return rc; } /* table OOM: pages stay range-keyed, token stays {0,0} */
+  for(uint64_t i=first;i<=last;i++) if(!was[i-first]&&region->committed[i]){ region->page_alloc[i]=id; p->allocs[id-1].pages++; }
+  token_out->allocation_id=id; token_out->generation=p->allocs[id-1].generation;
+  pthread_mutex_unlock(&p->lock); free(was); return rc;
+}
+/* STRIX-C1: keyed decommit (generation-safe refund). A stale token
+ * (generation mismatch, or allocation already released) is refused
+ * with MA_PP_ERR_STATE and changes nothing; a current token releases
+ * its remaining pages exactly once and retires the slot, bumping its
+ * generation so the same token can never release again. */
+ma_pp_result_t ma_pp_region_decommit_keyed(ma_pp_region_t region, ma_pp_alloc_token_t token, uint64_t *ret_out){
+  if(ret_out)*ret_out=0;
+  if(!valid_region(region)) return MA_PP_ERR_INVALID;
+  if(token.allocation_id==0||token.generation==0) return MA_PP_ERR_INVALID;
+  struct ma_page_pool *p=region->pool; uint64_t pb=p->page_bytes; uint64_t unl=0, ret=0;
+  pthread_mutex_lock(&p->lock);
+  if(token.allocation_id>p->alloc_count){ pthread_mutex_unlock(&p->lock); return MA_PP_ERR_INVALID; }
+  struct ma_pp_alloc *a=&p->allocs[token.allocation_id-1];
+  if(a->region && a->region!=region){ pthread_mutex_unlock(&p->lock); return MA_PP_ERR_INVALID; }
+  if(!a->live || a->generation!=token.generation){ pthread_mutex_unlock(&p->lock); return MA_PP_ERR_STATE; } /* stale: no state change */
+  for(uint64_t i=0;i<region->page_count;i++){ if(region->page_alloc[i]!=token.allocation_id) continue;
+    if(region->committed[i]){ mimir_platform_map_decommit((char*)region->base+i*pb,(size_t)pb); region->committed[i]=0; region->committed_pages--; p->taken_pages--;
+      if(region->is_borrowed[i]){ region->is_borrowed[i]=0; region->borrowed_pages--; p->borrowed_out--; p->returned_total++; unl++; }
+      else { p->created_pages--; }
+      ret++; }
+    region->page_alloc[i]=0; }
+  a->live=0; a->generation++; a->region=NULL; a->pages=0; bump(p);
+  pthread_mutex_unlock(&p->lock);
   if(unl && p->unlend) p->unlend(p->lender_ctx,unl);
   if(ret_out)*ret_out=ret;
   return MA_PP_OK;
