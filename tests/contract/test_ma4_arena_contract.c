@@ -26,7 +26,8 @@
  *    replacing MA-ARENA-004 (charge = requested bytes) with
  *    PROJECTED MAPPED COST: a fresh large mapping charges
  *    its page-rounded length + reserve (600000 B -> 622592 B
- *    on this host), a fresh small span charges 16384 B,
+ *    at 16 KiB pages, 606208 B at 4 KiB), a fresh small span
+ *    charges exactly one page (16384 B / 4096 B likewise),
  *    reuse of retained backing charges 0, and free does NOT
  *    reduce charged (retained spans/mappings still count)
  *    while live_blocks drops exactly. try_charge claims
@@ -53,6 +54,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -72,6 +74,25 @@ static void check(int ok, const char *label)
 }
 
 #define SENTINEL_A ((mimir_arena_t *)(uintptr_t)0x5EEDB10Cu)
+
+/* ALLFIX-C9 page parameterisation (the D2 pattern, cf.
+ * tests/core/test_z048_pool.c): the mapped-cost figures
+ * this suite asserts are functions of the host page size -
+ * a fresh large mapping charges round_up(page + size, page)
+ * and a fresh small span charges exactly one page
+ * (mimir_core_projected_mapped_cost). The old literals were
+ * the 16 KiB-page values (600000 B -> 622592 B; span
+ * 16384 B), which diverge on a 4 KiB-page host (606208 B;
+ * span 4096 B - where a 4096 B cap then ADMITS a small
+ * alloc exactly instead of refusing it, P8). The sizes
+ * below are derived from the runtime page size, so every
+ * leg asserts the same contract fact at full strength on
+ * ANY page size; no assertion is weakened. */
+static uint64_t g_page;     /* runtime host page size */
+static uint64_t g_big_cost; /* projected mapped cost of a
+                             * fresh 600000 B mapping:
+                             * round_up(g_page + 600000,
+                             * g_page) */
 
 /* R0: public-API regression + failure vocabulary. 8 checks. */
 static void r0_regression(void)
@@ -130,14 +151,15 @@ static void p1_create_query(void)
 /* P2: cap enforcement under mapped cost (AR-04, AR-05,
  * AR-16). 15 checks. Exact-at-cap is asserted at the
  * mapped-cost level: a fresh 600000 B mapping costs
- * exactly 622592 B on this host, so cap == 622592 admits
- * it exactly (equality admits) and any further cost fails. */
+ * exactly g_big_cost on this host, so cap == g_big_cost
+ * admits it exactly (equality admits) and any further
+ * cost fails. */
 static void p2_cap_enforcement(void)
 {
     mimir_arena_t *a = NULL;
     mimir_arena_stats_t st;
     void *p1 = NULL, *p2 = NULL;
-    if (mimir_arena_create(622592, &a) != MIMIR_ARENA_OK) {
+    if (mimir_arena_create(g_big_cost, &a) != MIMIR_ARENA_OK) {
         check(0, "P2 setup create");
         return;
     }
@@ -145,15 +167,15 @@ static void p2_cap_enforcement(void)
     check(p1 != NULL, "P2 large alloc ok");
     check(p1 != NULL && ((uintptr_t)p1 & (uintptr_t)15) == 0,
           "P2 block non-null and 16-aligned");
-    check(mimir_arena_stats(a, &st) == MIMIR_ARENA_OK && st.charged_bytes == 622592,
-          "P2 charged == exact projected mapped cost 622592 (FREEZE-E1-7.1)");
+    check(mimir_arena_stats(a, &st) == MIMIR_ARENA_OK && st.charged_bytes == g_big_cost,
+          "P2 charged == exact projected mapped cost (FREEZE-E1-7.1)");
     check(st.live_blocks == 1, "P2 live_blocks == 1");
     check(st.charged_bytes == st.cap_bytes,
           "P2 charge landing exactly at cap succeeds (AR-04, mapped-cost form)");
     p2 = mimir_arena_alloc(a, 1024);
     check(p2 == NULL && mimir_arena_last_error() == MIMIR_ARENA_OVER_CAP,
           "P2 any further cost fails OVER_CAP (AR-05)");
-    check(mimir_arena_stats(a, &st) == MIMIR_ARENA_OK && st.charged_bytes == 622592,
+    check(mimir_arena_stats(a, &st) == MIMIR_ARENA_OK && st.charged_bytes == g_big_cost,
           "P2 OVER_CAP makes no partial charge");
     check(st.cap_failures == 1, "P2 cap_failures incremented exactly once (A5)");
     check(mimir_arena_alloc(a, 600000) == NULL &&
@@ -163,12 +185,12 @@ static void p2_cap_enforcement(void)
     check(mimir_arena_free(a, p1) == MIMIR_ARENA_OK, "P2 free ok");
     check(mimir_arena_stats(a, &st) == MIMIR_ARENA_OK && st.live_blocks == 0,
           "P2 live_blocks drops exactly on free");
-    check(st.charged_bytes == 622592,
+    check(st.charged_bytes == g_big_cost,
           "P2 landed basis: retained mapping still counts after free (no charge drop)");
     p2 = mimir_arena_alloc(a, 600000);
-    check(p2 != NULL && mimir_arena_stats(a, &st) == MIMIR_ARENA_OK && st.charged_bytes == 622592,
+    check(p2 != NULL && mimir_arena_stats(a, &st) == MIMIR_ARENA_OK && st.charged_bytes == g_big_cost,
           "P2 reuse of retained backing charges 0 and succeeds");
-    check(st.high_water_bytes == 622592, "P2 high-water retains the peak (A7)");
+    check(st.high_water_bytes == g_big_cost, "P2 high-water retains the peak (A7)");
     check(mimir_arena_free(a, p2) == MIMIR_ARENA_OK, "P2 cleanup free ok");
     (void)mimir_arena_destroy(a);
 }
@@ -280,7 +302,7 @@ static void p5_cap_lowering(void)
     mimir_arena_t *a = NULL;
     mimir_arena_stats_t st;
     void *p = NULL, *r = NULL;
-    if (mimir_arena_create(622592, &a) != MIMIR_ARENA_OK) {
+    if (mimir_arena_create(g_big_cost, &a) != MIMIR_ARENA_OK) {
         check(0, "P5 setup create");
         return;
     }
@@ -302,11 +324,11 @@ static void p5_cap_lowering(void)
           mimir_arena_last_error() == MIMIR_ARENA_OVER_CAP,
           "P5 lowering blocks new span claims too");
     check(mimir_arena_free(a, p) == MIMIR_ARENA_OK, "P5 free the big block ok");
-    check(mimir_arena_set_cap(a, 622592) == MIMIR_ARENA_OK,
+    check(mimir_arena_set_cap(a, g_big_cost) == MIMIR_ARENA_OK,
           "P5 raising the cap ok (A4 live re-issue)");
     r = mimir_arena_alloc(a, 600000);
     check(r != NULL, "P5 raise takes effect for the next charge (AR-13)");
-    check(mimir_arena_stats(a, &st) == MIMIR_ARENA_OK && st.charged_bytes == 622592 && st.live_blocks == 1,
+    check(mimir_arena_stats(a, &st) == MIMIR_ARENA_OK && st.charged_bytes == g_big_cost && st.live_blocks == 1,
           "P5 resumed charge is the retained mapping, counted once");
     check(mimir_arena_free(a, r) == MIMIR_ARENA_OK, "P5 cleanup free ok");
     (void)mimir_arena_destroy(a);
@@ -391,7 +413,7 @@ static void p8_distinguishable(void)
 {
     mimir_arena_t *a = NULL;
     int stack_var = 0;
-    if (mimir_arena_create(4096, &a) != MIMIR_ARENA_OK) {
+    if (mimir_arena_create(g_page / 2, &a) != MIMIR_ARENA_OK) {
         check(0, "P8 setup create");
         return;
     }
@@ -400,7 +422,7 @@ static void p8_distinguishable(void)
           "P8 invalid argument reports INVALID, not OVER_CAP");
     check(mimir_arena_alloc(a, 1024) == NULL &&
           mimir_arena_last_error() == MIMIR_ARENA_OVER_CAP,
-          "P8 cost over a small cap reports OVER_CAP, not INVALID (span cost 16384 > cap 4096)");
+          "P8 cost over a small cap reports OVER_CAP, not INVALID (span cost one page > cap page/2)");
     check(mimir_arena_free(a, &stack_var) == MIMIR_ARENA_INVALID,
           "P8 foreign free reports INVALID, not OVER_CAP");
     (void)mimir_arena_destroy(a);
@@ -410,6 +432,19 @@ int main(void)
 {
     printf("MA4-W12 budget arena contract suite (reconciled to landed W9 API)\n");
     printf("surface: present (landed include/mimir_arena.h)\n");
+    {
+        long ps = sysconf(_SC_PAGESIZE);
+        if (ps <= 0) {
+            printf("FATAL: sysconf(_SC_PAGESIZE) failed\n");
+            return 2;
+        }
+        g_page = (uint64_t)ps;
+        g_big_cost = ((g_page + 600000 + g_page - 1) / g_page) * g_page;
+        printf("page size: %llu bytes; projected mapped cost of a fresh "
+               "600000 B mapping: %llu bytes\n",
+               (unsigned long long)g_page,
+               (unsigned long long)g_big_cost);
+    }
     r0_regression();
     p1_create_query();
     p2_cap_enforcement();
