@@ -150,11 +150,11 @@ ma_pp_result_t ma_pp_region_ensure(ma_pp_region_t region, uint64_t off, uint64_t
       /* step (1)+(3): own free, then force-create within budget */
       uint64_t took=0;
       for(uint64_t i=first;i<=last;i++){ if(region->committed[i]) continue;
-        int use_borrowed=0;
-        if(p->borrowed_held>0){p->borrowed_held--;use_borrowed=1;}
-        else if(p->free_own>0){p->free_own--;}
+        int use_borrowed=0; int src=2; /* 0=borrowed, 1=free_own, 2=created */
+        if(p->borrowed_held>0){p->borrowed_held--;use_borrowed=1;src=0;}
+        else if(p->free_own>0){p->free_own--;src=1;}
         else {p->created_pages++;}
-        mimir_platform_map_commit((char*)region->base+i*pb,(size_t)pb);
+        if(mimir_platform_map_commit((char*)region->base+i*pb,(size_t)pb)!=0){ if(src==0){p->borrowed_held++;} else if(src==1){p->free_own++;} else if(p->created_pages>0){p->created_pages--;} pthread_mutex_unlock(&p->lock); if(taken_out)*taken_out=took; return MA_PP_ERR_NO_PAGE; }
         region->committed[i]=1; region->is_borrowed[i]=(uint8_t)use_borrowed; region->committed_pages++; if(use_borrowed)region->borrowed_pages++;
         p->taken_pages++; took++; }
       bump(p); pthread_mutex_unlock(&p->lock); if(taken_out)*taken_out=took; return MA_PP_OK;

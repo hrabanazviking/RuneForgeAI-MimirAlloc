@@ -2824,6 +2824,15 @@ test-pagepool: | $(BUILD)
 	$(CC) $(CFLAGS) tests/core/test_ma4_pagepool.c $(BUILD)/pp_pool.o $(BUILD)/pp_platform.o -o $(BUILD)/test_ma4_pagepool
 	./$(BUILD)/test_ma4_pagepool
 
+# ALLFIX-A1: foreground-commit fault-injection proof (munmap hole).
+test-pagepool-fault: | $(BUILD)
+	$(CC) $(CFLAGS) -c src/platform/mimir_platform.c -o $(BUILD)/pp_platform.o
+	$(CC) $(CFLAGS) -c src/pagepool/mimir_pagepool.c -o $(BUILD)/pp_pool.o
+	$(CC) $(CFLAGS) tests/core/test_ma4_pagepool_fault.c $(BUILD)/pp_pool.o $(BUILD)/pp_platform.o -o $(BUILD)/test_ma4_pagepool_fault
+	./$(BUILD)/test_ma4_pagepool_fault
+
+.PHONY: test-pagepool-fault
+
 # MA4-W12 contract suites (tests/contract/test_ma4_*_contract.c),
 # reconciled to the landed W9/W10/W11 APIs by MA10-R6/W12-RECON.
 # Standalone via the runner (which self-locks through
