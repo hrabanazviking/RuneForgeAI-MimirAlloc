@@ -131,6 +131,14 @@ static uint64_t exp_large_published_bytes;
 static struct mimir_stats snap_now(const char *label)
 {
     struct mimir_stats s;
+    /* Z-048 contract (DECISION_LEDGER D-014): a freed large mapping
+     * retires into the mapping pool and stays inside bytes_mapped
+     * until released. mimir_core_mapped_bytes() is the core's
+     * documented settle-then-judge observation point (STAGE-A2:
+     * pooled mappings yield there); settle BEFORE the snapshot so
+     * the script's release-at-free model and the core agree at the
+     * quiescent point, with every assertion below unchanged. */
+    (void)mimir_core_mapped_bytes();
     int rc = mimir_core_stats_snapshot(&s);
     checks++;
     if (rc != 0) {
