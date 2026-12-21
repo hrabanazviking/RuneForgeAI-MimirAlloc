@@ -37,6 +37,24 @@
  *   would be a leaked block).
  * - Publication is a release store of the slot's sequence
  *   stamp (index + 1) after the pointer store.
+ * - Initialization is a publication too (FIX-Z043-MRQ):
+ *   mrq_init release-stores the queue's `ready` flag LAST,
+ *   after every field and slot stamp is initialized, and
+ *   mrq_push acquire-loads `ready` before anything else.
+ *   A push that arrives before that publication observes
+ *   `ready` == 0 and reports FULL - the caller keeps its
+ *   block - instead of claiming against not-yet-initialized
+ *   storage. Zeroed storage is bit-identical to an empty
+ *   queue at slot 0 (head == 0, slots[0].seq == 0 == head),
+ *   so without this gate a push racing the first mrq_init
+ *   could claim, publish, report OK - and have the entry
+ *   erased by the pending init, leaking the block while
+ *   every queue counter stayed self-consistent (the Z-043
+ *   S4 intermittent: its setup loop creates owner t before
+ *   queues[t+1] is initialized, and owner t pushes into
+ *   queues[t+1]; see Z043_MRQ_RACE_NOTES.md beside this
+ *   header). The not-ready path touches no counter: init
+ *   may still be writing them.
  * - The owner alone advances the tail: it reads a slot only
  *   when the stamp shows published (acquire), copies the
  *   pointer out, and re-stamps the slot free for the next
@@ -65,10 +83,14 @@
  * transfer per block, which is the queue's payload cost,
  * not metadata contention.
  *
- * MEMORY ORDERING. Push: pointer store, then release stamp
- * store; the claim CAS is acq_rel. Drain: acquire stamp
- * load before the pointer load; free-stamp store is release
- * after the pointer copy. No lock is taken anywhere.
+ * MEMORY ORDERING. Init: all fields and stamps first, then
+ * a release store of `ready`. Push: acquire load of `ready`
+ * first (a push that observes ready == 1 is ordered after
+ * the whole initialization); then pointer store, then
+ * release stamp store; the claim CAS is acq_rel. Drain:
+ * acquire stamp load before the pointer load; free-stamp
+ * store is release after the pointer copy. No lock is taken
+ * anywhere.
  *
  * MUTANT (red-path proof): compiled with MRQ_MUTANT_LOSSY,
  * mrq_push silently drops every 64th successful push (it
@@ -113,7 +135,8 @@ struct mrq {
     _Atomic uint64_t overflow;                  /* FULL pushes */
     _Atomic uint64_t closed_rejects;            /* CLOSED pushes */
     _Atomic int closed;
-    char producer_pad[64 - 4 * 8 - 4];
+    _Atomic int ready;                          /* init published */
+    char producer_pad[64 - 4 * 8 - 2 * 4];
     /* Owner line (written by the owner thread only, except
      * drained/pending reads at quiescent points). */
     _Alignas(64) uint64_t tail;                 /* next drain */
@@ -133,12 +156,17 @@ static inline void mrq_init(mrq_t *q)
     atomic_init(&q->overflow, 0);
     atomic_init(&q->closed_rejects, 0);
     atomic_init(&q->closed, 0);
+    atomic_init(&q->ready, 0);
     for (size_t i = 0; i < MRQ_CAPACITY; i++) {
         atomic_init(&q->slots[i].seq, (uint64_t)i);
         q->slots[i].ptr = NULL;
     }
     q->tail = 0;
     q->drained = 0;
+    /* Publish the initialization LAST: a producer that
+     * acquire-loads ready == 1 is ordered after every write
+     * above (FIX-Z043-MRQ). */
+    atomic_store_explicit(&q->ready, 1, memory_order_release);
 }
 
 static inline void mrq_close(mrq_t *q)
@@ -152,6 +180,15 @@ static inline void mrq_close(mrq_t *q)
  * the central core, counted as a bypass). */
 static inline int mrq_push(mrq_t *q, void *ptr)
 {
+    if (!atomic_load_explicit(&q->ready, memory_order_acquire)) {
+        /* mrq_init has not published this queue yet (its
+         * storage may still be zeroed or mid-init): do not
+         * claim against uninitialized stamps. Report FULL -
+         * the caller keeps its block - and touch no counter,
+         * because init may still be writing them
+         * (FIX-Z043-MRQ). */
+        return MRQ_PUSH_FULL;
+    }
     if (atomic_load_explicit(&q->closed, memory_order_acquire)) {
         atomic_fetch_add_explicit(&q->closed_rejects, 1,
                                   memory_order_relaxed);
