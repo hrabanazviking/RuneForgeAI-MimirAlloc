@@ -897,6 +897,16 @@ int mimir_core_arena_configure(uint32_t arena_id,
 int mimir_core_arena_destroy(uint32_t arena_id);
 int mimir_core_arena_snapshot(uint32_t arena_id,
                               struct mimir_arena_stats *out);
+/* ALLFIX-L6 (MA5-W13 try variants, unblocked by
+ * mimir_platform_global_trylock): the blocking bodies
+ * above with the lock call swapped for one non-blocking
+ * attempt. Return 0 on success; -2 LOCK_UNAVAILABLE when
+ * the global lock is held by another thread, with *out
+ * untouched; -1 with *out untouched on NULL out, an
+ * out-of-range or not-in-use arena id, or a lock ERROR
+ * (distinguishable from BUSY by the -2). */
+int mimir_core_arena_snapshot_try(uint32_t arena_id,
+                                  struct mimir_arena_stats *out);
 void *mimir_core_arena_alloc(uint32_t arena_id, size_t size);
 /* E2-AMEND (MA10-R6, FREEZE-E1-7): helpers for the W9 budget
  * arena layer (src/core/mimir_arena.c). Internal only,
@@ -1004,6 +1014,11 @@ int mimir_core_arena_get_thresholds(
     uint32_t *count_out);
 int mimir_core_arena_pressure_poll(uint32_t arena_id,
                                    struct mimir_arena_pressure *out);
+/* ALLFIX-L6: the poll's try variant; same return contract
+ * as mimir_core_arena_snapshot_try (-2 LOCK_UNAVAILABLE
+ * on contention, *out untouched; -1 on error/contract). */
+int mimir_core_arena_pressure_poll_try(uint32_t arena_id,
+                                       struct mimir_arena_pressure *out);
 /* MA5-W14 (MEMORY SWARM crew MA5, slice D): bounded
  * per-arena shed -- the governor-facing generalisation of
  * the shipped trim_some_locked walk (W10 shed design;
@@ -1044,9 +1059,13 @@ int mimir_core_arena_pressure_poll(uint32_t arena_id,
  *   (mimir_pool_head) with owner tags, not per-arena pool
  *   lists, so a per-arena pool shed cannot be charged
  *   honestly yet (W10 S5.3). MIMIR_SHED_F_TRY_LOCK is
- *   UNSUPPORTED (-1): no L6 try-lock primitive exists
- *   (the W5/W8/W13 flag); the blocking form is the only
- *   honest one. The default shed is spans-only; pooled
+ *   SUPPORTED since ALLFIX-L6 landed the L6 try-lock
+ *   primitive (mimir_platform_global_trylock): the shed
+ *   makes ONE non-blocking attempt, and on contention it
+ *   reports through the lock-failure channel above
+ *   (return 0, spans/bytes 0, bytes_still_cached
+ *   (size_t)-1, stop LOCK_UNAVAILABLE, tally +1) instead
+ *   of waiting. The default shed is spans-only; pooled
  *   mappings are never touched, exactly as
  *   mimir_core_trim_retained_some behaves.
  * - bytes_still_cached counts retained EMPTY SPAN bytes

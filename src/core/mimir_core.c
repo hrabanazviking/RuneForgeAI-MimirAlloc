@@ -7379,19 +7379,16 @@ static void uarena_snapshot_fill_locked(uint32_t arena_id,
     tmp->empty_spans = rec->empty_spans_cnt;
 }
 
-int mimir_core_arena_snapshot(uint32_t arena_id,
-                              struct mimir_arena_stats *out)
+/* ALLFIX-L6: the snapshot body with the global lock held
+ * and the arguments already validated, shared verbatim by
+ * the blocking entry and the try entry below (the W13
+ * notes: "the fills are already lock-agnostic"). */
+static int arena_snapshot_locked(uint32_t arena_id,
+                                 struct mimir_arena_stats *out)
 {
     struct mimir_arena_stats tmp;
 
-    if (out == NULL || arena_id >= MIMIR_UARENA_MAX) {
-        return -1;
-    }
-    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
-        return -1;
-    }
     if (!mimir_u_arenas[arena_id].in_use) {
-        (void)core_global_unlock();
         return -1; /* *out untouched */
     }
     tls_flush_locked(); /* Z-029: settle this thread's TLS
@@ -7401,8 +7398,56 @@ int mimir_core_arena_snapshot(uint32_t arena_id,
     mimir_u_arenas[arena_id].live_bytes = tmp.live_bytes;
     mimir_u_arenas[arena_id].cached_bytes = tmp.cached_bytes;
     *out = tmp;
-    (void)core_global_unlock();
     return 0;
+}
+
+int mimir_core_arena_snapshot(uint32_t arena_id,
+                              struct mimir_arena_stats *out)
+{
+    int rc;
+
+    if (out == NULL || arena_id >= MIMIR_UARENA_MAX) {
+        return -1;
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return -1;
+    }
+    rc = arena_snapshot_locked(arena_id, out);
+    (void)core_global_unlock();
+    return rc;
+}
+
+/* ALLFIX-L6 (MA5-W13): the snapshot try variant. One
+ * non-blocking attempt: -2 LOCK_UNAVAILABLE on contention
+ * with *out untouched; -1 on a lock ERROR or a contract
+ * violation, *out untouched; 0 with *out filled exactly
+ * as the blocking form fills it. */
+int mimir_core_arena_snapshot_try(uint32_t arena_id,
+                                  struct mimir_arena_stats *out)
+{
+    if (out == NULL || arena_id >= MIMIR_UARENA_MAX) {
+        return -1;
+    }
+#ifdef MIMIR_LOCK_SHARD
+    /* The shard composite has no try form; taking the raw
+     * global mutex alone would break the shard order. */
+    return -1;
+#else
+    {
+        int st = mimir_platform_global_trylock();
+        int rc;
+
+        if (st == MIMIR_PLATFORM_ERR_BUSY) {
+            return -2; /* LOCK_UNAVAILABLE; *out untouched */
+        }
+        if (st != MIMIR_PLATFORM_OK) {
+            return -1; /* lock ERROR, distinct from BUSY */
+        }
+        rc = arena_snapshot_locked(arena_id, out);
+        (void)core_global_unlock();
+        return rc;
+    }
+#endif
 }
 
 /* MA5-W13 (W9): caller-registered band thresholds.
@@ -7497,24 +7542,20 @@ int mimir_core_arena_get_thresholds(
  * UINT64_MAX; budget unset => 0 BY DEFINITION, and callers
  * must branch on budget_bytes == 0 first (W9 S1.1). Band:
  * band_above of the highest threshold at or below the
- * usage -- equality belongs to the upper band. No try
- * variant exists: no L6 try-lock primitive exists at this
- * base (see NOTES_MA5_W13). */
-int mimir_core_arena_pressure_poll(uint32_t arena_id,
-                                   struct mimir_arena_pressure *out)
+ * usage -- equality belongs to the upper band. The try
+ * variant (ALLFIX-L6) shares this body through
+ * arena_pressure_poll_locked below. */
+/* ALLFIX-L6: the poll body with the global lock held and
+ * the arguments already validated, shared verbatim by the
+ * blocking entry and the try entry below. */
+static int arena_pressure_poll_locked(uint32_t arena_id,
+                                      struct mimir_arena_pressure *out)
 {
     struct mimir_arena_pressure tmp;
     const struct mimir_uarena_record *rec;
     uint32_t i;
 
-    if (out == NULL || arena_id >= MIMIR_UARENA_MAX) {
-        return -1;
-    }
-    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
-        return -1;
-    }
     if (!mimir_u_arenas[arena_id].in_use) {
-        (void)core_global_unlock();
         return -1; /* *out untouched */
     }
     tls_flush_locked(); /* Z-029, as the snapshot */
@@ -7566,8 +7607,51 @@ int mimir_core_arena_pressure_poll(uint32_t arena_id,
     tmp.shed_shortfall_bytes = uarena_sat_sub(
         tmp.excess_over_budget_bytes, tmp.shed_available_bytes);
     *out = tmp;
-    (void)core_global_unlock();
     return 0;
+}
+
+int mimir_core_arena_pressure_poll(uint32_t arena_id,
+                                   struct mimir_arena_pressure *out)
+{
+    int rc;
+
+    if (out == NULL || arena_id >= MIMIR_UARENA_MAX) {
+        return -1;
+    }
+    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
+        return -1;
+    }
+    rc = arena_pressure_poll_locked(arena_id, out);
+    (void)core_global_unlock();
+    return rc;
+}
+
+/* ALLFIX-L6 (MA5-W13): the poll try variant; same return
+ * contract as mimir_core_arena_snapshot_try. */
+int mimir_core_arena_pressure_poll_try(uint32_t arena_id,
+                                       struct mimir_arena_pressure *out)
+{
+    if (out == NULL || arena_id >= MIMIR_UARENA_MAX) {
+        return -1;
+    }
+#ifdef MIMIR_LOCK_SHARD
+    return -1; /* no shard-composite try form; see above */
+#else
+    {
+        int st = mimir_platform_global_trylock();
+        int rc;
+
+        if (st == MIMIR_PLATFORM_ERR_BUSY) {
+            return -2; /* LOCK_UNAVAILABLE; *out untouched */
+        }
+        if (st != MIMIR_PLATFORM_OK) {
+            return -1; /* lock ERROR, distinct from BUSY */
+        }
+        rc = arena_pressure_poll_locked(arena_id, out);
+        (void)core_global_unlock();
+        return rc;
+    }
+#endif
 }
 
 int mimir_core_arena_destroy(uint32_t arena_id)
@@ -7898,6 +7982,22 @@ static void shed_settle_bins_locked(void)
 }
 #endif /* !MIMIR_DEBUG: shed_settle_bins_locked */
 
+/* ALLFIX-L6: the shed's lock-unavailable report, shared by
+ * the blocking form's lock-failure path and the TRY_LOCK
+ * form's contention path: the Z-065 tally increments and
+ * the G-007 posture fills *out (return 0, spans/bytes 0,
+ * bytes_still_cached (size_t)-1, stop LOCK_UNAVAILABLE). */
+static int shed_report_lock_unavailable(struct mimir_shed_result *out)
+{
+    __atomic_fetch_add(&mimir_stats_trim_lock_failures,
+                       1ULL, __ATOMIC_RELAXED);
+    out->spans_released = 0;
+    out->bytes_released = 0;
+    out->bytes_still_cached = (size_t)-1;
+    out->stop_reason = MIMIR_SHED_LOCK_UNAVAILABLE;
+    return 0;
+}
+
 int mimir_core_shed_retained(const struct mimir_shed_request *req,
                              struct mimir_shed_result *out)
 {
@@ -7920,22 +8020,35 @@ int mimir_core_shed_retained(const struct mimir_shed_request *req,
          * would be a cross-arena lie. Refuse honestly. */
         return -1;
     }
-    if ((req->flags & MIMIR_SHED_F_TRY_LOCK) != 0) {
-        /* No L6 try-lock primitive exists (W5/W8/W13
-         * flag); a blocking call wearing a non-blocking
-         * flag would be a lie. Refuse honestly. */
-        return -1;
-    }
-    if (mimir_platform_global_lock() != MIMIR_PLATFORM_OK) {
-        /* Z-065 (D-02): counted, per D-010 -- and the
-         * G-007 posture for the unknowable figure. */
-        __atomic_fetch_add(&mimir_stats_trim_lock_failures,
-                           1ULL, __ATOMIC_RELAXED);
-        out->spans_released = 0;
-        out->bytes_released = 0;
-        out->bytes_still_cached = (size_t)-1;
-        out->stop_reason = MIMIR_SHED_LOCK_UNAVAILABLE;
-        return 0;
+    {
+        int lock_status;
+
+        if ((req->flags & MIMIR_SHED_F_TRY_LOCK) != 0) {
+#ifdef MIMIR_LOCK_SHARD
+            /* The shard composite has no try form; taking
+             * the raw global mutex alone would break the
+             * shard order, so the flag stays refused in a
+             * shard build. */
+            return -1;
+#else
+            /* ALLFIX-L6: TRY_LOCK now has its primitive
+             * (mimir_platform_global_trylock). One
+             * non-blocking attempt; contention and lock
+             * ERROR alike report through the lock-failure
+             * channel below -- this surface has exactly one
+             * honest unavailability report (Z-065 counted,
+             * G-007 figure), and it is the same one the
+             * blocking form's failure takes. */
+            lock_status = mimir_platform_global_trylock();
+#endif
+        } else {
+            lock_status = mimir_platform_global_lock();
+        }
+        if (lock_status != MIMIR_PLATFORM_OK) {
+            /* Z-065 (D-02): counted, per D-010 -- and the
+             * G-007 posture for the unknowable figure. */
+            return shed_report_lock_unavailable(out);
+        }
     }
     if (!mimir_u_arenas[req->arena].in_use) {
         (void)core_global_unlock();

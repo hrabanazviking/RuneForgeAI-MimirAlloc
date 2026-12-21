@@ -226,10 +226,19 @@ int main(void)
           "T10 out untouched (INCLUDE_POOL)");
     req.flags = MIMIR_SHED_F_TRY_LOCK;
     memset(&res, 0xA5, sizeof res);
-    check(mimir_core_shed_retained(&req, &res) == -1,
-          "T10 TRY_LOCK -> -1 (no L6 try-lock primitive)");
-    check(memcmp(&res, poison, sizeof res) == 0,
-          "T10 out untouched (TRY_LOCK)");
+    /* ALLFIX-L6: the L6 try-lock primitive now exists, so
+     * TRY_LOCK is a supported flag, not a violation: an
+     * uncontended try shed of the empty arena A behaves
+     * exactly like the blocking form (rc 0, nothing
+     * released, CACHE_EXHAUSTED). The contended leg lives
+     * in test_ma5_trylock (T-shed). */
+    check(mimir_core_shed_retained(&req, &res) == 0,
+          "T10 TRY_LOCK uncontended -> 0 (ALLFIX-L6)");
+    check(res.spans_released == 0 && res.bytes_released == 0 &&
+          res.bytes_still_cached == 0 &&
+          res.stop_reason == MIMIR_SHED_CACHE_EXHAUSTED,
+          "T10 TRY_LOCK result == blocking form on empty cache");
+    req.flags = 0;
     req.flags = 0;
     req.reserved = 1;
     memset(&res, 0xA5, sizeof res);
