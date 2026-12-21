@@ -165,6 +165,68 @@ typedef struct { uint64_t allocation_id; uint64_t generation; } ma_pp_alloc_toke
  *   first touch for logically live pages of the range; *out = pages
  *   newly first-touched (already-touched, pending, and uncommitted
  *   pages count 0). */
+/* STRIX-C3: low-cardinality snapshots, reclaimability + trim
+ * latency, and bounded background first-touch (Saga Strix study,
+ * MimirAlloc dossier: "Track reclaimability and trim latency
+ * separately from bytes. Background first-touch operations should
+ * take bounded chunks per tick with a generation-tagged grant and a
+ * deadline" + "Use cached observations and fixed-width counters;
+ * avoid full live-set walks" + "Off-thread snapshots can allow
+ * approximate totals; admission must never use an approximation as
+ * authority for granting over cap").
+ * SNAPSHOT: ma_pp_snapshot_t is a FIXED set of fixed-width counters
+ * (MA_PP_SNAPSHOT_FIELD_COUNT scalar fields, forever): the seven C2
+ * states, the legacy pool counters, reclaimability, trim latency
+ * buckets and background-touch totals. It contains NO per-region
+ * data -- its size and field count are identical for 1 region or
+ * 10,000. ma_pp_pool_snapshot_refresh() is the only writer: it takes
+ * the admission lock once and publishes the copy under a separate
+ * snapshot lock. ma_pp_pool_snapshot() reads take only that lock (a
+ * memcpy): they never take the admission lock and never walk the
+ * live set. Every snapshot carries FLAG_APPROXIMATE, honestly: it is
+ * a cached observation of the pool at source_sequence, exact at
+ * quiescence, possibly stale mid-flight. ADMISSION NEVER READS THE
+ * SNAPSHOT: every grant decision uses the authoritative counters
+ * under the admission lock (proven in the strix battery S7 by a
+ * stale snapshot claiming a free budget while admission refuses).
+ * RECLAIMABILITY: reclaimable_pages counts pages whose release has
+ * COMPLETED (the acknowledgement point inside the release
+ * transition shared by retire_complete / decommit / keyed release).
+ * A page earns NO reclaim credit while logically live, pinned, or
+ * pending retire (pending retire is still charged, C2 rule); region
+ * destroy is teardown, not a reclaim acknowledgement. A later
+ * created-page commit consumes one unit of reclaimable credit
+ * (reused backing), so reclaimable == acked_total - consumed.
+ * TRIM LATENCY is tracked separately from bytes: every release
+ * operation that actually releases >= 1 page is one trim op,
+ * bucketed by in-pool release-path latency (CLOCK_MONOTONIC) into
+ * MA_PP_TRIM_BUCKETS fixed buckets [<10us, <100us, <1ms, <10ms,
+ * >=10ms], plus total pages and max latency. Fixed cardinality.
+ * BACKGROUND FIRST-TOUCH: a grant is issued against a live C1
+ * token (allocation id + generation) with a chunk budget (pages per
+ * tick) and a deadline (caller-supplied monotonic ns domain). The
+ * grant is stored in the allocation slot; a tick honours only the
+ * STORED budget and deadline, touches at most that many pages of
+ * the allocation (real first touch, contents preserved) and reports
+ * them through the C2 touched counters, so the resident estimate
+ * moves honestly. Expiry (now > deadline) or a stale generation
+ * (allocation released / slot recycled) stops FUTURE ticks with
+ * MA_PP_ERR_STATE and touches nothing; a tick already running
+ * completes its chunk. When no untouched live page of the
+ * allocation remains, the grant completes and later ticks refuse. */
+#define MA_PP_SNAPSHOT_FLAG_APPROXIMATE 1ull
+#define MA_PP_TRIM_BUCKETS 5
+#define MA_PP_SNAPSHOT_FIELD_COUNT 38ull
+typedef struct { uint64_t source_sequence; uint64_t flags; uint64_t field_count;
+                 uint64_t cap_bytes; uint64_t promised_bytes; uint64_t taken_pages; uint64_t taken_bytes;
+                 uint64_t free_own_pages; uint64_t borrowed_pages_outstanding; uint64_t pages_borrowed_total; uint64_t pages_returned_total;
+                 uint64_t ensure_failures; uint64_t over_cap_failures; uint64_t background_stops; uint64_t region_count;
+                 uint64_t state_virtual_reserved_pages; uint64_t state_permission_enabled_pages; uint64_t state_first_touched_pages;
+                 uint64_t state_resident_estimate_pages; uint64_t state_logically_live_pages; uint64_t state_pending_retire_pages; uint64_t state_actually_released_pages;
+                 uint64_t reclaimable_pages; uint64_t reclaimable_bytes; uint64_t reclaim_acked_total_pages;
+                 uint64_t trim_ops; uint64_t trim_pages_total; uint64_t trim_latency_max_ns; uint64_t trim_latency_bucket[MA_PP_TRIM_BUCKETS];
+                 uint64_t bg_grants_issued; uint64_t bg_ticks; uint64_t bg_pages_touched_total; uint64_t bg_stops_expired; uint64_t bg_stops_stale; } ma_pp_snapshot_t;
+typedef struct { uint64_t allocation_id; uint64_t generation; uint64_t chunk_budget_pages; uint64_t deadline_ns; } ma_pp_bg_touch_grant_t;
 ma_pp_result_t ma_pp_pool_create(const ma_pp_pool_config_t *cfg, ma_page_pool_t *out);
 ma_pp_result_t ma_pp_pool_destroy(ma_page_pool_t pool);
 ma_pp_result_t ma_pp_region_reserve(ma_page_pool_t pool, uint64_t length_bytes, ma_pp_region_t *out, void **base_out);
@@ -186,6 +248,10 @@ ma_pp_result_t ma_pp_region_retire_begin(ma_pp_region_t region, uint64_t offset,
 ma_pp_result_t ma_pp_region_retire_complete(ma_pp_region_t region, uint64_t *pages_released_out);
 ma_pp_result_t ma_pp_region_stats(ma_pp_region_t region, ma_pp_region_stats_t *out);
 ma_pp_result_t ma_pp_pool_stats(ma_page_pool_t pool, ma_pp_pool_stats_t *out);
+ma_pp_result_t ma_pp_pool_snapshot_refresh(ma_page_pool_t pool);
+ma_pp_result_t ma_pp_pool_snapshot(ma_page_pool_t pool, ma_pp_snapshot_t *out);
+ma_pp_result_t ma_pp_bg_touch_grant_issue(ma_page_pool_t pool, ma_pp_region_t region, ma_pp_alloc_token_t token, uint64_t chunk_budget_pages, uint64_t deadline_ns, ma_pp_bg_touch_grant_t *grant_out);
+ma_pp_result_t ma_pp_bg_touch_tick(ma_page_pool_t pool, const ma_pp_bg_touch_grant_t *grant, uint64_t now_ns, uint64_t *pages_touched_out);
 #ifdef __cplusplus
 }
 #endif

@@ -21,6 +21,17 @@
  *       reserved / permission-enabled / first-touched / resident
  *       ESTIMATE / logically live / pending retire / actually
  *       released) driven through its transitions in S6, with the new
+ * STRIX-C3 adds: (viii) low-cardinality cached snapshots (S7: exact at
+ *       quiescence, never above authoritative counters in a growth-only
+ *       mid-flight window, constant field count across region counts,
+ *       and admission NEVER reads the snapshot -- a stale snapshot
+ *       claiming a free budget does not get a page granted);
+ *       (ix) reclaimability + trim latency tracked separately (S8:
+ *       credit only after release acknowledgement, never for pending
+ *       retire or live pages; trim ops bucketed, sum == ops);
+ *       (x) bounded background first-touch (S9: exactly the chunk
+ *       budget per tick, deadline expiry and stale generation stop
+ *       future ticks and touch nothing).
  *       counters folded into the S5 reference ledger (S5 uses no
  *       retire_begin or note_touched, so there pending==touched==0
  *       and released is the model's cumulative release count).
@@ -389,6 +400,166 @@ static void s6_state_split(void){
   CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==0 && ps.state_pending_retire_pages==0 && ps.state_actually_released_pages==4);
   CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
 }
+
+static void s7_snapshot(void){
+  /* STRIX-C3 (viii): cached low-cardinality snapshot. */
+  ma_page_pool_t pool=mkpool(64,64); CHECK(pool!=0);
+  ma_pp_region_t r=0; void*base=0;
+  CHECK(ma_pp_region_reserve(pool,4ull*PB,&r,&base)==MA_PP_OK);
+  ma_pp_snapshot_t sn; ma_pp_pool_stats_t ps;
+  /* before any refresh: honest empty observation, approximate label on */
+  CHECK(ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK && (sn.flags&MA_PP_SNAPSHOT_FLAG_APPROXIMATE) && sn.field_count==MA_PP_SNAPSHOT_FIELD_COUNT && sn.taken_pages==0 && sn.source_sequence==0);
+  uint64_t taken=0;
+  CHECK(ma_pp_region_ensure(r,0,2ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_OK && taken==2);
+  /* no refresh yet: the cached snapshot does NOT follow live state */
+  CHECK(ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK && sn.taken_pages==0);
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK);
+  CHECK(ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK);
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK);
+  /* exact at quiescence: every snapshot field equals the authoritative counter */
+  CHECK(sn.taken_pages==ps.taken_pages && sn.promised_bytes==ps.promised_bytes && sn.cap_bytes==ps.cap_bytes && sn.region_count==ps.region_count);
+  CHECK(sn.state_virtual_reserved_pages==ps.state_virtual_reserved_pages && sn.state_permission_enabled_pages==ps.state_permission_enabled_pages && sn.state_logically_live_pages==ps.state_logically_live_pages && sn.state_pending_retire_pages==ps.state_pending_retire_pages && sn.state_actually_released_pages==ps.state_actually_released_pages && sn.state_first_touched_pages==ps.state_first_touched_pages);
+  CHECK(sn.source_sequence==ps.sequence && sn.reclaimable_pages==0);
+  /* growth-only mid-flight: the stale snapshot never exceeds the authoritative counters */
+  CHECK(ma_pp_region_ensure(r,2ull*PB,2ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_OK && taken==2);
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==4);
+  CHECK(ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK && sn.taken_pages==2 && sn.taken_pages<=ps.taken_pages && sn.state_logically_live_pages<=ps.state_logically_live_pages);
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK);
+  CHECK(ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK && sn.taken_pages==4);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+  /* cardinality constant across region counts: same struct, same field count */
+  ma_page_pool_t p1=mkpool(256,256); CHECK(p1!=0);
+  ma_page_pool_t p8=mkpool(256,256); CHECK(p8!=0);
+  ma_pp_region_t rr=0; void*bb=0;
+  CHECK(ma_pp_region_reserve(p1,PB,&rr,&bb)==MA_PP_OK);
+  ma_pp_region_t rs8[8];
+  for(int i=0;i<8;i++){ rs8[i]=0; void*b8=0; CHECK(ma_pp_region_reserve(p8,PB,&rs8[i],&b8)==MA_PP_OK); }
+  ma_pp_snapshot_t s1,s8;
+  CHECK(ma_pp_pool_snapshot_refresh(p1)==MA_PP_OK && ma_pp_pool_snapshot_refresh(p8)==MA_PP_OK);
+  CHECK(ma_pp_pool_snapshot(p1,&s1)==MA_PP_OK && ma_pp_pool_snapshot(p8,&s8)==MA_PP_OK);
+  CHECK(s1.field_count==s8.field_count && s1.field_count==MA_PP_SNAPSHOT_FIELD_COUNT && sizeof(s1)==sizeof(s8));
+  CHECK(s1.region_count==1 && s8.region_count==8); /* the count is data; the SHAPE never grows */
+  CHECK(ma_pp_region_destroy(rr)==MA_PP_OK);
+  for(int i=0;i<8;i++) CHECK(ma_pp_region_destroy(rs8[i])==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(p1)==MA_PP_OK && ma_pp_pool_destroy(p8)==MA_PP_OK);
+  /* admission NEVER reads the snapshot: stale snapshot claims a free
+   * budget and zero promised; authoritative counters still refuse. */
+  pool=mkpool(4,2); CHECK(pool!=0); /* cap 4 pages, page budget 2 */
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK);
+  CHECK(ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK && sn.taken_pages==0 && sn.promised_bytes==0);
+  r=0; base=0;
+  CHECK(ma_pp_region_reserve(pool,4ull*PB,&r,&base)==MA_PP_OK); /* promised now 4 pages; snapshot still says 0 */
+  ma_pp_region_t rx=0; void*bx=0;
+  CHECK(ma_pp_region_reserve(pool,PB,&rx,&bx)==MA_PP_ERR_OVER_CAP); /* cap enforced from authoritative promised, not the snapshot */
+  CHECK(ma_pp_region_ensure(r,0,2ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_OK && taken==2);
+  CHECK(ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK && sn.taken_pages==0); /* still stale */
+  CHECK(ma_pp_region_ensure(r,2ull*PB,PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_ERR_NO_PAGE && taken==0); /* budget enforced authoritatively */
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+}
+static void s8_reclaim_trim(void){
+  /* STRIX-C3 (ix): reclaim credit only after acknowledgement; trim
+   * latency tracked separately from bytes. */
+  ma_page_pool_t pool=mkpool(64,64); CHECK(pool!=0);
+  ma_pp_region_t r=0; void*base=0;
+  CHECK(ma_pp_region_reserve(pool,4ull*PB,&r,&base)==MA_PP_OK);
+  uint64_t taken=0,mv=0,rel=0,ret=0;
+  CHECK(ma_pp_region_ensure(r,0,4ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_OK && taken==4);
+  ma_pp_snapshot_t sn;
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK);
+  CHECK(sn.reclaimable_pages==0 && sn.reclaimable_bytes==0 && sn.reclaim_acked_total_pages==0 && sn.trim_ops==0); /* live pages: no credit */
+  /* pending retire earns NO credit (still charged, C2 rule) */
+  CHECK(ma_pp_region_retire_begin(r,0,2ull*PB,&mv)==MA_PP_OK && mv==2);
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK);
+  CHECK(sn.state_pending_retire_pages==2 && sn.reclaimable_pages==0 && sn.reclaim_acked_total_pages==0);
+  /* acknowledgement = release completion: credit appears exactly now */
+  CHECK(ma_pp_region_retire_complete(r,&rel)==MA_PP_OK && rel==2);
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK);
+  CHECK(sn.reclaimable_pages==2 && sn.reclaimable_bytes==2*PB && sn.reclaim_acked_total_pages==2);
+  CHECK(sn.trim_ops==1 && sn.trim_pages_total==2);
+  uint64_t bsum=0; for(int i=0;i<MA_PP_TRIM_BUCKETS;i++) bsum+=sn.trim_latency_bucket[i];
+  CHECK(bsum==sn.trim_ops); /* every trim op lands in exactly one fixed bucket */
+  /* reuse consumes reclaimable credit (created-page commits) */
+  ma_pp_region_t r2=0; void*b2=0;
+  CHECK(ma_pp_region_reserve(pool,2ull*PB,&r2,&b2)==MA_PP_OK);
+  CHECK(ma_pp_region_ensure(r2,0,2ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_OK && taken==2);
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK);
+  CHECK(sn.reclaimable_pages==0 && sn.reclaim_acked_total_pages==2); /* acked is cumulative; current credit was consumed */
+  /* decommit is also an acknowledging trim op */
+  CHECK(ma_pp_region_decommit(r2,0,PB,&ret)==MA_PP_OK && ret==1);
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK);
+  CHECK(sn.reclaimable_pages==1 && sn.reclaim_acked_total_pages==3 && sn.trim_ops==2 && sn.trim_pages_total==3);
+  /* keyed release acknowledges too */
+  ma_pp_alloc_token_t tok={0,0};
+  CHECK(ma_pp_region_ensure_keyed(r,0,PB,MA_PP_ENSURE_FOREGROUND,&tok,&taken)==MA_PP_OK && taken==1); /* re-commit of r page 0 (released above) */
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK && sn.reclaimable_pages==0); /* the keyed commit consumed the credit */
+  CHECK(ma_pp_region_decommit_keyed(r,tok,&ret)==MA_PP_OK && ret==1);
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK);
+  CHECK(sn.reclaimable_pages==1 && sn.reclaim_acked_total_pages==4 && sn.trim_ops==3 && sn.trim_pages_total==4);
+  bsum=0; for(int i=0;i<MA_PP_TRIM_BUCKETS;i++) bsum+=sn.trim_latency_bucket[i];
+  CHECK(bsum==sn.trim_ops);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_region_destroy(r2)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+}
+static void s9_bg_touch(void){
+  /* STRIX-C3 (x): bounded background first-touch under a
+   * generation-tagged grant with a deadline. */
+  ma_page_pool_t pool=mkpool(64,64); CHECK(pool!=0);
+  ma_pp_region_t r=0; void*base=0;
+  CHECK(ma_pp_region_reserve(pool,6ull*PB,&r,&base)==MA_PP_OK);
+  uint64_t taken=0,tch=999,ret=0;
+  ma_pp_alloc_token_t tok={0,0};
+  CHECK(ma_pp_region_ensure_keyed(r,0,6ull*PB,MA_PP_ENSURE_FOREGROUND,&tok,&taken)==MA_PP_OK && taken==6);
+  ma_pp_region_stats_t rs;
+  CHECK(ma_pp_region_stats(r,&rs)==MA_PP_OK && rs.state_first_touched_pages==0 && rs.state_resident_estimate_pages==0);
+  ma_pp_bg_touch_grant_t g={0,0,0,0};
+  CHECK(ma_pp_bg_touch_grant_issue(pool,r,tok,2,1000,&g)==MA_PP_OK && g.allocation_id==tok.allocation_id && g.generation==tok.generation && g.chunk_budget_pages==2 && g.deadline_ns==1000);
+  /* exactly the chunk budget per tick; the resident estimate moves honestly */
+  CHECK(ma_pp_bg_touch_tick(pool,&g,100,&tch)==MA_PP_OK && tch==2);
+  CHECK(ma_pp_region_stats(r,&rs)==MA_PP_OK && rs.state_first_touched_pages==2 && rs.state_resident_estimate_pages==2);
+  CHECK(ma_pp_bg_touch_tick(pool,&g,200,&tch)==MA_PP_OK && tch==2);
+  CHECK(ma_pp_bg_touch_tick(pool,&g,300,&tch)==MA_PP_OK && tch==2);
+  CHECK(ma_pp_region_stats(r,&rs)==MA_PP_OK && rs.state_first_touched_pages==6 && rs.state_resident_estimate_pages==6);
+  /* grant complete: future ticks refuse and touch nothing */
+  CHECK(ma_pp_bg_touch_tick(pool,&g,400,&tch)==MA_PP_ERR_STATE && tch==0);
+  /* a forged grant copy cannot widen the stored budget */
+  ma_pp_alloc_token_t tok2={0,0};
+  CHECK(ma_pp_region_ensure_keyed(r,0,6ull*PB,MA_PP_ENSURE_FOREGROUND,&tok2,&taken)==MA_PP_OK && taken==0); /* nothing new: no token */
+  CHECK(ma_pp_region_decommit(r,0,6ull*PB,&ret)==MA_PP_OK && ret==6);
+  CHECK(ma_pp_region_ensure_keyed(r,0,4ull*PB,MA_PP_ENSURE_FOREGROUND,&tok2,&taken)==MA_PP_OK && taken==4);
+  ma_pp_bg_touch_grant_t g2={0,0,0,0};
+  CHECK(ma_pp_bg_touch_grant_issue(pool,r,tok2,1,1000,&g2)==MA_PP_OK);
+  ma_pp_bg_touch_grant_t forged=g2; forged.chunk_budget_pages=99; forged.deadline_ns=999999;
+  CHECK(ma_pp_bg_touch_tick(pool,&forged,100,&tch)==MA_PP_OK && tch==1); /* stored budget 1 governs, not the copy's 99 */
+  /* deadline expiry stops future work, even for a later early clock */
+  CHECK(ma_pp_bg_touch_tick(pool,&g2,1500,&tch)==MA_PP_ERR_STATE && tch==0);
+  CHECK(ma_pp_bg_touch_tick(pool,&g2,200,&tch)==MA_PP_ERR_STATE && tch==0);
+  CHECK(ma_pp_region_stats(r,&rs)==MA_PP_OK && rs.state_first_touched_pages==1);
+  /* stale generation touches nothing: release, reuse, tick the old grant */
+  ma_pp_region_t r3=0; void*b3=0;
+  CHECK(ma_pp_region_reserve(pool,3ull*PB,&r3,&b3)==MA_PP_OK);
+  ma_pp_alloc_token_t tokA={0,0},tokB={0,0};
+  CHECK(ma_pp_region_ensure_keyed(r3,0,3ull*PB,MA_PP_ENSURE_FOREGROUND,&tokA,&taken)==MA_PP_OK && taken==3);
+  ma_pp_bg_touch_grant_t gA={0,0,0,0};
+  CHECK(ma_pp_bg_touch_grant_issue(pool,r3,tokA,3,1000,&gA)==MA_PP_OK);
+  CHECK(ma_pp_region_decommit_keyed(r3,tokA,&ret)==MA_PP_OK && ret==3);
+  CHECK(ma_pp_region_ensure_keyed(r3,0,3ull*PB,MA_PP_ENSURE_FOREGROUND,&tokB,&taken)==MA_PP_OK && taken==3);
+  CHECK(tokB.allocation_id==tokA.allocation_id && tokB.generation!=tokA.generation); /* recycled slot, new generation */
+  CHECK(ma_pp_bg_touch_tick(pool,&gA,100,&tch)==MA_PP_ERR_STATE && tch==0); /* stale grant touches nothing */
+  CHECK(ma_pp_region_stats(r3,&rs)==MA_PP_OK && rs.state_first_touched_pages==0 && rs.committed_pages==3); /* B untouched and intact */
+  /* issuing against a stale token is refused the same way */
+  ma_pp_bg_touch_grant_t gx={0,0,0,0};
+  CHECK(ma_pp_bg_touch_grant_issue(pool,r3,tokA,1,1000,&gx)==MA_PP_ERR_STATE);
+  /* bg totals in the snapshot */
+  ma_pp_snapshot_t sn;
+  CHECK(ma_pp_pool_snapshot_refresh(pool)==MA_PP_OK && ma_pp_pool_snapshot(pool,&sn)==MA_PP_OK);
+  CHECK(sn.bg_grants_issued==3 && sn.bg_pages_touched_total==7 && sn.bg_stops_expired>=1 && sn.bg_stops_stale>=2 && sn.bg_ticks==4);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_region_destroy(r3)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+}
 int main(void){
   s1_fault_every_boundary();
   s1b_source_counter_rollback();
@@ -401,6 +572,9 @@ int main(void){
   s5_model(0x5eed2ull,4000);
   s5_model(0x5eed3ull,4000);
   s6_state_split();
+  s7_snapshot();
+  s8_reclaim_trim();
+  s9_bg_touch();
   printf("checks=%d failures=%d gaps=%d\n",checks,failures,gaps);
   return (failures||gaps)?1:0;
 }

@@ -13,6 +13,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <pthread.h>
+#include <time.h>
 #define PP_MAGIC 0x4D4150504F4F4C31ull /* MAPPOOL1 */
 #define RG_MAGIC 0x4D41505052454731ull /* MAPPREG1 */
 struct ma_pp_region {
@@ -21,7 +22,7 @@ struct ma_pp_region {
   uint64_t committed_pages; uint64_t borrowed_pages; int destroyed; uint64_t *page_alloc; uint8_t *pending; uint8_t *touched; uint64_t touched_pages; uint64_t pending_pages; uint64_t released_pages; /* STRIX-C2: pending/touched bitmaps + counters; committed_pages counts LOGICALLY LIVE pages */ /* per-page keyed allocation id (slot+1), 0 = none (STRIX-C1) */
   struct ma_pp_region *next;
 };
-struct ma_pp_alloc { uint64_t generation; int live; struct ma_pp_region *region; uint64_t pages; }; /* STRIX-C1 allocation slot; generation bumps on retire */
+struct ma_pp_alloc { uint64_t generation; int live; struct ma_pp_region *region; uint64_t pages; uint64_t bg_chunk, bg_deadline; int bg_active; }; /* STRIX-C1 allocation slot; generation bumps on retire; STRIX-C3: stored background first-touch grant (chunk budget + deadline) */
 struct ma_page_pool {
   uint64_t magic; pthread_mutex_t lock; uint64_t cap, floor, page_bytes, page_budget;
   uint64_t promised, taken_pages, free_own, created_pages;
@@ -29,7 +30,7 @@ struct ma_page_pool {
   void *lender_ctx; ma_pp_lend_fn lend; ma_pp_unlend_fn unlend;
   uint64_t ensure_failures, over_cap_failures, background_stops;
   uint64_t borrowed_total, returned_total, peak_promised, peak_taken;
-  uint32_t region_count; uint64_t sequence; struct ma_pp_region *regions; struct ma_pp_alloc *allocs; uint64_t alloc_count, alloc_cap; uint64_t st_pending, st_touched, st_released; /* STRIX-C2 pool totals: pending-retire + first-touched (current), actually-released (cumulative) */
+  uint32_t region_count; uint64_t sequence; struct ma_pp_region *regions; struct ma_pp_alloc *allocs; uint64_t alloc_count, alloc_cap; uint64_t st_pending, st_touched, st_released; uint64_t reclaimable, reclaim_acked, trim_ops, trim_pages, trim_max_ns, trim_bucket[5]; uint64_t bg_issued, bg_ticks, bg_pages, bg_expired, bg_stale; pthread_mutex_t snap_lock; ma_pp_snapshot_t snap; int snap_valid; /* STRIX-C3: reclaim/trim counters, bg-touch counters, cached snapshot (published under snap_lock, never under the admission path) */ /* STRIX-C2 pool totals: pending-retire + first-touched (current), actually-released (cumulative) */
 };
 static void bump(struct ma_page_pool *p){ p->sequence++; if(p->promised>p->peak_promised)p->peak_promised=p->promised; uint64_t tb=p->taken_pages*p->page_bytes; if(tb>p->peak_taken)p->peak_taken=tb; }
 static void log_fail(struct ma_page_pool *p, const char *kind, uint64_t req){
@@ -83,8 +84,11 @@ static void pp_release_pending(struct ma_page_pool *p, struct ma_pp_region *r, u
   pp_alloc_page_retire(p, r->page_alloc[i]); r->page_alloc[i]=0;
   if(r->is_borrowed[i]){ r->is_borrowed[i]=0; p->borrowed_out--; p->returned_total++; (*unl)++; }
   else { p->created_pages--; }
-  r->released_pages++; p->st_released++;
+  r->released_pages++; p->st_released++; p->reclaimable++; p->reclaim_acked++; /* STRIX-C3: reclaim credit ONLY here -- release completed (acknowledged); pending retire above earned none */
 }
+/* STRIX-C3 helpers. Trim latency: fixed buckets [<10us,<100us,<1ms,<10ms,>=10ms], low cardinality. */
+static uint64_t pp_now_ns(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return (uint64_t)ts.tv_sec*1000000000ull+(uint64_t)ts.tv_nsec; }
+static void pp_trim_record(struct ma_page_pool *p, uint64_t t0, uint64_t pages){ if(!pages) return; uint64_t el=pp_now_ns()-t0; p->trim_ops++; p->trim_pages+=pages; if(el>p->trim_max_ns)p->trim_max_ns=el; p->trim_bucket[el<10000?0:el<100000?1:el<1000000?2:el<10000000?3:4]++; }
 ma_pp_result_t ma_pp_pool_create(const ma_pp_pool_config_t *cfg, ma_page_pool_t *out){
   if(!cfg||!out) return MA_PP_ERR_INVALID;
   if(cfg->cap_bytes==0) return MA_PP_ERR_INVALID; /* SPP-GEN-02 */
@@ -95,7 +99,7 @@ ma_pp_result_t ma_pp_pool_create(const ma_pp_pool_config_t *cfg, ma_page_pool_t 
   struct ma_page_pool *p=calloc(1,sizeof *p); if(!p) return MA_PP_ERR_NO_PAGE;
   p->magic=PP_MAGIC; p->cap=cfg->cap_bytes; p->floor=cfg->host_free_floor_bytes;
   p->page_bytes=pb; p->page_budget=cfg->initial_page_budget;
-  pthread_mutex_init(&p->lock,NULL);
+  pthread_mutex_init(&p->lock,NULL); pthread_mutex_init(&p->snap_lock,NULL);
   if(cfg->cap_bytes==MA_PP_CAP_UNLIMITED) fprintf(stderr,"event=mimir_pp_create pool=%p cap=UNLIMITED floor=%llu\n",(void*)p,(unsigned long long)p->floor);
   if(cfg->host_free_floor_bytes==0) fprintf(stderr,"event=mimir_pp_create pool=%p floor=none-gating\n",(void*)p);
   *out=p; return MA_PP_OK;
@@ -107,7 +111,7 @@ ma_pp_result_t ma_pp_pool_destroy(ma_page_pool_t pool){
   struct ma_pp_region *r=pool->regions; /* only tombstones remain */
   while(r){ struct ma_pp_region *n=r->next; free(r->committed); free(r->is_borrowed); free(r->page_alloc); free(r->pending); free(r->touched); free(r); r=n; }
   free(pool->allocs);
-  pool->magic=0; pthread_mutex_unlock(&pool->lock); pthread_mutex_destroy(&pool->lock); free(pool); return MA_PP_OK;
+  pool->magic=0; pthread_mutex_unlock(&pool->lock); pthread_mutex_destroy(&pool->lock); pthread_mutex_destroy(&pool->snap_lock); free(pool); return MA_PP_OK;
 }
 ma_pp_result_t ma_pp_region_reserve(ma_page_pool_t pool, uint64_t length, ma_pp_region_t *out, void **base_out){
   if(!valid_pool(pool)||!out||length==0) return MA_PP_ERR_INVALID;
@@ -181,7 +185,7 @@ ma_pp_result_t ma_pp_region_ensure(ma_pp_region_t region, uint64_t off, uint64_t
          * free_own / created_pages (budget) on every background failure. */
         if(mimir_platform_map_commit((char*)region->base+i*pb,(size_t)pb)!=0){ if(src==0){p->borrowed_held++;} else if(src==1){p->free_own++;} else if(p->created_pages>0){p->created_pages--;} pthread_mutex_unlock(&p->lock); if(taken_out)*taken_out=took; return MA_PP_ERR_NO_PAGE; }
         region->committed[i]=1; region->is_borrowed[i]=(uint8_t)use_borrowed; region->committed_pages++; if(use_borrowed)region->borrowed_pages++;
-        p->taken_pages++; took++; bump(p);
+        p->taken_pages++; if(src==2&&p->reclaimable>0)p->reclaimable--; took++; bump(p);
       }
       pthread_mutex_unlock(&p->lock);
       if(taken_out)*taken_out=took;
@@ -206,7 +210,7 @@ ma_pp_result_t ma_pp_region_ensure(ma_pp_region_t region, uint64_t off, uint64_t
         else {p->created_pages++;}
         if(mimir_platform_map_commit((char*)region->base+i*pb,(size_t)pb)!=0){ if(src==0){p->borrowed_held++;} else if(src==1){p->free_own++;} else if(p->created_pages>0){p->created_pages--;} pthread_mutex_unlock(&p->lock); if(taken_out)*taken_out=took; return MA_PP_ERR_NO_PAGE; }
         region->committed[i]=1; region->is_borrowed[i]=(uint8_t)use_borrowed; region->committed_pages++; if(use_borrowed)region->borrowed_pages++;
-        p->taken_pages++; took++; }
+        p->taken_pages++; if(src==2&&p->reclaimable>0)p->reclaimable--; took++; }
       bump(p); pthread_mutex_unlock(&p->lock); if(taken_out)*taken_out=took; return MA_PP_OK;
     }
     /* budget exhausted: step (2) borrow, outside lock */
@@ -233,6 +237,7 @@ ma_pp_result_t ma_pp_region_ensure(ma_pp_region_t region, uint64_t off, uint64_t
 }
 ma_pp_result_t ma_pp_region_decommit(ma_pp_region_t region, uint64_t off, uint64_t len, uint64_t *ret_out){
   if(ret_out)*ret_out=0;
+  uint64_t trim_t0=pp_now_ns();
   if(!valid_region(region)||len==0) return MA_PP_ERR_INVALID;
   struct ma_page_pool *p=region->pool; uint64_t pb=p->page_bytes;
   if(off>=region->reserved_bytes||len>region->reserved_bytes-off) return MA_PP_ERR_INVALID;
@@ -248,7 +253,7 @@ ma_pp_result_t ma_pp_region_decommit(ma_pp_region_t region, uint64_t off, uint64
     pp_begin_retire(p, region, i);
     pp_release_pending(p, region, i, &unl);
     ret++; }
-  bump(p); pthread_mutex_unlock(&p->lock);
+  pp_trim_record(p,trim_t0,ret); bump(p); pthread_mutex_unlock(&p->lock);
   if(unl && p->unlend) p->unlend(p->lender_ctx,unl);
   if(ret_out)*ret_out=ret;
   return MA_PP_OK;
@@ -285,6 +290,7 @@ ma_pp_result_t ma_pp_region_ensure_keyed(ma_pp_region_t region, uint64_t off, ui
  * generation so the same token can never release again. */
 ma_pp_result_t ma_pp_region_decommit_keyed(ma_pp_region_t region, ma_pp_alloc_token_t token, uint64_t *ret_out){
   if(ret_out)*ret_out=0;
+  uint64_t trim_t0=pp_now_ns();
   if(!valid_region(region)) return MA_PP_ERR_INVALID;
   if(token.allocation_id==0||token.generation==0) return MA_PP_ERR_INVALID;
   struct ma_page_pool *p=region->pool; uint64_t unl=0, ret=0;
@@ -296,7 +302,7 @@ ma_pp_result_t ma_pp_region_decommit_keyed(ma_pp_region_t region, ma_pp_alloc_to
   for(uint64_t i=0;i<region->page_count;i++){ if(region->page_alloc[i]!=token.allocation_id) continue;
     if(region->committed[i]){ pp_begin_retire(p, region, i); pp_release_pending(p, region, i, &unl); ret++; } /* STRIX-C2: via the shared begin/release transitions; alloc slot retired inside pp_release_pending */
     region->page_alloc[i]=0; }
-  if(a->live){ a->live=0; a->generation++; a->region=NULL; a->pages=0; } bump(p); /* already retired by pp_release_pending if its last page was released above */
+  if(a->live){ a->live=0; a->generation++; a->region=NULL; a->pages=0; } pp_trim_record(p,trim_t0,ret); bump(p); /* already retired by pp_release_pending if its last page was released above */
   pthread_mutex_unlock(&p->lock);
   if(unl && p->unlend) p->unlend(p->lender_ctx,unl);
   if(ret_out)*ret_out=ret;
@@ -373,11 +379,12 @@ ma_pp_result_t ma_pp_region_retire_begin(ma_pp_region_t region, uint64_t off, ui
  * so a page leaves every counter exactly once. */
 ma_pp_result_t ma_pp_region_retire_complete(ma_pp_region_t region, uint64_t *rel_out){
   if(rel_out)*rel_out=0;
+  uint64_t trim_t0=pp_now_ns();
   if(!valid_region(region)) return MA_PP_ERR_INVALID;
   struct ma_page_pool *p=region->pool; uint64_t unl=0, rel=0;
   pthread_mutex_lock(&p->lock);
   for(uint64_t i=0;i<region->page_count;i++) if(region->committed[i]&&region->pending[i]){ pp_release_pending(p, region, i, &unl); rel++; }
-  bump(p); pthread_mutex_unlock(&p->lock);
+  pp_trim_record(p,trim_t0,rel); bump(p); pthread_mutex_unlock(&p->lock);
   if(unl && p->unlend) p->unlend(p->lender_ctx,unl);
   if(rel_out)*rel_out=rel;
   return MA_PP_OK;
@@ -405,4 +412,79 @@ ma_pp_result_t ma_pp_pool_stats(ma_page_pool_t pool, ma_pp_pool_stats_t *out){
   out->state_virtual_reserved_pages=pool->page_bytes?pool->promised/pool->page_bytes:0; out->state_permission_enabled_pages=pool->taken_pages; out->state_first_touched_pages=pool->st_touched; out->state_resident_estimate_pages=pool->st_touched; /* ESTIMATE, as above */
   out->state_logically_live_pages=pool->taken_pages-pool->st_pending; out->state_pending_retire_pages=pool->st_pending; out->state_actually_released_pages=pool->st_released;
   pthread_mutex_unlock(&pool->lock); return MA_PP_OK;
+}
+
+/* STRIX-C3: cached snapshot publication. Refresh is the ONLY writer:
+ * it takes the admission lock once, copies fixed-width counters into
+ * the cache and publishes under snap_lock. Snapshot reads take only
+ * snap_lock (a memcpy) -- never the admission lock, never a live-set
+ * walk. Admission paths never read the cache. */
+ma_pp_result_t ma_pp_pool_snapshot_refresh(ma_page_pool_t pool){
+  if(!valid_pool(pool)) return MA_PP_ERR_INVALID;
+  ma_pp_snapshot_t sn; memset(&sn,0,sizeof sn);
+  pthread_mutex_lock(&pool->lock);
+  sn.source_sequence=pool->sequence; sn.flags=MA_PP_SNAPSHOT_FLAG_APPROXIMATE; sn.field_count=MA_PP_SNAPSHOT_FIELD_COUNT;
+  sn.cap_bytes=pool->cap; sn.promised_bytes=pool->promised; sn.taken_pages=pool->taken_pages; sn.taken_bytes=pool->taken_pages*pool->page_bytes;
+  sn.free_own_pages=pool->free_own; sn.borrowed_pages_outstanding=pool->borrowed_out; sn.pages_borrowed_total=pool->borrowed_total; sn.pages_returned_total=pool->returned_total;
+  sn.ensure_failures=pool->ensure_failures; sn.over_cap_failures=pool->over_cap_failures; sn.background_stops=pool->background_stops; sn.region_count=pool->region_count;
+  sn.state_virtual_reserved_pages=pool->page_bytes?pool->promised/pool->page_bytes:0; sn.state_permission_enabled_pages=pool->taken_pages;
+  sn.state_first_touched_pages=pool->st_touched; sn.state_resident_estimate_pages=pool->st_touched;
+  sn.state_logically_live_pages=pool->taken_pages-pool->st_pending; sn.state_pending_retire_pages=pool->st_pending; sn.state_actually_released_pages=pool->st_released;
+  sn.reclaimable_pages=pool->reclaimable; sn.reclaimable_bytes=pool->reclaimable*pool->page_bytes; sn.reclaim_acked_total_pages=pool->reclaim_acked;
+  sn.trim_ops=pool->trim_ops; sn.trim_pages_total=pool->trim_pages; sn.trim_latency_max_ns=pool->trim_max_ns;
+  for(int i=0;i<MA_PP_TRIM_BUCKETS;i++) sn.trim_latency_bucket[i]=pool->trim_bucket[i];
+  sn.bg_grants_issued=pool->bg_issued; sn.bg_ticks=pool->bg_ticks; sn.bg_pages_touched_total=pool->bg_pages; sn.bg_stops_expired=pool->bg_expired; sn.bg_stops_stale=pool->bg_stale;
+  pthread_mutex_unlock(&pool->lock);
+  pthread_mutex_lock(&pool->snap_lock); pool->snap=sn; pool->snap_valid=1; pthread_mutex_unlock(&pool->snap_lock);
+  return MA_PP_OK;
+}
+ma_pp_result_t ma_pp_pool_snapshot(ma_page_pool_t pool, ma_pp_snapshot_t *out){
+  if(!valid_pool(pool)||!out) return MA_PP_ERR_INVALID;
+  pthread_mutex_lock(&pool->snap_lock);
+  if(pool->snap_valid){ *out=pool->snap; } else { memset(out,0,sizeof *out); out->flags=MA_PP_SNAPSHOT_FLAG_APPROXIMATE; out->field_count=MA_PP_SNAPSHOT_FIELD_COUNT; }
+  pthread_mutex_unlock(&pool->snap_lock); return MA_PP_OK;
+}
+/* STRIX-C3: background first-touch grants. Issue validates the C1
+ * token (same refusal rules as keyed decommit) and stores the grant
+ * in the allocation slot; tick honours ONLY the stored chunk budget
+ * and deadline, so a forged grant copy cannot widen either. Each
+ * tick touches at most bg_chunk pages of the allocation (real
+ * read-modify-write of each page, value preserved), reporting them
+ * through the same touched counters as ma_pp_region_note_touched.
+ * Expiry or a stale generation stops FUTURE ticks; a tick already
+ * running completes its chunk. */
+ma_pp_result_t ma_pp_bg_touch_grant_issue(ma_page_pool_t pool, ma_pp_region_t region, ma_pp_alloc_token_t token, uint64_t chunk_budget_pages, uint64_t deadline_ns, ma_pp_bg_touch_grant_t *grant_out){
+  if(grant_out){ grant_out->allocation_id=0; grant_out->generation=0; grant_out->chunk_budget_pages=0; grant_out->deadline_ns=0; }
+  if(!valid_pool(pool)||!valid_region(region)||region->pool!=pool||!grant_out||chunk_budget_pages==0) return MA_PP_ERR_INVALID;
+  if(token.allocation_id==0||token.generation==0) return MA_PP_ERR_INVALID;
+  pthread_mutex_lock(&pool->lock);
+  if(token.allocation_id>pool->alloc_count){ pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_INVALID; }
+  struct ma_pp_alloc *a=&pool->allocs[token.allocation_id-1];
+  if(a->region && a->region!=region){ pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_INVALID; }
+  if(!a->live || a->generation!=token.generation){ pthread_mutex_unlock(&pool->lock); return MA_PP_ERR_STATE; }
+  a->bg_chunk=chunk_budget_pages; a->bg_deadline=deadline_ns; a->bg_active=1; pool->bg_issued++;
+  grant_out->allocation_id=token.allocation_id; grant_out->generation=token.generation; grant_out->chunk_budget_pages=chunk_budget_pages; grant_out->deadline_ns=deadline_ns;
+  pthread_mutex_unlock(&pool->lock); return MA_PP_OK;
+}
+ma_pp_result_t ma_pp_bg_touch_tick(ma_page_pool_t pool, const ma_pp_bg_touch_grant_t *grant, uint64_t now_ns, uint64_t *touched_out){
+  if(touched_out)*touched_out=0;
+  if(!valid_pool(pool)||!grant||grant->allocation_id==0||grant->generation==0) return MA_PP_ERR_INVALID;
+  struct ma_page_pool *p=pool; uint64_t n=0;
+  pthread_mutex_lock(&p->lock);
+  if(grant->allocation_id>p->alloc_count){ pthread_mutex_unlock(&p->lock); return MA_PP_ERR_INVALID; }
+  struct ma_pp_alloc *a=&p->allocs[grant->allocation_id-1];
+  if(!a->live || a->generation!=grant->generation || !a->bg_active){ p->bg_stale++; pthread_mutex_unlock(&p->lock); return MA_PP_ERR_STATE; } /* stale grant touches nothing */
+  if(now_ns>a->bg_deadline){ a->bg_active=0; p->bg_expired++; pthread_mutex_unlock(&p->lock); return MA_PP_ERR_STATE; } /* expiry stops future work */
+  struct ma_pp_region *r=a->region; uint64_t pb=p->page_bytes;
+  for(uint64_t i=0;i<r->page_count && n<a->bg_chunk;i++){
+    if(r->page_alloc[i]!=grant->allocation_id||!r->committed[i]||r->pending[i]||r->touched[i]) continue;
+    volatile char *c=(volatile char*)r->base+i*pb; *c=*c; /* real first touch, contents preserved */
+    r->touched[i]=1; r->touched_pages++; p->st_touched++; n++;
+  }
+  p->bg_ticks++; p->bg_pages+=n;
+  int more=0; for(uint64_t i=0;i<r->page_count;i++) if(r->page_alloc[i]==grant->allocation_id&&r->committed[i]&&!r->pending[i]&&!r->touched[i]){ more=1; break; }
+  if(!more) a->bg_active=0; /* grant complete */
+  bump(p); pthread_mutex_unlock(&p->lock);
+  if(touched_out)*touched_out=n;
+  return MA_PP_OK;
 }
