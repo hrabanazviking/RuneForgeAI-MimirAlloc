@@ -104,6 +104,21 @@ endif
 LIBOBJS = $(BUILD)/mimir_alloc.o $(BUILD)/mimir_core.o \
           $(BUILD)/mimir_platform.o $(BUILD)/mimir_arena.o
 
+# ALLFIX H3 (PORT_AUDIT_BUILD H3): build stamp. Objects carry
+# no arch/compiler stamp in the old tree, so a CC/CFLAGS/arch
+# switch silently reused stale objects. The stamp records
+# CC + CFLAGS + target triplet in $(BUILD)/.build-stamp;
+# LIBOBJS depend on it and the recipe rewrites it ONLY when
+# the content changes, so a stamp change rebuilds the library
+# objects and an unchanged stamp rebuilds nothing.
+BUILD_STAMP = $(BUILD)/.build-stamp
+FORCE:
+.PHONY: FORCE
+$(BUILD_STAMP): FORCE | $(BUILD)
+	@printf '%s|%s|%s\n' '$(CC)' '$(CFLAGS)' '$(shell $(CC) -dumpmachine 2>/dev/null)' > $@.tmp; \
+	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+$(LIBOBJS): $(BUILD_STAMP)
+
 all: $(BUILD)/test_smoke $(BUILD)/test_core $(BUILD)/test_b007 $(BUILD)/test_c005 $(BUILD)/test_c006 $(BUILD)/test_c007 $(BUILD)/test_c008 $(BUILD)/test_d004
 
 $(BUILD):
@@ -183,7 +198,7 @@ test-c007: $(BUILD)/test_c007
 	./$(BUILD)/test_c007
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf build build-debug build-hardened
 
 .PHONY: all test test-c007 test-d003 test-d004 test-d005 test-d006 test-d007 test-d008 clean
 
@@ -306,6 +321,7 @@ test-e002: $(BUILD)/test_e002
 	./$(BUILD)/test_e002
 
 .PHONY: lib test-e002
+
 
 # E-003: static library + static/dynamic link-route proof -
 # the archive target under build/libmimiralloc.a packages
