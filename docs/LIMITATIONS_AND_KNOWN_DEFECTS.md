@@ -157,12 +157,12 @@ First among equals, as the assignment directs:
   observed - every unlock call discards its status. A failed unlock
   would wedge every later call with no counter, no report, and no
   termination. Low likelihood, high opacity. Owed: a post-unlock
-  failure tally or a documented ruling accepting the posture.
+  failure tally or a documented ruling accepting the posture. **Records correction (2026-12-21, all-fixes campaign E4): CLOSED-BY-EVIDENCE** - the tally was implemented by Z-064 (post-unlock failure tally; see the 'Changed on the Z13 line' section below, 'D-01 and D-02 ADDRESSED') and proven again in the all-fixes campaign (SMALL-ITEMS Item 1: test-z064 19/0 PASS). The entry above stands as the register's point-in-time record at its stated base.
 - D-02 INC-M002-02 (Invariant 9 GAP, reporting only): silent
   lock-failure courses - free on lock failure returns silently with
   the block live (safe), and drain/trim return 0 on lock failure,
   indistinguishable from nothing retained. No ownership is ever
-  lost; only the reporting leg is unmet.
+  lost; only the reporting leg is unmet. **Records correction (2026-12-21, all-fixes campaign E4): CLOSED-BY-EVIDENCE** - the reporting leg was met by Z-065 under Decision-Ledger D-010 (drain/trim/free lock-failure tallies; see 'D-01 and D-02 ADDRESSED' below) and proven again in the all-fixes campaign (SMALL-ITEMS Item 1: test-z065 561/0 PASS). The entry above stands as the point-in-time record at its stated base.
 
 Standing register (every still-open INC the sweep found in the
 banked record, grouped; citation chains deduplicated by INC
