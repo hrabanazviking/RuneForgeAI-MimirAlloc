@@ -3131,15 +3131,29 @@ static int span_header_is_live(const struct mimir_span_header *span)
  * applied exactly once, which refusing the free broke.
  * Allocation-side callers keep the strict form.
  */
+/* FIX-J006: the identity half of the span validators --
+ * the fields that name WHAT a span is (magic, state,
+ * self-base, header offset, class index<->size agreement),
+ * without the length/count relations. Shared by
+ * span_header_is_live_for_free below and by the courses
+ * that must know they are looking at the span they think
+ * they are before trusting any other field of it (the
+ * Z-029 bin-hit serve check). */
+static int span_identity_is_live(
+    const struct mimir_span_header *span)
+{
+    return span->magic == MIMIR_SPAN_MAGIC &&
+           span->state == MIMIR_STATE_LIVE &&
+           span->mapping_base == (const void *)span &&
+           span->usable_offset == MIMIR_SPAN_HEADER_SIZE &&
+           span->class_index < MIMIR_SMALL_CLASS_COUNT &&
+           span->class_size == mimir_class_sizes[span->class_index];
+}
+
 static int span_header_is_live_for_free(
     const struct mimir_span_header *span)
 {
-    if (!(span->magic == MIMIR_SPAN_MAGIC &&
-          span->state == MIMIR_STATE_LIVE &&
-          span->mapping_base == (const void *)span &&
-          span->usable_offset == MIMIR_SPAN_HEADER_SIZE &&
-          span->class_index < MIMIR_SMALL_CLASS_COUNT &&
-          span->class_size == mimir_class_sizes[span->class_index])) {
+    if (!span_identity_is_live(span)) {
         return 0;
     }
     if (!span_length_is_true(span) ||
@@ -3841,8 +3855,13 @@ static size_t empty_spans_of_class_locked(size_t class_index)
 #endif
     struct mimir_span_header *span = mimir_span_head;
     size_t count = 0;
+    size_t steps = 0;
+    const size_t bound = mimir_live_spans; /* FIX-J006 bound */
 
     while (span != NULL) {
+        if (++steps > bound) {
+            break;
+        }
         if (span->class_index == class_index &&
             span->live_count == 0
 #ifdef MIMIR_DEBUG
@@ -3871,12 +3890,24 @@ static size_t empty_spans_of_class_locked(size_t class_index)
  * guard the definition to match, so a MIMIR_DEBUG build
  * (test-j005) no longer fails -Werror=unused-function. */
 #if !defined(MIMIR_DEBUG) && !defined(MIMIR_LOCK_SHARD)
+/* FIX-J006: the walk carries the J-006 counter bound (a
+ * valid registry holds exactly mimir_live_spans nodes,
+ * captured at entry; nodes only leave during a walk, so
+ * no valid walk is cut). On breach the registry is
+ * provably corrupt and the walk returns SIZE_MAX, a
+ * verdict no retention comparison may mistake for a
+ * count: callers must refuse on it, never release. */
 static size_t settleable_spans_of_class_locked(size_t class_index)
 {
     struct mimir_span_header *span = mimir_span_head;
     size_t count = 0;
+    size_t steps = 0;
+    const size_t bound = mimir_live_spans;
 
     while (span != NULL) {
+        if (++steps > bound) {
+            return SIZE_MAX;
+        }
         if (span->class_index == class_index &&
             span_header_is_live(span) &&
             span->live_count == 0) {
@@ -3898,8 +3929,13 @@ static size_t empty_spans_of_class_arena_locked(
 {
     struct mimir_span_header *span = mimir_span_head;
     size_t count = 0;
+    size_t steps = 0;
+    const size_t bound = mimir_live_spans; /* FIX-J006 bound */
 
     while (span != NULL) {
+        if (++steps > bound) {
+            break;
+        }
         if (span->class_index == class_index &&
             span->live_count == 0 &&
             tls_binned_count_locked(span) == 0 &&
@@ -4593,8 +4629,13 @@ static struct mimir_span_header *placement_select_locked(
 #ifdef MIMIR_PLACEMENT_BESTFIT
     struct mimir_span_header *best = NULL;
     size_t best_free = (size_t)-1;
+    size_t steps = 0;
+    const size_t bound = mimir_live_spans; /* FIX-J006 bound */
 
     while (span != NULL) {
+        if (++steps > bound) {
+            break;
+        }
         if (span->class_index == class_index &&
             span_header_is_live(span) && span_can_serve(span)
 #ifdef MIMIR_ARENA_CCD
@@ -4620,7 +4661,13 @@ static struct mimir_span_header *placement_select_locked(
     }
     span = best;
 #else /* MIMIR_PLACEMENT_FIRSTFIT */
+    {
+    size_t steps = 0;
+    const size_t bound = mimir_live_spans; /* FIX-J006 bound */
     while (span != NULL) {
+        if (++steps > bound) {
+            break;
+        }
         if (span->class_index == class_index &&
             span_header_is_live(span) && span_can_serve(span)
 #ifdef MIMIR_ARENA_CCD
@@ -4630,6 +4677,7 @@ static struct mimir_span_header *placement_select_locked(
             break;
         }
         span = span->list_next;
+    }
     }
 #endif
     if (span == NULL) {
@@ -4690,7 +4738,14 @@ static void *small_alloc_locked(size_t size, int zero_user,
     if (span == NULL || !span_header_is_live(span) ||
         !span_can_serve(span)) {
         span = mimir_span_head;
+        {
+        size_t steps = 0;
+        const size_t bound = mimir_live_spans; /* FIX-J006 */
         while (span != NULL) {
+            if (++steps > bound) {
+                span = NULL;
+                break;
+            }
             if (span->class_index == class_index &&
                 span_header_is_live(span) && span_can_serve(span)
 #ifdef MIMIR_ARENA_CCD
@@ -4700,6 +4755,7 @@ static void *small_alloc_locked(size_t size, int zero_user,
                 break;
             }
             span = span->list_next;
+        }
         }
         if (span == NULL) {
             span = span_acquire_locked(class_index);
@@ -4942,9 +4998,17 @@ int mimir_core_debug_verify_all(void)
         return -1;
     }
     span = mimir_span_head;
+    {
+    size_t steps = 0;
+    const size_t bound = mimir_live_spans; /* FIX-J006 bound */
     while (span != NULL) {
         size_t idx;
         size_t cap;
+
+        if (++steps > bound) {
+            bad += 1;
+            break;
+        }
 
         if (!span_header_is_live(span)) {
             bad += 1;
@@ -4962,8 +5026,12 @@ int mimir_core_debug_verify_all(void)
                 idx * mimir_dbg_stride(span->class_size));
             void *node = span->free_head;
             int on_free = 0;
+            size_t nodes = 0;
 
             while (node != NULL) {
+                if (++nodes > span->carve_count) {
+                    break; /* FIX-J006: bounded walk */
+                }
                 if (node == obj) {
                     on_free = 1;
                     break;
@@ -4976,6 +5044,7 @@ int mimir_core_debug_verify_all(void)
             }
         }
         span = span->list_next;
+    }
     }
     (void)core_global_unlock();
     return bad;
@@ -5521,6 +5590,17 @@ struct tls_state {
      * blocks whose pending units it converts. */
     uint8_t bin_settled[MIMIR_TLS_CLASS_COUNT]
                        [MIMIR_TLS_BIN_CAPACITY];
+    /* FIX-J006: per-entry source of a binned block, as
+     * reported by tls_take_one_locked: 1 when the block
+     * entered the bin as a fresh carve (never handed
+     * out), 0 when it is free-list stock (popped from a
+     * span list at refill) or a freed block (free/retire
+     * pushes). Read only on the bin-hit validation path:
+     * a span whose free_head is corrupt serves, per
+     * span_can_serve's rule, by carving only -- in bin
+     * residence that is exactly its carve-sourced stock. */
+    uint8_t bin_carved[MIMIR_TLS_CLASS_COUNT]
+                      [MIMIR_TLS_BIN_CAPACITY];
     uint64_t hits;
     uint64_t misses;
     uint64_t refills;
@@ -5850,7 +5930,8 @@ static struct mimir_span_header *tls_find_span_locked(
  * from the span free list into a bin). Mirrors the span
  * choice of small_alloc_locked. */
 static void *tls_take_one_locked(
-    size_t class_index, struct mimir_span_header **out_span)
+    size_t class_index, struct mimir_span_header **out_span,
+    int *out_carved)
 {
 #ifdef MIMIR_ARENA_CCD
     /* Z-037: the Wave-4 cache refills from the calling
@@ -5880,7 +5961,14 @@ static void *tls_take_one_locked(
     if (span == NULL || !span_header_is_live(span) ||
         !span_can_serve(span)) {
         span = mimir_span_head;
+        {
+        size_t steps = 0;
+        const size_t bound = mimir_live_spans; /* FIX-J006 */
         while (span != NULL) {
+            if (++steps > bound) {
+                span = NULL;
+                break;
+            }
             if (span->class_index == class_index &&
                 span_header_is_live(span) &&
                 span_can_serve(span)
@@ -5891,6 +5979,7 @@ static void *tls_take_one_locked(
                 break;
             }
             span = span->list_next;
+        }
         }
         if (span == NULL) {
             span = span_acquire_locked(class_index);
@@ -5905,11 +5994,17 @@ static void *tls_take_one_locked(
         span_free_node_valid(span, span->free_head)) {
         obj = span->free_head;
         span->free_head = *(void **)obj;
+        if (out_carved != NULL) {
+            *out_carved = 0; /* FIX-J006: free-list stock */
+        }
     } else {
         obj = (void *)((unsigned char *)span->mapping_base +
                        MIMIR_SPAN_HEADER_SIZE +
                        span->carve_count * span->class_size);
         span->carve_count += 1;
+        if (out_carved != NULL) {
+            *out_carved = 1; /* FIX-J006: fresh carve */
+        }
     }
 #if MIMIR_DFREE_POISON_ON
     /* Z-070: every block that enters a bin is poisoned
@@ -5945,13 +6040,20 @@ static int tls_existing_span_can_serve_locked(size_t class_index)
         return 1;
     }
     span = mimir_span_head;
+    {
+    size_t steps = 0;
+    const size_t bound = mimir_live_spans; /* FIX-J006 bound */
     while (span != NULL) {
+        if (++steps > bound) {
+            break;
+        }
         if (span->class_index == class_index &&
             span_header_is_live(span) &&
             span_can_serve(span)) {
             return 1;
         }
         span = span->list_next;
+    }
     }
     return 0;
 }
@@ -5960,6 +6062,7 @@ static int tls_existing_span_can_serve_locked(size_t class_index)
 static size_t tls_refill_locked(size_t class_index)
 {
     void *taken[MIMIR_TLS_BATCH];
+    uint8_t taken_carved[MIMIR_TLS_BATCH]; /* FIX-J006 */
     size_t moved = 0;
     size_t i;
     uint64_t self = tls_self_bits();
@@ -5983,17 +6086,31 @@ static size_t tls_refill_locked(size_t class_index)
         }
 #endif
         struct mimir_span_header *span = NULL;
-        void *obj = tls_take_one_locked(class_index, &span);
+        int carved = 0;
+        void *obj = tls_take_one_locked(class_index, &span,
+                                        &carved);
         if (obj == NULL) {
             break;
         }
         tally_add(span, 1);
         (void)tls_owner_set(obj, self, span);
+        taken_carved[moved] = (uint8_t)carved;
         taken[moved++] = obj;
     }
     for (i = moved; i-- > 0;) {
+#if !defined(MIMIR_OOL_META)
+        /* FIX-J006: the bin link-word invariant -- a block
+         * entering a bin carries a cleared in-band link
+         * word (see tls_free_local). A taken block's word
+         * still holds its free-list successor here; the
+         * take has already advanced the list past it. */
+        *(void **)taken[i] = NULL;
+#endif
         tls.bins[class_index][tls.bin_len[class_index]] =
             taken[i];
+        tls.bin_carved[class_index]
+                      [tls.bin_len[class_index]] =
+            taken_carved[i]; /* FIX-J006 */
         tls.bin_settled[class_index]
                        [tls.bin_len[class_index]] = 0;
         tls.bin_len[class_index]++;
@@ -6086,6 +6203,11 @@ static void tls_drain_batch_locked(size_t class_index)
             (size_t)(tls.bin_len[class_index] -
                      (uint8_t)MIMIR_TLS_BATCH) *
                 sizeof(void *));
+    memmove(&tls.bin_carved[class_index][0],
+            &tls.bin_carved[class_index][MIMIR_TLS_BATCH],
+            (size_t)(tls.bin_len[class_index] -
+                     (uint8_t)MIMIR_TLS_BATCH) *
+                sizeof(uint8_t)); /* FIX-J006 */
     memmove(&tls.bin_settled[class_index][0],
             &tls.bin_settled[class_index][MIMIR_TLS_BATCH],
             (size_t)(tls.bin_len[class_index] -
@@ -6290,7 +6412,12 @@ static void tls_retire_locked(
     if (tls.bin_len[class_index] >= MIMIR_TLS_BIN_CAPACITY) {
         tls_drain_batch_locked(class_index);
     }
+#if !defined(MIMIR_OOL_META)
+    *(void **)ptr = NULL; /* FIX-J006: bin link-word invariant */
+#endif
     tls.bins[class_index][tls.bin_len[class_index]] = ptr;
+    tls.bin_carved[class_index][tls.bin_len[class_index]] =
+        0; /* FIX-J006: a freed block is list stock */
     tls.bin_settled[class_index][tls.bin_len[class_index]] =
         0;
     tls.bin_len[class_index] += 1;
@@ -6350,6 +6477,58 @@ static void tls_unload_drain(void)
 }
 /* ---- entry-point paths ---------------------------------- */
 
+/* FIX-J006: rotate one class bin so its top entry is the
+ * topmost carve-sourced block of `span` (see bin_carved):
+ * the entries above it keep their relative order, and
+ * their settled/carved bits move with them. Returns 1
+ * when such a block was found (the bin top is then
+ * servable carve stock of the span), 0 when the bin
+ * holds no carve stock of the span. Lock-free: the bin
+ * and the owner records it consults are the calling
+ * thread's own. */
+static int j006_bin_rotate_carve_stock(
+    size_t class_index, struct mimir_span_header *span)
+{
+    size_t n = tls.bin_len[class_index];
+    size_t k;
+    for (k = 0; k < n; k++) {
+        size_t idx = n - 1 - k;
+        void *cand = tls.bins[class_index][idx];
+        struct mimir_span_header *cspan = NULL;
+        uint64_t cowner;
+        void *tblock;
+        uint8_t tsettled;
+        uint8_t tcarved;
+        if (!tls.bin_carved[class_index][idx]) {
+            continue;
+        }
+        if (!tls_owner_get(cand, &cowner, &cspan) ||
+            cspan != span) {
+            continue;
+        }
+        if (idx == n - 1) {
+            return 1; /* already on top */
+        }
+        tblock = cand;
+        tsettled = tls.bin_settled[class_index][idx];
+        tcarved = tls.bin_carved[class_index][idx];
+        memmove(&tls.bins[class_index][idx],
+                &tls.bins[class_index][idx + 1],
+                (n - 1 - idx) * sizeof(void *));
+        memmove(&tls.bin_settled[class_index][idx],
+                &tls.bin_settled[class_index][idx + 1],
+                (n - 1 - idx) * sizeof(uint8_t));
+        memmove(&tls.bin_carved[class_index][idx],
+                &tls.bin_carved[class_index][idx + 1],
+                (n - 1 - idx) * sizeof(uint8_t));
+        tls.bins[class_index][n - 1] = tblock;
+        tls.bin_settled[class_index][n - 1] = tsettled;
+        tls.bin_carved[class_index][n - 1] = tcarved;
+        return 1;
+    }
+    return 0;
+}
+
 /* Small allocation through the cache (malloc / calloc).
  * Handles the full failure reporting of the entry points
  * it serves, exactly as the legacy bodies do (J-002 note
@@ -6364,6 +6543,101 @@ static void *tls_alloc(size_t size, int zero_user,
     int op = is_calloc ? MIMIR_DIAG_OP_CALLOC
                        : MIMIR_DIAG_OP_MALLOC;
     tls_ensure_init();
+#ifndef MIMIR_OOL_META
+    if (tls.bin_len[class_index] > 0) {
+        /* FIX-J006: bin-hit serve validation. The top
+         * block's span (its owner record) must still be
+         * the span it was binned under: its identity
+         * intact and its free_head NULL or a valid node.
+         * A span corrupted after the block was binned is
+         * NOT re-served from the bin (test-j006 probes 12
+         * and 21); the allocation takes a locked slow
+         * serve through tls_take_one_locked, which serves
+         * only spans passing span_header_is_live +
+         * span_can_serve -- carving past a corrupt head,
+         * bypassing a corrupt span for a fresh one -- and
+         * the handout is accounted under the lock exactly
+         * as the miss course accounts it. Valid spans
+         * never take this path: publication and the free
+         * courses maintain both properties. */
+        void *peek =
+            tls.bins[class_index][tls.bin_len[class_index] - 1];
+        struct mimir_span_header *pspan = NULL;
+        uint64_t powner;
+        if (tls_owner_get(peek, &powner, &pspan) &&
+            pspan != NULL &&
+            (!span_identity_is_live(pspan) ||
+             (pspan->free_head != NULL &&
+              !span_free_node_valid(pspan, pspan->free_head)))) {
+            /* FIX-J006: identity intact, free_head corrupt
+             * only: the span serves by carving only
+             * (span_can_serve's rule) -- in bin residence
+             * that is its carve-sourced stock. Rotate it
+             * to the bin top and let the ordinary hit
+             * below serve it; only when the bin holds no
+             * carve stock of the span does the locked
+             * slow serve run. */
+            if (span_identity_is_live(pspan) &&
+                j006_bin_rotate_carve_stock(class_index,
+                                            pspan)) {
+                /* bin top rotated: fall through to hit */
+            } else {
+            void *obj = NULL;
+            struct mimir_span_header *tspan = NULL;
+#ifndef MIMIR_LOCK_SHARD
+            if (mimir_platform_global_lock() ==
+                MIMIR_PLATFORM_OK) {
+                tls_flush_locked();
+                obj = tls_take_one_locked(class_index, &tspan,
+                                          NULL);
+                if (obj != NULL) {
+                    (void)tls_owner_set(obj, tls_self_bits(),
+                                        tspan);
+                    tls_account_publication_locked(
+                        tspan, size, class_size);
+                }
+                (void)core_global_unlock();
+            }
+#else /* MIMIR_LOCK_SHARD */
+            shard_flush_phase();
+            if (mimir_platform_shard_lock(
+                    shard_of_class(class_index)) ==
+                MIMIR_PLATFORM_OK) {
+                mimir_shard_hint = shard_of_class(class_index);
+                tls_flush_locked();
+                obj = tls_take_one_locked(class_index, &tspan,
+                                          NULL);
+                if (obj != NULL) {
+                    (void)tls_owner_set(obj, tls_self_bits(),
+                                        tspan);
+                    tls_account_publication_locked(
+                        tspan, size, class_size);
+                }
+                (void)core_shard_unlock(
+                    shard_of_class(class_index));
+            }
+#endif /* MIMIR_LOCK_SHARD */
+            if (obj == NULL) {
+                mimir_stats_note_failure();
+                mimir_core_diag_report(
+                    op, MIMIR_DIAG_CAUSE_INTERNAL,
+                    (uint64_t)size);
+                return NULL;
+            }
+            tls.misses += 1;
+            if (zero_user) {
+                memset(obj, 0, class_size);
+            }
+            if (is_calloc) {
+                tls.calloc_served += 1;
+            }
+            __atomic_fetch_add(&mimir_audit_small_alloc, 1UL,
+                               __ATOMIC_RELAXED);
+            return obj;
+            }
+        }
+    }
+#endif /* !MIMIR_OOL_META */
     if (tls.bin_len[class_index] > 0) {
         /* Cache hit: no lock, no shared-written state
          * beyond the audit atomic. */
@@ -6572,7 +6846,12 @@ static size_t settleable_effective_spans_of_class_locked(
 {
     struct mimir_span_header *span = mimir_span_head;
     size_t count = 0;
+    size_t steps = 0;
+    const size_t bound = mimir_live_spans;
     while (span != NULL) {
+        if (++steps > bound) {
+            return SIZE_MAX; /* FIX-J006: corrupt registry */
+        }
         if (span->class_index == class_index &&
             span_header_is_live(span) &&
             span_effective_live(span) == 0) {
@@ -6581,6 +6860,85 @@ static size_t settleable_effective_spans_of_class_locked(
         span = span->list_next;
     }
     return count;
+}
+
+/* FIX-J006: validation of the Z-029 owner-record free
+ * course (docs/FIX_J006_OWNER_COURSE_VALIDATION.md). The
+ * owner course used to bin a same-thread small free with
+ * NO span-header validation at all: a span corrupted after
+ * publication freed "successfully" and was re-served, the
+ * regression the J-006 contract grades in test-j006 probes
+ * 12-18, 21 and 22. The checks below are the central
+ * course's own per-span checks (find_span_mode_locked's,
+ * minus the registry walk and the free-list walk), applied
+ * to the owner record's span directly: O(1), lock-free,
+ * read-only. On any failure the caller refuses the free
+ * silently in the J-006 posture -- the block stays LIVE,
+ * no counter moves, and the corrupt span is quarantined
+ * from re-service through this course; a header restored
+ * to validity validates cleanly again.
+ *
+ * 1. span_header_is_live_for_free: the Z-043 free-path
+ *    validator (magic/state/base/offset, class agreement,
+ *    Z-066 true length, usable relation, carve bound).
+ * 2. Position: ptr is a carved object start of this span
+ *    under the header's own class geometry.
+ * 3. Free-head shape: free_head is NULL or a valid free
+ *    node of this span (never dereferenced here).
+ * 4. Bin link-word scan: every block this thread holds in
+ *    its bin for this span carries the cleared link word
+ *    maintained at bin push; a forged word (a free-list
+ *    cycle written through a bin-held block) refuses
+ *    frees into the span until the stock is clean. A
+ *    span is exactly one page (Z-066), so a binned
+ *    block's span is its page base under the span's own
+ *    (already validated) mapping_length. */
+static int j006_owner_free_span_ok(void *ptr,
+                                   struct mimir_span_header *span)
+{
+    if (!span_header_is_live_for_free(span)) {
+        return 0;
+    }
+#if !defined(MIMIR_OOL_META)
+    {
+        uintptr_t base = (uintptr_t)span->mapping_base;
+        uintptr_t target = (uintptr_t)ptr;
+        size_t offset;
+        size_t index;
+        size_t ci;
+        size_t j;
+
+        if (target < base + MIMIR_SPAN_HEADER_SIZE ||
+            target >= base + span->mapping_length) {
+            return 0;
+        }
+        offset = (size_t)(target -
+                          (base + MIMIR_SPAN_HEADER_SIZE));
+        if (offset % span->class_size != 0) {
+            return 0; /* interior: not an object start */
+        }
+        index = offset / span->class_size;
+        if (index >= span->carve_count) {
+            return 0; /* uncarved tail area */
+        }
+        if (span->free_head != NULL &&
+            !span_free_node_valid(span, span->free_head)) {
+            return 0;
+        }
+        ci = (size_t)span->class_index;
+        for (j = 0; j < tls.bin_len[ci]; j++) {
+            void *b = tls.bins[ci][j];
+            if ((struct mimir_span_header *)
+                    ((uintptr_t)b &
+                     ~(uintptr_t)(span->mapping_length - 1)) ==
+                    span &&
+                *(void **)b != NULL) {
+                return 0;
+            }
+        }
+    }
+#endif /* !MIMIR_OOL_META */
+    return 1;
 }
 
 static void tls_free_local(void *ptr,
@@ -6718,8 +7076,60 @@ static void tls_free_local(void *ptr,
                 }
             }
         }
+#if !defined(MIMIR_LOCK_SHARD)
+        /* FIX-J006 pre-binning judge: when this free would
+         * settle (its pending -1 makes the span's effective
+         * live count reach 0 -- the same condition under
+         * which the settle tail below already takes the
+         * lock, so no new lock appears on any path), run
+         * the settle judges' registry walks BEFORE the
+         * block is binned. A SIZE_MAX verdict proves the
+         * span registry corrupt (test-j006 probe 23: the
+         * head link self-cycled, and the unbounded walk
+         * was the hang): roll the pending unit back and
+         * refuse the free -- the block stays exactly LIVE,
+         * unbinned and uncounted. (Probe 24's wild link
+         * faults inside the same walk, as its grade
+         * expects: INC-J006-01 stands.) */
+        if (settled_pend && pend_delta < 0 &&
+            span_effective_live(span) <= 0) {
+            int j006_corrupt = 0;
+            if (mimir_platform_global_lock() ==
+                MIMIR_PLATFORM_OK) {
+                if (settleable_effective_spans_of_class_locked(
+                        class_index) == SIZE_MAX ||
+                    settleable_spans_of_class_locked(
+                        class_index) == SIZE_MAX) {
+                    j006_corrupt = 1;
+                }
+                (void)core_global_unlock();
+            }
+            if (j006_corrupt) {
+                (void)tls_pending_add(span, 1);
+                return;
+            }
+        }
+#endif /* !MIMIR_LOCK_SHARD */
+#if !defined(MIMIR_OOL_META)
+        /* FIX-J006: the bin link-word invariant -- a block
+         * held in a TLS bin is free stock whose in-band
+         * link word (its first 8 bytes) no course reads:
+         * drains overwrite it (tls_return_one_locked) and
+         * the Z-070 poison range starts past it by design.
+         * Clearing it at every bin push makes the word a
+         * maintained invariant, so a later write into a
+         * bin-held block's link word -- the shape of a
+         * free-list cycle being forged through the bin --
+         * is detectable by the checker and by the owner
+         * free course (docs/FIX_J006_OWNER_COURSE_
+         * VALIDATION.md). */
+        *(void **)ptr = NULL;
+#endif
         tls.bins[class_index][tls.bin_len[class_index]] =
             ptr;
+        tls.bin_carved[class_index]
+                      [tls.bin_len[class_index]] =
+            0; /* FIX-J006: a freed block is list stock */
         tls.bin_settled[class_index]
                        [tls.bin_len[class_index]] =
             (uint8_t)settled_pend;
@@ -6765,14 +7175,23 @@ static void tls_free_local(void *ptr,
              * (test-z067 leg_sweep). A candidate that will
              * merely join the retained set now leaves every
              * counter exactly as traffic left it. */
-            if (span_header_is_live(span) &&
-                span_effective_live(span) == 0 &&
-                settleable_effective_spans_of_class_locked(
-                    (size_t)span->class_index) >
-                    mimir_retention_bound) {
-                tls_flush_locked();
+            {
+                size_t j006_eff =
+                    settleable_effective_spans_of_class_locked(
+                        (size_t)span->class_index);
+                if (span_header_is_live(span) &&
+                    span_effective_live(span) == 0 &&
+                    j006_eff != SIZE_MAX &&
+                    j006_eff > mimir_retention_bound) {
+                    tls_flush_locked();
+                }
             }
+            {
+                size_t j006_settleable =
+                    settleable_spans_of_class_locked(
+                        (size_t)span->class_index);
             if (span_header_is_live(span) &&
+                j006_settleable != SIZE_MAX &&
                 span->live_count == 0 &&
                 /* STAGE-A2: drain only when settling this
                  * span can actually retire it: the class
@@ -6787,10 +7206,9 @@ static void tls_free_local(void *ptr,
                  * must not launder a within-bound span
                  * into a reclaimable one (test-z079 leg 6
                  * is the recorded witness). */
-                settleable_spans_of_class_locked(
-                    (size_t)span->class_index) >
-                    mimir_retention_bound) {
+                j006_settleable > mimir_retention_bound) {
                 (void)tls_drain_all_locked(1);
+            }
             }
             (void)core_global_unlock();
         }
@@ -6932,8 +7350,13 @@ static size_t trim_some_filtered_locked(size_t max_spans,
 #endif
             struct mimir_span_header *span = mimir_span_head;
             struct mimir_span_header *victim = NULL;
+            size_t steps = 0;
+            const size_t bound = mimir_live_spans;
 
             while (span != NULL) {
+                if (++steps > bound) {
+                    break; /* FIX-J006: bounded walk */
+                }
                 if (span->class_index == class_index &&
                     span->live_count == 0 &&
                     /* MA5-W12: in the filtered (admission
@@ -7012,8 +7435,13 @@ static void shed_some_locked(uint32_t arena_id, size_t max_bytes,
 #endif
             struct mimir_span_header *span = mimir_span_head;
             struct mimir_span_header *victim = NULL;
+            size_t steps = 0;
+            const size_t bound = mimir_live_spans;
 
             while (span != NULL) {
+                if (++steps > bound) {
+                    break; /* FIX-J006: bounded walk */
+                }
                 if (span->class_index == class_index &&
                     span->live_count == 0
 #ifdef MIMIR_DEBUG
@@ -7063,7 +7491,13 @@ static void retained_snapshot_arena_locked(uint32_t arena_id,
         mimir_shard_hint = sh;
 #endif
     span = mimir_span_head;
+    {
+    size_t steps = 0;
+    const size_t bound = mimir_live_spans; /* FIX-J006 bound */
     while (span != NULL) {
+        if (++steps > bound) {
+            break;
+        }
         if (span->live_count == 0
 #ifdef MIMIR_DEBUG
             && debug_span_quarantine_count_locked(span) == 0
@@ -7072,6 +7506,7 @@ static void retained_snapshot_arena_locked(uint32_t arena_id,
             bytes += span->mapping_length;
         }
         span = span->list_next;
+    }
     }
 #ifdef MIMIR_LOCK_SHARD
     } /* for sh */
@@ -7692,15 +8127,30 @@ int mimir_core_arena_destroy(uint32_t arena_id)
     /* Live blocks refuse the destroy: NOTHING is released
      * on this path (the defined error return). */
     desc = mimir_registry_head;
+    {
+    size_t dsteps = 0;
+    const size_t dbound = mimir_live_mappings;
     while (desc != NULL) {
+        if (++dsteps > dbound) {
+            (void)core_global_unlock();
+            return -1; /* FIX-J006: corrupt registry */
+        }
         if (uarena_of_key(desc) == arena_id) {
             (void)core_global_unlock();
             return -1;
         }
         desc = desc->list_next;
     }
+    }
     span = mimir_span_head;
+    {
+    size_t steps = 0;
+    const size_t bound = mimir_live_spans; /* FIX-J006 bound */
     while (span != NULL) {
+        if (++steps > bound) {
+            (void)core_global_unlock();
+            return -1; /* corrupt registry: refuse */
+        }
         if (uarena_of_key(span) == arena_id &&
             span->live_count > 0) {
             (void)core_global_unlock();
@@ -7708,14 +8158,20 @@ int mimir_core_arena_destroy(uint32_t arena_id)
         }
         span = span->list_next;
     }
+    }
     /* Empty arena: release its retained spans through the
      * existing release path (span_release_locked, the one
      * trim/drain release operation) and its pooled
      * mappings through the pool's release operation. */
     for (;;) {
         struct mimir_span_header *victim = NULL;
+        size_t steps = 0;
+        const size_t bound = mimir_live_spans;
         span = mimir_span_head;
         while (span != NULL) {
+            if (++steps > bound) {
+                break; /* FIX-J006: bounded walk */
+            }
             if (uarena_of_key(span) == arena_id &&
                 span->live_count == 0) {
                 victim = span;
@@ -7900,7 +8356,12 @@ size_t mimir_core_arena_reclaim_cached(uint32_t arena_id)
     for (;;) {
         struct mimir_span_header *victim = NULL;
         struct mimir_span_header *span = mimir_span_head;
+        size_t steps = 0;
+        const size_t bound = mimir_live_spans;
         while (span != NULL) {
+            if (++steps > bound) {
+                break; /* FIX-J006: bounded walk */
+            }
             if (uarena_of_key(span) == arena_id &&
                 span->live_count == 0) {
                 victim = span;
@@ -8104,7 +8565,13 @@ static void retained_snapshot_locked(size_t *out_spans,
 #endif
     span = mimir_span_head;
 
+    {
+    size_t steps = 0;
+    const size_t bound = mimir_live_spans; /* FIX-J006 bound */
     while (span != NULL) {
+        if (++steps > bound) {
+            break;
+        }
         if (span->live_count == 0
 #ifdef MIMIR_DEBUG
             /* J-005: Q-RETAINED counts the retention cache
@@ -8117,6 +8584,7 @@ static void retained_snapshot_locked(size_t *out_spans,
             bytes += span->mapping_length;
         }
         span = span->list_next;
+    }
     }
 #ifdef MIMIR_LOCK_SHARD
     } /* for sh */
@@ -8804,8 +9272,14 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
     { size_t sh; for (sh = 0; sh < MIMIR_SHARD_COUNT; sh++) { mimir_shard_hint = sh;
 #endif
     span = mimir_span_head;
+    {
+    size_t steps = 0;
+    const size_t bound = mimir_live_spans; /* FIX-J006 bound */
     while (span != NULL) {
         size_t idx = (size_t)span->class_index;
+        if (++steps > bound) {
+            break;
+        }
         if (idx < MIMIR_SMALL_CLASS_COUNT) {
             out->span_total_spans[idx] += 1;
             out->span_live_objects[idx] +=
@@ -8826,6 +9300,7 @@ int mimir_core_stats_snapshot(struct mimir_stats *out)
             }
         }
         span = span->list_next;
+    }
     }
 #ifdef MIMIR_LOCK_SHARD
     } }
@@ -8925,6 +9400,27 @@ int mimir_core_metadata_check(void)
         return -1;
     }
     tls_flush_locked(); /* Z-029 */
+#if !defined(MIMIR_DEBUG) && !defined(MIMIR_OOL_META)
+    /* FIX-J006: the calling thread's bins are the one
+     * residence the walks below cannot see. A binned block
+     * carries a cleared in-band link word (the bin
+     * link-word invariant, maintained at every bin push);
+     * a non-NULL word is free-list corruption forged
+     * through a bin-held block -- the cycle of test-j006
+     * probe 22 -- and is counted here, the only walk that
+     * can see bin residence. */
+    {
+        size_t ci;
+        size_t j;
+        for (ci = 0; ci < MIMIR_TLS_CLASS_COUNT; ci++) {
+            for (j = 0; j < tls.bin_len[ci]; j++) {
+                if (*(void **)tls.bins[ci][j] != NULL) {
+                    violations++;
+                }
+            }
+        }
+    }
+#endif
     desc = mimir_registry_head;
     count = 0;
     bytes = 0;
@@ -10210,6 +10706,14 @@ void mimir_core_free(void *ptr)
         struct mimir_span_header *ospan = NULL;
         if (tls_owner_get(ptr, &ob, &ospan) && ospan != NULL) {
             if (ob == tls_self_bits()) {
+                /* FIX-J006: the owner course validates the
+                 * span before the free is accepted (see
+                 * j006_owner_free_span_ok). A corrupt span
+                 * refuses the free: the block stays LIVE
+                 * and nothing is binned or counted. */
+                if (!j006_owner_free_span_ok(ptr, ospan)) {
+                    return;
+                }
                 tls_free_local(ptr, ospan);
                 z067_release_report(MIMIR_DIAG_OP_FREE);
                 return;
