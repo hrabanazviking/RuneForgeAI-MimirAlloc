@@ -634,7 +634,15 @@ static void leg5_release_failure(void)
      * retirement rolls back in full and the block stays
      * LIVE, byte-identical and still caller-owned (the
      * F-06 state); a second free retires it exactly once. */
-    p = mimir_malloc(4096);
+    /* Z-048 contract (docs/Z13_MAPPING_CACHE_DESIGN.md; DECISION_LEDGER
+     * D-014): a pool-eligible large free retires INTO the mapping pool
+     * without any release attempt, so the F-06 release-failure rollback
+     * can only be exercised with a pool-inadmissible mapping -- one
+     * longer than the pool byte cap (MIMIR_POOL_MAX_BYTES, 32 MiB).
+     * This block is 40 MiB: its free takes the release path exactly as
+     * the pre-pool script assumed, and every assertion below is the
+     * original one at full strength. */
+    p = mimir_malloc(40u * 1024u * 1024u);
     check(p != NULL, "release(a): setup large block allocated");
     if (p != NULL) {
         fill_pattern(p, 4096, 0x71);
@@ -723,10 +731,36 @@ static void leg5_release_failure(void)
      * partial work, and NULL returns with the original
      * preserved. Net counter effect: published +1 and
      * retired +1 (the new block only). */
+    /* Z-048/Z-052 contract: a cacheable grow-by-move retires the old
+     * block into the mapping pool (no release attempt), and an
+     * uncacheable growth goes via mremap (no transfer retire at
+     * all) -- so the scripted transfer-release failure needs the old
+     * block's retire to take the release path, arranged here by
+     * filling the pool exactly to its byte cap: 31 x 1 MiB units
+     * (1,064,960 bytes each) + 11 x 48 KiB units (49,152 each) pool
+     * exactly 33,554,432 bytes = MIMIR_POOL_MAX_BYTES, leaving zero
+     * headroom, so the old block's 32,768-byte mapping cannot be
+     * admitted. No filler unit has the new block's 32,768-byte
+     * length, so the grow cannot be served by a pool take either.
+     * p stays LIVE throughout the fill, so the quiescence yield
+     * never fires. */
     p = mimir_malloc(4096);
     check(p != NULL, "release(c): setup large block allocated");
     if (p != NULL) {
         fill_pattern(p, 4096, 0x72);
+    }
+    {
+        void *fillb[42];
+        size_t fi2;
+        for (fi2 = 0; fi2 < 31; fi2++) {
+            fillb[fi2] = mimir_malloc(1024u * 1024u);
+        }
+        for (fi2 = 31; fi2 < 42; fi2++) {
+            fillb[fi2] = mimir_malloc(32768u);
+        }
+        for (fi2 = 0; fi2 < 42; fi2++) {
+            mimir_free(fillb[fi2]);
+        }
     }
     pub0 = mimir_audit_alloc_published;
     ret0 = mimir_audit_mapping_retired;
@@ -787,6 +821,9 @@ static void leg5_release_failure(void)
           "release(d): retention bound restored to the default 2");
     check_eq_size(mimir_tune_get_retention_bound(), 2,
                   "release(d): bound readback is 2");
+    (void)mimir_core_drain_retained(); /* releases any pooled mappings:
+                   the drained quiescent point, as in Legs 0/1 and the
+                   final reconciliation */
     check_eq_size(mimir_core_mapped_bytes(), 0,
                   "Leg 5 end: Q-MAPPED 0 at quiescent point");
 }
@@ -859,6 +896,9 @@ static void leg6_lock_and_pagesize(void)
     check(p != NULL, "F-11: recovery allocation succeeds");
     mimir_free(p);
     (void)mimir_core_trim_retained();
+    (void)mimir_core_drain_retained(); /* pooled mappings are the
+                   drain's to release (Z-048); trim alone leaves a
+                   pooled unit inside Q-MAPPED by contract (D-014) */
     check_eq_size(mimir_core_mapped_bytes(), 0,
                   "Leg 6 end: Q-MAPPED 0 at quiescent point");
 }
@@ -884,7 +924,10 @@ static void leg7_storm(void)
     int successes_ok = 1;
 
     printf("Leg 7: 30-round injected failure storm (FC-3, FC-4, FC-5)\n");
-    (void)mimir_core_trim_retained();
+    (void)mimir_core_drain_retained(); /* spans AND pooled mappings:
+                   the storm script counts mapping attempts, so it must
+                   start with an empty pool (Z-048 pool hits attempt no
+                   mapping and would silently serve armed mallocs) */
     check_eq_size(mimir_core_mapped_bytes(), 0,
                   "storm: starts at a quiescent Q-MAPPED 0");
     att0 = mimir_fault_acquire_attempts;
@@ -898,8 +941,12 @@ static void leg7_storm(void)
 
     for (round = 1; round <= 30; round++) {
         void *p;
+        /* A distinct large size per round: its mapping length has
+         * never been pooled, so the armed acquire failure always
+         * lands on a real mapping attempt (pool hits are exact-length
+         * and attempt nothing). */
         mimir_fault_arm_acquire(1);
-        p = mimir_malloc(2048);
+        p = mimir_malloc(4096u * (size_t)(round + 2));
         if (p != NULL) {
             nulls_ok = 0;
             mimir_free(p);
@@ -915,7 +962,13 @@ static void leg7_storm(void)
                            "FC-4: posture NULL inside the storm is not an OS failure");
         }
         if (round % 5 == 0) {
-            void *big = mimir_malloc(2048);
+            /* Sizes are page multiples spaced 10 pages apart, so
+             * each mapping length (size + reserve page) is distinct
+             * on any host page size: an earlier draft used
+             * 4096-byte spacing and three of the six lengths
+             * collided at 27 pages on this 16 KiB host, so those
+             * successes were pool hits attempting nothing. */
+            void *big = mimir_malloc(16384u * (size_t)(100 + 10 * fi));
             void *sm = mimir_malloc(fresh[fi]);
             fi++;
             if (big == NULL || sm == NULL) {
@@ -966,6 +1019,9 @@ static void leg7_storm(void)
                    "FC-5: closing trim retires exactly the 6 retained spans");
     check_eq_size(mimir_core_retained_spans(), 0,
                   "FC-5: Q-RETAINED 0 after the storm (failures leaked nothing)");
+    (void)mimir_core_drain_retained(); /* the 6 large successes retire
+                   into the pool (Z-048); the drain is what returns
+                   their bytes, as in the final reconciliation */
     check_eq_size(mimir_core_mapped_bytes(), 0,
                   "FC-5: Q-MAPPED 0 after the storm");
     mimir_free(NULL);
