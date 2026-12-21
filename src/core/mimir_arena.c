@@ -78,6 +78,37 @@ struct mimir_arena {
 };
 
 static pthread_mutex_t g_arena_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/*
+ * ALLFIX-ATFORK (R-02): fork coverage for this layer's one
+ * mutex (design: tests/core/NOTES_ALLFIX_ATFORK.md hazard 3).
+ * prepare takes g_arena_lock, parent releases it, child
+ * reinitialises the mutex storage in place -- the registry
+ * and every arena/block/tomb record it guards are preserved
+ * untouched, so arenas and their charges survive fork and
+ * stay usable in the child. The constructor priority (102)
+ * is LOAD-BEARING: it registers this triple AFTER the
+ * platform layer's (101), so prepare handlers (reverse
+ * registration order) take g_arena_lock BEFORE the core
+ * global lock -- the documented lock order of this layer --
+ * and no prepare path can deadlock against a thread that
+ * holds g_arena_lock and is waiting for the global lock.
+ */
+static void mimir_arena_atfork_prepare(void){
+    (void)pthread_mutex_lock(&g_arena_lock);
+}
+static void mimir_arena_atfork_parent(void){
+    (void)pthread_mutex_unlock(&g_arena_lock);
+}
+static void mimir_arena_atfork_child(void){
+    (void)pthread_mutex_init(&g_arena_lock, NULL);
+}
+__attribute__((constructor(102)))
+static void mimir_arena_atfork_ctor(void){
+    (void)pthread_atfork(mimir_arena_atfork_prepare,
+                         mimir_arena_atfork_parent,
+                         mimir_arena_atfork_child);
+}
 static struct mimir_arena *g_arenas;
 static uint32_t g_next_id = 1;
 static _Thread_local mimir_arena_result_t g_last = MIMIR_ARENA_OK;

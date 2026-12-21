@@ -39,8 +39,14 @@
  * no TOCTOU window). The arena mutex is always acquired
  * BEFORE the core global lock (inside mimir_core_*), never
  * the reverse; the core never calls into this layer.
- * No async-signal-safety and no fork-safety is claimed
- * (MA-ARENA-051).
+ * No async-signal-safety is claimed (MA-ARENA-051).
+ * Fork-safety (ALLFIX-ATFORK): this layer registers its own
+ * pthread_atfork triple at load; prepare takes g_arena_lock
+ * (before the core global lock, per the lock order above),
+ * parent releases it, and the child reinitialises it in
+ * place with the registry and all arena records preserved,
+ * so arenas remain usable in the child. Design:
+ * tests/core/NOTES_ALLFIX_ATFORK.md hazard 3.
  */
 #ifndef MIMIR_ARENA_H
 #define MIMIR_ARENA_H

@@ -64,12 +64,22 @@ the last banked grades; this register does not re-grade any phase.
   found by the metadata-integrity work are not all wired to the
   channel (INC-J007-03). Allocator checks are not ECC (Roadmap
   S9.2).
-- L-08 Cancellation and fork postures are narrower than the full
-  POSIX surface. Deferred cancellation and teardown are proven;
-  asynchronous cancellation and fork-while-busy are measured
-  unsupported and stand as decided postures: fork is supported
-  quiescent / fork+exec only. Source: Phase 8 packet S5 PARTIAL;
-  INC-H006-01, INC-H006-02.
+- L-08 Cancellation posture is narrower than the full POSIX
+  surface. Deferred cancellation and teardown are proven;
+  asynchronous cancellation is measured unsupported and stands
+  as a decided posture. Fork posture CHANGED by ALLFIX-ATFORK
+  (2026-12-21, R-02 closed): registered pthread_atfork handlers
+  quiesce the allocator (arena mutex, then the core global
+  lock) and reinitialise both mutexes in the child with all
+  allocation metadata preserved, so fork is supported while
+  other threads are actively allocating, parent blocks remain
+  freeable in the child, and fork+exec continues to work; the
+  exact guarantee, its scope limits (no fork from a lock-
+  holding thread; page-pool/KV-spill surfaces not covered),
+  and its proof live in tests/core/NOTES_ALLFIX_ATFORK.md and
+  tests/concurrency/test_allfix_atfork.c. Source: Phase 8
+  packet S5 PARTIAL; INC-H006-01, INC-H006-02 (fork half
+  superseded by ALLFIX-ATFORK).
 - L-09 Zero-size and realloc(ptr, 0) behaviour is posture, not
   contract. U-09 and U-12 remain unresolved: this implementation
   returns null (and, for realloc(ptr, 0), leaves the original block
@@ -335,10 +345,12 @@ recorded run or verdict in this tree.
   is NOT the default; per-thread and per-CCD arenas were
   NOT taken (D-007, D-008). No document may describe the
   sharded or arena geometry as the shipped allocator.
-- L-08 STANDS in substance: fork is supported quiescent
-  and fork+exec only; fork-while-busy remains
-  measured-unsupported (Z-044), re-proven inside the
-  combined storm battery (Z-101).
+- L-08 STANDS for cancellation only. Its fork half is
+  SUPERSEDED by ALLFIX-ATFORK (2026-12-21): fork-while-busy
+  is now supported under the registered pthread_atfork
+  handlers described in Part (i) L-08; the Z-044
+  measured-unsupported result and the Z-101 storm re-proof
+  describe the pre-atfork base and stand as history.
 - The public surface is still Proposed: the contracts.md
   section 5.5 promotion is unmet, U-03 remains open, and
   1.0 remains withheld (D-017). VERSION in-tree is still

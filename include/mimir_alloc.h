@@ -173,7 +173,21 @@
  *   B-007 S D.3).
  * - No async-signal-safety is stated or implied for either
  *   function (MA-6.3-030..032; B-008 S7.1 item 3).
- * - No fork-safety claim is made (U-17..U-21 remain open).
+ * - Fork-safety (ALLFIX-ATFORK, R-02 closed): pthread_atfork
+ *   handlers registered at load quiesce the allocator for the
+ *   fork (prepare takes the arena mutex, then the core global
+ *   lock, in the documented lock order), so the child inherits
+ *   consistent metadata with both mutexes reinitialised in
+ *   place: blocks allocated before the fork -- by any thread --
+ *   remain valid and freeable in the child, and the child may
+ *   allocate, free and realloc normally, including while other
+ *   threads were actively allocating at the fork. Dead
+ *   threads' TLS-bin blocks are abandoned accounted-as-live
+ *   (a bounded leak, never corruption). Not covered: fork
+ *   from a thread itself holding an allocator lock, and the
+ *   separate page-pool / KV-spill surfaces. The full design
+ *   and its proof are in tests/core/NOTES_ALLFIX_ATFORK.md
+ *   and tests/concurrency/test_allfix_atfork.c.
  */
 #ifndef MIMIR_ALLOC_H
 #define MIMIR_ALLOC_H

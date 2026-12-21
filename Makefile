@@ -199,6 +199,23 @@ test-d003: $(BUILD)/test_d003
 test-d004: $(BUILD)/test_d004
 	./$(BUILD)/test_d004
 
+# ALLFIX-ATFORK (R-02): fork-coverage proof -- quiescent fork,
+# fork under contention, fork+exec, nested fork in the child.
+# Standalone on purpose (like test-d003/test-d004): `make test`
+# composition is unchanged. The binary carries an alarm(90)
+# self-guard and the run is wrapped in timeout so a wedged
+# child is a visible FAIL, never a silent hang.
+$(BUILD)/test_allfix_atfork.o: tests/concurrency/test_allfix_atfork.c include/mimir_alloc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/concurrency/test_allfix_atfork.c -o $@
+
+$(BUILD)/test_allfix_atfork: $(LIBOBJS) $(BUILD)/test_allfix_atfork.o
+	$(CC) $(CFLAGS) $(LIBOBJS) $(BUILD)/test_allfix_atfork.o -o $@
+
+test-allfix-atfork: $(BUILD)/test_allfix_atfork
+	timeout 120 ./$(BUILD)/test_allfix_atfork
+
+.PHONY: test-allfix-atfork
+
 # D-005: cross-compilation probe - builds and runs the
 # freestanding x86-64 probe (tests/cross/probe_freestanding.c)
 # via clang --target=x86_64-linux-gnu + ld.gold, executed

@@ -265,6 +265,7 @@ int mimir_platform_global_unlock(void)
     return MIMIR_PLATFORM_OK;
 }
 
+
 #ifdef MIMIR_LOCK_SHARD
 /*
  * Z-039 geometry B shard locks: K mutexes, each in its own
@@ -343,6 +344,106 @@ uint64_t mimir_platform_shard_order_violations(void)
                            __ATOMIC_RELAXED);
 }
 #endif /* MIMIR_LOCK_SHARD */
+
+/*
+ * ALLFIX-ATFORK (R-02): fork coverage for the one global lock
+ * (design: tests/core/NOTES_ALLFIX_ATFORK.md). The handlers
+ * use the raw pthread calls, never the wrappers above: prepare
+ * is not an allocator acquisition (it must not feed the Z-076
+ * contention tally, and in shard builds it must not touch the
+ * wrapper's TLS held-mask bookkeeping), and the child handler
+ * must never BLOCK on the copied mutex -- a mutex whose owner
+ * thread does not exist in the child is reinitialised in
+ * place, never waited on. All allocator metadata guarded by
+ * the lock is preserved untouched across the fork: prepare
+ * guarantees it was at a quiescent point (no thread was
+ * mid-mutation) when the copy was made, so the child's heap
+ * -- including blocks allocated before the fork, by any
+ * thread -- stays valid and freeable in the child.
+ */
+static void mimir_atfork_prepare(void)
+{
+#ifdef MIMIR_LOCK_SHARD
+    size_t s;
+    for (s = 0; s < MIMIR_PLATFORM_SHARD_COUNT; s++) {
+        (void)pthread_mutex_lock(&mimir_shard_locks[s].mutex);
+    }
+#endif
+    (void)pthread_mutex_lock(&mimir_global_lock);
+}
+
+static void mimir_atfork_parent(void)
+{
+    (void)pthread_mutex_unlock(&mimir_global_lock);
+#ifdef MIMIR_LOCK_SHARD
+    {
+        size_t s = MIMIR_PLATFORM_SHARD_COUNT;
+        while (s > 0) {
+            s--;
+            (void)pthread_mutex_unlock(&mimir_shard_locks[s].mutex);
+        }
+    }
+#endif
+}
+
+static void mimir_atfork_child(void)
+{
+    /* Reinitialise the lock storage in place: the copied mutex
+     * may record an owner (the thread prepare ran on, or any
+     * holder prepare waited for) whose unlock will never run
+     * in this process. pthread_mutex_init on a statically
+     * initialised, currently-unlocked-in-this-process mutex
+     * restores the exact PTHREAD_MUTEX_INITIALIZER state. */
+    (void)pthread_mutex_init(&mimir_global_lock, NULL);
+#ifdef MIMIR_LOCK_SHARD
+    {
+        size_t s;
+        for (s = 0; s < MIMIR_PLATFORM_SHARD_COUNT; s++) {
+            (void)pthread_mutex_init(&mimir_shard_locks[s].mutex,
+                                     NULL);
+        }
+        /* The surviving thread's mask described wrapper
+         * acquisitions whose unlocks will never run here. */
+        mimir_shard_held_mask = 0;
+    }
+#endif
+}
+
+static void mimir_atfork_register_once(void)
+{
+    (void)pthread_atfork(mimir_atfork_prepare,
+                         mimir_atfork_parent,
+                         mimir_atfork_child);
+}
+
+static pthread_once_t mimir_atfork_once = PTHREAD_ONCE_INIT;
+
+int mimir_platform_atfork_register(void)
+{
+    if (pthread_once(&mimir_atfork_once,
+                     mimir_atfork_register_once) != 0) {
+        return MIMIR_PLATFORM_ERR_LOCK;
+    }
+    return MIMIR_PLATFORM_OK;
+}
+
+/*
+ * Registration at load: constructors run before user threads
+ * exist in every ordinary load path (executable start, dlopen,
+ * LD_PRELOAD), and the pthread_once above makes the
+ * registration exactly-once even if this entry is reached
+ * again. The priority is LOAD-BEARING relative to the arena
+ * layer's constructor (102 in src/core/mimir_arena.c): this
+ * triple must be registered FIRST so that prepare handlers
+ * (which run in reverse registration order) take the arena
+ * mutex before this layer's locks -- the documented lock
+ * order. See NOTES_ALLFIX_ATFORK.md hazard 3.
+ */
+__attribute__((constructor(101)))
+static void mimir_platform_atfork_ctor(void)
+{
+    (void)mimir_platform_atfork_register();
+}
 
 #ifdef MIMIR_ARENA_CCD
 /* Z-037: current logical CPU of the calling thread. */

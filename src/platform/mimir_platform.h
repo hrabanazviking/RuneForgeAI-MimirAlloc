@@ -192,6 +192,23 @@ int mimir_platform_global_unlock(void);
 int mimir_platform_global_trylock(void);
 
 /*
+ * ALLFIX-ATFORK (R-02): exactly-once registration of this
+ * layer's pthread_atfork triple for the one global lock (and,
+ * in a MIMIR_LOCK_SHARD build, the shard locks): prepare
+ * acquires the lock(s) so no thread is mid-mutation at fork,
+ * parent releases them, child reinitialises the lock storage
+ * in place (a mutex owned by a thread that does not exist in
+ * the child is never waited on) while preserving all guarded
+ * metadata. Registration normally happens at load from a
+ * prioritised constructor in the implementation; this entry
+ * is the idempotent road to the same pthread_once, declared
+ * here for completeness of the internal surface. It appears
+ * in no version script, like every entry in this header.
+ * Design: tests/core/NOTES_ALLFIX_ATFORK.md.
+ */
+int mimir_platform_atfork_register(void);
+
+/*
  * Z-076 (INC-J002-02 closure): the contention tally of the
  * one global lock. mimir_platform_global_lock probes with
  * a trylock first; an acquisition that finds the mutex
