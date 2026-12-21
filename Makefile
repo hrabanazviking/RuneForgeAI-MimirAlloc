@@ -104,6 +104,21 @@ endif
 LIBOBJS = $(BUILD)/mimir_alloc.o $(BUILD)/mimir_core.o \
           $(BUILD)/mimir_platform.o $(BUILD)/mimir_arena.o
 
+# ALLFIX H3 (PORT_AUDIT_BUILD H3): build stamp. Objects carry
+# no arch/compiler stamp in the old tree, so a CC/CFLAGS/arch
+# switch silently reused stale objects. The stamp records
+# CC + CFLAGS + target triplet in $(BUILD)/.build-stamp;
+# LIBOBJS depend on it and the recipe rewrites it ONLY when
+# the content changes, so a stamp change rebuilds the library
+# objects and an unchanged stamp rebuilds nothing.
+BUILD_STAMP = $(BUILD)/.build-stamp
+FORCE:
+.PHONY: FORCE
+$(BUILD_STAMP): FORCE | $(BUILD)
+	@printf '%s|%s|%s\n' '$(CC)' '$(CFLAGS)' '$(shell $(CC) -dumpmachine 2>/dev/null)' > $@.tmp; \
+	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+$(LIBOBJS): $(BUILD_STAMP)
+
 all: $(BUILD)/test_smoke $(BUILD)/test_core $(BUILD)/test_b007 $(BUILD)/test_c005 $(BUILD)/test_c006 $(BUILD)/test_c007 $(BUILD)/test_c008 $(BUILD)/test_d004
 
 $(BUILD):
@@ -183,7 +198,7 @@ test-c007: $(BUILD)/test_c007
 	./$(BUILD)/test_c007
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf build build-debug build-hardened
 
 .PHONY: all test test-c007 test-d003 test-d004 test-d005 test-d006 test-d007 test-d008 clean
 
@@ -225,7 +240,11 @@ test-allfix-atfork: $(BUILD)/test_allfix_atfork
 # allocator itself on x86-64 - no x86-64 libc sysroot exists
 # on the Pi. See docs/PHASE_4_CROSS_COMPILATION_AND_CI.md.
 test-d005:
-	./scripts/cross/build_x86_64_freestanding_probe.sh
+	@if [ "$(shell uname -m)" = "x86_64" ]; then \
+		echo "test-d005: native x86-64 host - the ARM-host freestanding cross probe is not applicable here; the native suite is 'make test' (PORT_AUDIT_BUILD M2)."; \
+	else \
+		./scripts/cross/build_x86_64_freestanding_probe.sh; \
+	fi
 
 # D-006: Android toolchain readiness probe - runs the
 # read-only probe (scripts/android/probe_android_
@@ -323,6 +342,27 @@ test-e002: $(BUILD)/test_e002
 	./$(BUILD)/test_e002
 
 .PHONY: lib test-e002
+
+# ------------------------------------------------------------------
+# ALLFIX E7: R3 consumer route (dlopen/dlsym) proof -
+# tests/abi/test_r3_dlopen.c, untested by decision since
+# Phase 5 (LIMITATIONS O-11). The consumer links NOTHING of
+# MimirAlloc (only -ldl): it dlopens the built default and
+# interpose libraries, resolves all thirteen public symbols
+# with dlsym, and runs alloc/free cycles through the
+# resolved pointers. Standalone via make test-r3-dlopen;
+# NOT part of make test (standing gate counts untouched).
+# ------------------------------------------------------------------
+$(BUILD)/test_r3_dlopen.o: tests/abi/test_r3_dlopen.c | $(BUILD)
+	$(CC) $(CFLAGS) -c tests/abi/test_r3_dlopen.c -o $@
+
+$(BUILD)/test_r3_dlopen: $(BUILD)/test_r3_dlopen.o $(BUILD)/libmimiralloc.so $(BUILD)/libmimiralloc_interpose.so
+	$(CC) $(CFLAGS) $(BUILD)/test_r3_dlopen.o -ldl -o $@
+
+test-r3-dlopen: $(BUILD)/test_r3_dlopen
+	./$(BUILD)/test_r3_dlopen $(CURDIR)/$(BUILD)/libmimiralloc.so $(CURDIR)/$(BUILD)/libmimiralloc_interpose.so
+
+.PHONY: test-r3-dlopen
 
 # E-003: static library + static/dynamic link-route proof -
 # the archive target under build/libmimiralloc.a packages

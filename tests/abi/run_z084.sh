@@ -50,7 +50,7 @@ make clean >/dev/null 2>&1
 make lib-interpose build/test_z082_pre build/test_smoke build/test_core build/test_b007 build/test_c005 build/test_c006 build/test_c007 build/test_c008 build/test_d004 > hidden_files/z084_build.log 2>&1
 chk $? "make lib-interpose + probe + repo test binaries (log hidden_files/z084_build.log)"
 ls -la build/libmimiralloc_interpose.so
-echo "interpose exports: $(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l) (expect 20 = 10 namespaced + 10 standard, Z-082)"
+echo "interpose exports: $(nm -D --defined-only build/libmimiralloc_interpose.so | wc -l) (expect 26 = 13 namespaced + 13 standard, Z-082 as re-pointed by INTERPOSE-1)"
 
 echo "=== S2 preload mechanism proof (Z-082 probe pair) ==="
 OUT_PLAIN="$(./build/test_z082_pre)"
