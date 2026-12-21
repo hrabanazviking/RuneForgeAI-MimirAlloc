@@ -1,0 +1,273 @@
+/* STRIX-STUDY SLICE B: pagepool admission/retirement conservation proof.
+ * Fault injection is real, not mocked: a pool page is munmap'ed out from
+ * under the reservation so mimir_platform_map_commit's mprotect fails on
+ * a genuine OS call (the ALLFIX-A1 technique), at EVERY chunk boundary.
+ * Invariants (Saga Strix study, starting point 2, pagepool surface):
+ *  (i)  charge succeeds only if the mapping permission does: a failed
+ *       chunk is never promoted and borrow/source counters are never
+ *       debited for it (foreground AND background paths);
+ *  (ii) a partial batch returns the exact committed prefix;
+ *  (iii) refund happens once: double decommit / double return_borrowed /
+ *       double region_destroy never refund twice. The generation-keyed
+ *       stale-release leg has NO surface in v1 (no allocation id or
+ *       generation token exists in mimir_pagepool.h) -- it is probed
+ *       and reported as a GAP, not silently passed (see S3b);
+ *  (iv) deterministic mapper failure at every chunk boundary (S1);
+ *  (v)  close-vs-ensure and borrow/refund interleavings (S4);
+ *  (vi) randomized sequences model-checked against an independent
+ *       reference ledger after every step (S5).
+ */
+#include "../../include/mimir_pagepool.h"
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+static int failures=0,checks=0,gaps=0;
+#define CHECK(c) do{checks++; if(!(c)){failures++; printf("FAIL line %d: %s\n",__LINE__,#c);}}while(0)
+#define PB (MA_PP_PAGE_BYTES)
+typedef struct{int avail; long lent, returned;} Lender;
+static ma_pp_result_t lend(void*ctx,uint64_t want,uint64_t*out){Lender*l=ctx; uint64_t n=want<(uint64_t)l->avail?want:(uint64_t)l->avail; l->avail-=(int)n; l->lent+=(long)n; *out=n; return MA_PP_OK;}
+static ma_pp_result_t unlend(void*ctx,uint64_t n){Lender*l=ctx; l->avail+=(int)n; l->returned+=(long)n; return MA_PP_OK;}
+static ma_page_pool_t mkpool(uint64_t cap_pages,uint64_t budget){
+  ma_page_pool_t p=0; ma_pp_pool_config_t cfg={cap_pages*PB,0,budget,0};
+  if(ma_pp_pool_create(&cfg,&p)!=MA_PP_OK){ return 0; }
+  return p;
+}
+static void s1_fault_every_boundary(void){
+  const uint64_t N=6;
+  for(int mode=0;mode<2;mode++){
+    for(uint64_t k=0;k<N;k++){
+      ma_page_pool_t pool=mkpool(64,64); CHECK(pool!=0);
+      ma_pp_region_t r=0; void*base=0;
+      CHECK(ma_pp_region_reserve(pool,N*PB,&r,&base)==MA_PP_OK);
+      CHECK(munmap((char*)base+k*PB,(size_t)PB)==0);
+      uint64_t taken=999;
+      ma_pp_result_t rc=ma_pp_region_ensure(r,0,N*PB,mode?(ma_pp_ensure_mode_t)MA_PP_ENSURE_BACKGROUND:(ma_pp_ensure_mode_t)MA_PP_ENSURE_FOREGROUND,&taken);
+      CHECK(rc==MA_PP_ERR_NO_PAGE);            /* (iv) */
+      CHECK(taken==k);                          /* (ii) exact prefix */
+      ma_pp_region_stats_t rs; ma_pp_pool_stats_t ps;
+      CHECK(ma_pp_region_stats(r,&rs)==MA_PP_OK && rs.committed_pages==k); /* (i) failed chunk not promoted */
+      CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==k);
+      CHECK(ps.borrowed_pages_outstanding==0);
+      /* failed chunk still fails alone; no counter drift on retry */
+      taken=999;
+      CHECK(ma_pp_region_ensure(r,k*PB,PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_ERR_NO_PAGE && taken==0);
+      CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==k);
+      CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+      CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==0 && ps.promised_bytes==0);
+      CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+    }
+  }
+}
+static void s1b_source_counter_rollback(void){
+  /* Budget probe: with budget exactly N, a failed ensure must leave the
+   * creation budget fully intact (created_pages rolled back), in BOTH
+   * modes, so a fresh N-page ensure still fits the budget exactly. */
+  for(int mode=0;mode<2;mode++){
+    ma_page_pool_t pool=mkpool(64,6); CHECK(pool!=0);
+    ma_pp_region_t r=0; void*base=0;
+    CHECK(ma_pp_region_reserve(pool,6ull*PB,&r,&base)==MA_PP_OK);
+    CHECK(munmap(base,(size_t)PB)==0); /* hole at chunk 0 */
+    uint64_t taken=999;
+    CHECK(ma_pp_region_ensure(r,0,6ull*PB,mode?(ma_pp_ensure_mode_t)MA_PP_ENSURE_BACKGROUND:(ma_pp_ensure_mode_t)MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_ERR_NO_PAGE && taken==0);
+    CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+    ma_pp_region_t r2=0; void*b2=0;
+    CHECK(ma_pp_region_reserve(pool,6ull*PB,&r2,&b2)==MA_PP_OK);
+    taken=999;
+    CHECK(ma_pp_region_ensure(r2,0,6ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_OK && taken==6);
+    CHECK(ma_pp_region_destroy(r2)==MA_PP_OK);
+    CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+  }
+  /* Borrowed-source rollback: budget 1 + lender 4, hole at chunk 0 of a
+   * foreground ensure that must borrow first is covered by S2 lender
+   * legs; here: background ensure consuming a held borrowed page whose
+   * commit fails must return it to borrowed_held (probe: the page can
+   * still be returned via return_borrowed, exactly once). */
+  {
+    ma_page_pool_t pool=mkpool(64,64); CHECK(pool!=0);
+    Lender L={4,0,0}; CHECK(ma_pp_pool_set_lender(pool,&L,lend,unlend)==MA_PP_OK);
+    uint64_t bor=0; CHECK(ma_pp_pool_borrow(pool,1,&bor)==MA_PP_OK && bor==1);
+    ma_pp_region_t r=0; void*base=0;
+    CHECK(ma_pp_region_reserve(pool,2ull*PB,&r,&base)==MA_PP_OK);
+    CHECK(munmap(base,(size_t)PB)==0);
+    uint64_t taken=999;
+    CHECK(ma_pp_region_ensure(r,0,PB,MA_PP_ENSURE_BACKGROUND,&taken)==MA_PP_ERR_NO_PAGE && taken==0);
+    ma_pp_pool_stats_t ps; CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.borrowed_pages_outstanding==1 && ps.taken_pages==0);
+    CHECK(ma_pp_pool_return_borrowed(pool,1)==MA_PP_OK); /* held page survived the failed charge */
+    CHECK(L.lent==1 && L.returned==1);
+    CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+    CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+  }
+}
+static void s2_partial_and_lender(void){
+  /* Lender-assisted foreground batch: budget 2, lender 3, 5 pages =
+   * 2 created + 3 borrowed, exact full take. */
+  ma_page_pool_t pool=mkpool(64,2); CHECK(pool!=0);
+  Lender L={3,0,0}; CHECK(ma_pp_pool_set_lender(pool,&L,lend,unlend)==MA_PP_OK);
+  ma_pp_region_t r=0; void*base=0;
+  CHECK(ma_pp_region_reserve(pool,5ull*PB,&r,&base)==MA_PP_OK);
+  uint64_t taken=999;
+  CHECK(ma_pp_region_ensure(r,0,5ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_OK && taken==5);
+  ma_pp_region_stats_t rs; ma_pp_pool_stats_t ps;
+  CHECK(ma_pp_region_stats(r,&rs)==MA_PP_OK && rs.committed_pages==5 && rs.borrowed_pages==3);
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==5 && ps.borrowed_pages_outstanding==3 && ps.pages_borrowed_total==3);
+  /* decommit all: borrowed refunded exactly once via unlend */
+  uint64_t ret=999;
+  CHECK(ma_pp_region_decommit(r,0,5ull*PB,&ret)==MA_PP_OK && ret==5);
+  CHECK(L.returned==3);
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==0 && ps.borrowed_pages_outstanding==0 && ps.pages_returned_total==3);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+  /* Lender too small: batch fails all-or-nothing BEFORE any commit
+   * (budget 2 + lender 2 < 5): nothing promoted, held borrow stays
+   * accounted (outstanding==held), and returns cleanly. */
+  pool=mkpool(64,2); CHECK(pool!=0);
+  Lender L2={2,0,0}; CHECK(ma_pp_pool_set_lender(pool,&L2,lend,unlend)==MA_PP_OK);
+  r=0; base=0;
+  CHECK(ma_pp_region_reserve(pool,5ull*PB,&r,&base)==MA_PP_OK);
+  taken=999;
+  CHECK(ma_pp_region_ensure(r,0,5ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_ERR_NO_PAGE && taken==0);
+  CHECK(ma_pp_region_stats(r,&rs)==MA_PP_OK && rs.committed_pages==0);
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==0);
+  CHECK(ps.borrowed_pages_outstanding==(uint64_t)L2.lent); /* held, not lost */
+  if(L2.lent>0) CHECK(ma_pp_pool_return_borrowed(pool,(uint64_t)L2.lent)==MA_PP_OK);
+  CHECK(L2.lent==L2.returned);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+}
+static void s3_refund_once(void){
+  ma_page_pool_t pool=mkpool(64,64); CHECK(pool!=0);
+  Lender L={4,0,0}; CHECK(ma_pp_pool_set_lender(pool,&L,lend,unlend)==MA_PP_OK);
+  uint64_t bor=0; CHECK(ma_pp_pool_borrow(pool,2,&bor)==MA_PP_OK && bor==2);
+  CHECK(ma_pp_pool_return_borrowed(pool,2)==MA_PP_OK);
+  CHECK(ma_pp_pool_return_borrowed(pool,1)==MA_PP_ERR_STATE); /* double refund refused */
+  CHECK(L.returned==2);
+  ma_pp_region_t r=0; void*base=0;
+  CHECK(ma_pp_region_reserve(pool,3ull*PB,&r,&base)==MA_PP_OK);
+  uint64_t taken=0; CHECK(ma_pp_region_ensure(r,0,3ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_OK && taken==3);
+  uint64_t ret=999;
+  CHECK(ma_pp_region_decommit(r,0,3ull*PB,&ret)==MA_PP_OK && ret==3);
+  CHECK(ma_pp_region_decommit(r,0,3ull*PB,&ret)==MA_PP_OK && ret==0); /* refund once */
+  ma_pp_pool_stats_t ps; CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==0);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);
+  CHECK(ma_pp_region_destroy(r)==MA_PP_ERR_INVALID); /* double close refused */
+  CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.promised_bytes==0 && ps.region_count==0);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+}
+static void s3b_stale_reuse_probe(void){
+  /* GAP probe (not a CHECK): the v1 pagepool surface has no allocation
+   * id + generation token, so a stale range release after the page was
+   * re-ensured by a later client is indistinguishable from a fresh
+   * release. Record what actually happens. */
+  ma_page_pool_t pool=mkpool(64,64);
+  ma_pp_region_t r=0; void*base=0;
+  ma_pp_region_reserve(pool,PB,&r,&base);
+  uint64_t taken=0; ma_pp_region_ensure(r,0,PB,MA_PP_ENSURE_FOREGROUND,&taken);
+  uint64_t ret=0; ma_pp_region_decommit(r,0,PB,&ret);            /* client A release */
+  ma_pp_region_ensure(r,0,PB,MA_PP_ENSURE_FOREGROUND,&taken);    /* client B reuse */
+  ret=999; ma_pp_region_decommit(r,0,PB,&ret);                   /* stale A release */
+  if(ret==1){ gaps++; printf("GAP stale-release-after-reuse: stale decommit reclaimed reused page (ret=1) -- no generation token in v1 surface; Slice C leg\n"); }
+  else printf("stale-release-after-reuse: ret=%llu (protected)\n",(unsigned long long)ret);
+  ma_pp_region_destroy(r); ma_pp_pool_destroy(pool);
+}
+static void s4_interleavings(void){
+  ma_page_pool_t pool=mkpool(64,64); CHECK(pool!=0);
+  Lender L={6,0,0}; CHECK(ma_pp_pool_set_lender(pool,&L,lend,unlend)==MA_PP_OK);
+  ma_pp_region_t r=0; void*base=0;
+  CHECK(ma_pp_region_reserve(pool,4ull*PB,&r,&base)==MA_PP_OK);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_ERR_STATE); /* close pool vs live region */
+  uint64_t bor=0; CHECK(ma_pp_pool_borrow(pool,2,&bor)==MA_PP_OK && bor==2);
+  uint64_t taken=0;
+  CHECK(ma_pp_region_ensure(r,0,2ull*PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_OK && taken==2); /* consumes held borrowed */
+  ma_pp_region_stats_t rs; CHECK(ma_pp_region_stats(r,&rs)==MA_PP_OK && rs.borrowed_pages==2);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_ERR_STATE); /* borrowed committed still out */
+  CHECK(ma_pp_region_destroy(r)==MA_PP_OK);         /* close region: unlend exactly 2 */
+  CHECK(L.returned==2);
+  ma_pp_pool_stats_t ps; CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.borrowed_pages_outstanding==0 && ps.taken_pages==0);
+  /* ensure / decommit / stats on the destroyed region all refuse */
+  CHECK(ma_pp_region_ensure(r,0,PB,MA_PP_ENSURE_FOREGROUND,&taken)==MA_PP_ERR_INVALID);
+  uint64_t ret=0; CHECK(ma_pp_region_decommit(r,0,PB,&ret)==MA_PP_ERR_INVALID);
+  CHECK(ma_pp_region_stats(r,&rs)==MA_PP_ERR_INVALID);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+  /* borrow with no lender is STATE, never a silent success */
+  pool=mkpool(64,64); CHECK(pool!=0);
+  CHECK(ma_pp_pool_borrow(pool,1,&bor)==MA_PP_ERR_STATE && bor==0);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+}
+/* ---- S5: randomized model check against a reference ledger ---- */
+static uint64_t rng_state;
+static uint64_t rnd(void){ rng_state^=rng_state<<13; rng_state^=rng_state>>7; rng_state^=rng_state<<17; return rng_state; }
+#define MR 3
+#define MP 8
+typedef struct{int live; uint8_t committed[MP]; uint8_t borrowed[MP]; uint64_t npages;} MRegion;
+static void s5_model(uint64_t seed,int steps){
+  rng_state=seed?seed:1;
+  ma_page_pool_t pool=mkpool(1024,0); CHECK(pool!=0); if(!pool) return;
+  Lender L={10,0,0}; CHECK(ma_pp_pool_set_lender(pool,&L,lend,unlend)==MA_PP_OK);
+  MRegion mr[MR]; memset(mr,0,sizeof mr);
+  ma_pp_region_t rr[MR]={0,0,0}; 
+  uint64_t held=0, bout=0, btot=0, rtot=0, taken=0, promised=0; uint32_t rcount=0;
+  for(int step=0;step<steps;step++){
+    int op=(int)(rnd()%7); int idx=(int)(rnd()%MR);
+    if(op==0){ /* reserve */
+      if(!mr[idx].live){ uint64_t n=1+rnd()%MP; ma_pp_region_t r=0; void*b=0;
+        CHECK(ma_pp_region_reserve(pool,n*PB,&r,&b)==MA_PP_OK);
+        mr[idx].live=1; mr[idx].npages=n; memset(mr[idx].committed,0,MP); memset(mr[idx].borrowed,0,MP);
+        rr[idx]=r; promised+=n*PB; rcount++; }
+    } else if(op==1||op==2){ /* ensure FG/BG over a random page span */
+      if(mr[idx].live){ uint64_t f=rnd()%mr[idx].npages, l=f+rnd()%(mr[idx].npages-f);
+        uint64_t want=0; for(uint64_t i=f;i<=l;i++) if(!mr[idx].committed[i]) want++;
+        uint64_t tk=999; ma_pp_result_t rc=ma_pp_region_ensure(rr[idx],f*PB,(l-f+1)*PB,op==1?(ma_pp_ensure_mode_t)MA_PP_ENSURE_FOREGROUND:(ma_pp_ensure_mode_t)MA_PP_ENSURE_BACKGROUND,&tk);
+        CHECK(rc==MA_PP_OK && tk==want);
+        for(uint64_t i=f;i<=l;i++) if(!mr[idx].committed[i]){ mr[idx].committed[i]=1; if(held>0){held--; mr[idx].borrowed[i]=1;} taken++; }
+      }
+    } else if(op==3){ /* decommit a random page span */
+      if(mr[idx].live){ uint64_t f=rnd()%mr[idx].npages, l=f+rnd()%(mr[idx].npages-f);
+        uint64_t want=0; for(uint64_t i=f;i<=l;i++) if(mr[idx].committed[i]) want++;
+        uint64_t ret=999; CHECK(ma_pp_region_decommit(rr[idx],f*PB,(l-f+1)*PB,&ret)==MA_PP_OK && ret==want);
+        for(uint64_t i=f;i<=l;i++) if(mr[idx].committed[i]){ mr[idx].committed[i]=0; taken--; if(mr[idx].borrowed[i]){mr[idx].borrowed[i]=0; bout--; rtot++;} }
+      }
+    } else if(op==4){ /* borrow */
+      uint64_t n=1+rnd()%3, got=999; uint64_t av0=(uint64_t)L.avail; ma_pp_result_t rc=ma_pp_pool_borrow(pool,n,&got);
+      uint64_t exp=n<av0?n:av0;
+      CHECK(rc==MA_PP_OK && got==exp); held+=exp; bout+=exp; btot+=exp;
+    } else if(op==5){ /* return borrowed */
+      uint64_t n=1+rnd()%3;
+      if(n>held){ CHECK(ma_pp_pool_return_borrowed(pool,n)==MA_PP_ERR_STATE); }
+      else { CHECK(ma_pp_pool_return_borrowed(pool,n)==MA_PP_OK); held-=n; bout-=n; rtot+=n; }
+    } else { /* destroy region */
+      if(mr[idx].live){ uint64_t unl=0;
+        for(uint64_t i=0;i<mr[idx].npages;i++) if(mr[idx].committed[i]){ taken--; if(mr[idx].borrowed[i]) unl++; }
+        CHECK(ma_pp_region_destroy(rr[idx])==MA_PP_OK);
+        bout-=unl; rtot+=unl; promised-=mr[idx].npages*PB; rcount--; mr[idx].live=0; rr[idx]=0;
+      }
+    }
+    /* conservation, exactly, at every step */
+    ma_pp_pool_stats_t ps; CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK);
+    CHECK(ps.taken_pages==taken && ps.promised_bytes==promised && ps.region_count==rcount);
+    CHECK(ps.borrowed_pages_outstanding==bout);
+    CHECK(ps.pages_borrowed_total==btot && ps.pages_returned_total==rtot);
+    CHECK(btot-rtot==bout);                       /* admitted = live + released */
+    CHECK((uint64_t)L.lent==btot && (uint64_t)L.returned==rtot);
+    for(int j=0;j<MR;j++) if(mr[j].live){ ma_pp_region_stats_t rs; uint64_t c=0,bw=0;
+      for(uint64_t i=0;i<mr[j].npages;i++){ c+=mr[j].committed[i]; bw+=mr[j].borrowed[i]; }
+      CHECK(ma_pp_region_stats(rr[j],&rs)==MA_PP_OK && rs.committed_pages==c && rs.borrowed_pages==bw); }
+    if(failures>20){ printf("model check aborted early at step %d\n",step); break; }
+  }
+  for(int j=0;j<MR;j++) if(mr[j].live) ma_pp_region_destroy(rr[j]);
+  if(held>0) ma_pp_pool_return_borrowed(pool,held);
+  ma_pp_pool_stats_t ps; CHECK(ma_pp_pool_stats(pool,&ps)==MA_PP_OK && ps.taken_pages==0 && ps.borrowed_pages_outstanding==0 && ps.promised_bytes==0);
+  CHECK(ma_pp_pool_destroy(pool)==MA_PP_OK);
+}
+int main(void){
+  s1_fault_every_boundary();
+  s1b_source_counter_rollback();
+  s2_partial_and_lender();
+  s3_refund_once();
+  s3b_stale_reuse_probe();
+  s4_interleavings();
+  s5_model(0x5eed1ull,4000);
+  s5_model(0x5eed2ull,4000);
+  s5_model(0x5eed3ull,4000);
+  printf("checks=%d failures=%d gaps=%d\n",checks,failures,gaps);
+  return failures?1:0;
+}

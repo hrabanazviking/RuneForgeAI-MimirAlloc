@@ -2907,6 +2907,16 @@ test-pagepool-fault: | $(BUILD)
 
 .PHONY: test-pagepool-fault
 
+# STRIX-STUDY SLICE B: pagepool admission/retirement conservation proof
+# (fault injection at every chunk boundary + reference-ledger model check).
+test-pagepool-strix: | $(BUILD)
+	$(CC) $(CFLAGS) -c src/platform/mimir_platform.c -o $(BUILD)/pp_platform.o
+	$(CC) $(CFLAGS) -c src/pagepool/mimir_pagepool.c -o $(BUILD)/pp_pool.o
+	$(CC) $(CFLAGS) tests/core/test_strix_pagepool_conservation.c $(BUILD)/pp_pool.o $(BUILD)/pp_platform.o -o $(BUILD)/test_strix_pagepool_conservation
+	./$(BUILD)/test_strix_pagepool_conservation
+
+.PHONY: test-pagepool-strix
+
 # MA4-W12 contract suites (tests/contract/test_ma4_*_contract.c),
 # reconciled to the landed W9/W10/W11 APIs by MA10-R6/W12-RECON.
 # Standalone via the runner (which self-locks through
