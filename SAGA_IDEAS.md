@@ -157,3 +157,17 @@ Default branch `main` at [`2dcc681a5387`](https://github.com/hrabanazviking/Rune
 4. In scripts/z13/summarize_measured.py, explicitly reject nonfinite and nonpositive per-operation timing values before ratio calculation; a malformed metric cannot improve a verdict, checked with positive, zero, negative and NaN dummy measurements.
 5. In scripts/z13/summarize_measured.py, make the configured noise and drift thresholds finite nonnegative CLI values with actionable usage errors; exercise omitted value, negative, infinity and exact integer percentage.
 6. In scripts/failure_capture.py load_and_validate_case, distinguish Boolean and nonfinite timeout from positive numeric seconds in fixture validation; no real child need start to check the four value classes.
+
+## 2026-12-28
+
+Default branch `main` at [`4b40752d93f1`](https://github.com/hrabanazviking/RuneForgeAI-MimirAlloc/tree/4b40752d93f1f7070c713d26ecb52466a5c817b3); active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Read-only static source/proposal review at pinned head; cumulative SAGA_IDEAS.md checked; no execution.
+
+1. In scripts/failure_capture.py cmd_run, label spawn failure as an incomplete evidence packet rather than leaving a directory resembling a completed packet; fake Popen raises and verification must distinguish pending from committed.
+2. In scripts/failure_capture.py cmd_verify, report checksum integrity separately from same-host comparability so an otherwise valid foreign-machine packet remains inspectable without claiming comparable evidence; use synthetic differing host fingerprint.
+3. In scripts/failure_capture.py cmd_verify, reject duplicate SHA256SUMS filename lines rather than silently accepting the last digest; test identical and conflicting duplicate entries independently.
+4. In scripts/failure_capture.py scan_errors and manifest first_relevant_error, distinguish no matching diagnostic from log read failure, so absent error text is not mistaken for complete stderr; simulate unreadable synthetic log.
+5. In scripts/failure_capture.py cmd_run, record separately whether SIGKILL was requested and which exit status the wait actually observed; shim a child that exits between timeout notification and kill to avoid claiming a delivered signal.
+
+Limitations: No tests run, no edits. Limited to inspected files and no padding to ten.
