@@ -171,3 +171,19 @@ Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Read-only sta
 5. In scripts/failure_capture.py cmd_run, record separately whether SIGKILL was requested and which exit status the wait actually observed; shim a child that exits between timeout notification and kill to avoid claiming a delivered signal.
 
 Limitations: No tests run, no edits. Limited to inspected files and no padding to ten.
+
+## 2026-12-29
+
+Default branch `main` at [`0820d5feee54`](https://github.com/hrabanazviking/RuneForgeAI-MimirAlloc/tree/0820d5feee548aabd316486ed6262c46c3d55861); active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Code: Mojo bindings and read-only host-truth script; cumulative ledger.
+
+1. In bindings/mojo/mimir_alloc.mojo, add ABI conformance test comparing exported symbol mapping with the C header and current linker map to prevent exposing unimplemented calls; test a synthetic newly declared but nonexported symbol.
+2. In bindings/mojo/mimir_alloc.mojo mimir_realloc, document and regression-test preservation of the old allocation on allocation failure; use a bounded fake native adapter retaining pointer ownership rather than a huge allocation.
+3. In bindings/mojo/mimir_alloc.mojo mimir_calloc, add a small checked multiplication convenience wrapper separate from the ABI-faithful raw function; test zero operands and arithmetic overflow without allocating.
+4. In bindings/mojo/mimir_alloc.mojo mimir_free, add an ownership-oriented usage test for a null-result path with no free of an uninitialized pointer; use a stubbed call count.
+5. In scripts/z13/host_truth.sh bracketed, separate missing sysfs source from an unrecognized bracket list, avoiding a malformed configuration being mistaken for its active selection; test temporary fake input files.
+6. In scripts/z13/host_truth.sh read_first, preserve a typed unavailable marker when the reader itself fails despite readable path metadata; check a mock reader with empty and nonzero outputs.
+7. In scripts/z13/host_truth.sh, add an injectable fixture root for proc/sys reads with production default unchanged; use a synthetic host topology and check every documented field is produced without querying hardware.
+
+Limitations: Static proposal-only review; no tests run. Fewer than ten where additional distinct evidence was insufficient.
