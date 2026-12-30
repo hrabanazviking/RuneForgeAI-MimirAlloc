@@ -187,3 +187,44 @@ Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Code: Mojo bi
 7. In scripts/z13/host_truth.sh, add an injectable fixture root for proc/sys reads with production default unchanged; use a synthetic host topology and check every documented field is produced without querying hardware.
 
 Limitations: Static proposal-only review; no tests run. Fewer than ten where additional distinct evidence was insufficient.
+
+
+## 2026-12-30
+
+Default branch `main` at [`acc39c62ea3c`](https://github.com/hrabanazviking/RuneForgeAI-MimirAlloc/tree/acc39c62ea3cceb48aeb6f8fbd5726135218b8a6); public, active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Static pinned-source review of src/api/mimir_alloc.c; scripts/z13/summarize_measured.py; README and cumulative dated SAGA_IDEAS.md compared including December 29. No execution. Second sample: scripts/z13/host_truth.sh. Compared prior ledger for these symbols.
+
+1. **src/api/mimir_alloc.c mimir_stats_snapshot** — Provide a generated field correspondence fixture for public v1 and internal snapshot fields including all size-class array lengths.
+   - Payoff: Detect field additions or accidental omissions without changing ABI.
+   - Check: Compare known injected internal sentinel values for each field.
+2. **src/api/mimir_alloc.c mimir_posix_memalign** — Prove L1 audit increment exactly once on valid alignment, invalid alignment and allocation failure; retain caller output on failure.
+   - Payoff: Verify accounting and contract together.
+   - Check: Test isolated static build with known initial pointer.
+3. **src/api/mimir_alloc.c mimir_reallocarray** — Add test that overflow refusal increments only its own entry counter, not realloc's counter.
+   - Payoff: Clarify L1 statistics interpretation.
+   - Check: Use bounded arithmetic-only overflow input in fixture.
+4. **src/api/mimir_alloc.c mimir_trim** — Add audit test for no-op trim alongside core release and refusal paths.
+   - Payoff: Preserve calls-versus-outcomes distinction.
+   - Check: Compare per-call delta against mock core result.
+5. **src/api/mimir_alloc.c audit counter declarations** — Use a static alignment assertion on exported test-only counters on supported compilers, not a public ABI promise.
+   - Payoff: Preserve intended separate cache-line placement.
+   - Check: Inspect test build object addresses and alignment.
+6. **scripts/z13/host_truth.sh lscpu queries** — Capture one locale-fixed lscpu result and reuse for cache/frequency fields rather than running tool repeatedly.
+   - Payoff: Reduce read-only collection overhead and cross-snapshot inconsistency.
+   - Check: Fake lscpu executable counting calls.
+7. **scripts/z13/host_truth.sh os-release** — Search exact PRETTY_NAME key rather than assume first line contains it; preserve fallback marker.
+   - Payoff: Report OS identity correctly on reordered files.
+   - Check: Two toy os-release line orderings.
+8. **scripts/z13/host_truth.sh cpu_count** — Label nproc available CPUs versus getconf online CPUs rather than conflating under affinity constraints.
+   - Payoff: Accurate benchmark placement metadata.
+   - Check: Mock tools returning 4 and 16.
+9. **scripts/z13/host_truth.sh scaling_governor** — Identify these fields explicitly as CPU0 observations, optionally collect distinct per-policy values for heterogeneity.
+   - Payoff: Avoid treating one policy as whole-machine proof.
+   - Check: Synthetic per-policy differing governor entries.
+10. **scripts/z13/host_truth.sh cache_topology** — Use unambiguous delimiter escaping or a structured additive receipt for cache values.
+   - Payoff: Avoid brittle downstream parsing on multi-instance output.
+   - Check: Fixture containing punctuation and spaces.
+
+Coverage note: Ten qualifying proposals; bounded sample, no execution.
+
