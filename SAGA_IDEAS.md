@@ -228,3 +228,28 @@ Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Static pinned
 
 Coverage note: Ten qualifying proposals; bounded sample, no execution.
 
+
+
+## 2026-12-31
+
+Default branch `main` at [`43961da93c74`](https://github.com/hrabanazviking/RuneForgeAI-MimirAlloc/tree/43961da93c74319a85a12d71b6af03c2d7c0f699); public, active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: bounded pinned-source sample and cumulative idea-ledger comparison. No execution.
+
+1. **PREDICTIVE_UNIFIED_MEMORY_ORCHESTRATION_CONCEPT.md §7.3** — Evaluate margin shrink policy with alternating workload classes and delayed observations
+   - Payoff: Measures adaptation rather than average utilization
+   - Check: Synthetic alternating traces versus fixed margin
+2. **PREDICTIVE_UNIFIED_MEMORY_ORCHESTRATION_CONCEPT.md §8.2** — Add reason histogram for candidates abandoned after preparation
+   - Payoff: Shows why backing work fails to become useful reclaim
+   - Check: Synthetic dirty/hot/pinned candidates
+3. **PREDICTIVE_UNIFIED_MEMORY_ORCHESTRATION_CONCEPT.md §8.4** — Separate storage traffic consumed by preparation from actual reclaimed capacity in experiment receipt
+   - Payoff: Evaluates preparation benefit per byte written
+   - Check: Synthetic two strategies with same reclaimed total
+4. **PREDICTIVE_UNIFIED_MEMORY_ORCHESTRATION_CONCEPT.md §14.2** — Track false refusals and admitted useful workloads alongside unsafe admission
+   - Payoff: Avoids rewarding overly restrictive policy
+   - Check: Replay identical trace with oracle-feasible admission labels
+5. **bindings/mojo/mimir_alloc.mojo** — Document explicit target architecture ABI precondition for UInt64 mapping and check unsupported width in build
+   - Payoff: Prevents assuming 32-bit targets use identical ABI
+   - Check: Mock target metadata with 32-bit and 64-bit width
+
+Coverage note: 5 qualifying public proposals; bounded sample, no code changes or tests executed.
