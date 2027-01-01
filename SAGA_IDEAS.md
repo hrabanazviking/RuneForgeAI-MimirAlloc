@@ -253,3 +253,43 @@ Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: bounded pinne
    - Check: Mock target metadata with 32-bit and 64-bit width
 
 Coverage note: 5 qualifying public proposals; bounded sample, no code changes or tests executed.
+
+
+## 2027-01-01
+
+Default branch `main` at [`b8fd1a321e9e`](https://github.com/hrabanazviking/RuneForgeAI-MimirAlloc/tree/b8fd1a321e9ebae1b85dff3edfb273e7f7bdb358); public, active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: bounded pinned-source sample and cumulative idea-ledger comparison. No execution.
+
+1. **src/core/mimir_core.c HASH-1 runtime page shift** — Page-size cache equivalence: Add pure page shift golden vectors for 4K, 16K and 64K and fallback state, with no mapping.
+   - Payoff: Documents architecture-specific hash assumptions.
+   - Check: Injected page-size function; confirm legacy 4K bit equivalence..
+2. **src/core/mimir_core.c J-005 retained quarantine** — Quarantine lifecycle coverage: Add an offline debug fixture for FIFO bound and span retirement when all freed blocks are quarantined.
+   - Payoff: Prevents retained spans escaping accounting.
+   - Check: Use small fake span and counted retire callback..
+3. **src/core/mimir_core.c H-001 drain** — Repeated drain accounting: Check repeated empty-span drain leaves counters unchanged after first successful drain and live objects unaffected.
+   - Payoff: Supports repeat cleanup safely.
+   - Check: Synthetic two retained empty spans and one occupied span..
+4. **include/mimir_alloc.h U-03** — Header contract traceability: Generate an audited table mapping namespaced API declarations to analogy-only and directly settled decisions.
+   - Payoff: Avoids accidental ABI guarantees.
+   - Check: Compare each of 13 declarations with classified contract references..
+5. **include/mimir_alloc.h U-10** — Errno posture fixture table: Generate parameterized no-OS-call test cases for each documented checked refusal preserving sentinel errno.
+   - Payoff: Protects consistent documented caller behavior.
+   - Check: Small arithmetic-only inputs and sentinel errno before/after..
+6. **include/mimir_alloc.h U-12** — Uniform ownership tutorial fixture: Create one bounded C example showing retained live ownership after zero-size realloc followed by explicit free.
+   - Payoff: Clarifies glibc deviation.
+   - Check: Mock allocator validates original bytes and one final free..
+7. **src/platform/mimir_platform.c mimir_platform_page_size** — Pure page-size admission harness: Extract reusable pure predicate for representable power-of-two page size and minimum floor.
+   - Payoff: Tests architecture portability independently of the host.
+   - Check: Inject negative, 2048, 6144 and 65536 values..
+8. **src/platform/mimir_platform.c page_round_up_checked** — Round-up idempotence proof: Use pure checked arithmetic fixture for repeated alignment and nearest boundaries.
+   - Payoff: Protects rounding invariants across integer widths.
+   - Check: Page-aligned, one byte below and one above boundaries..
+9. **src/platform/mimir_platform.c mimir_platform_map_acquire** — Output postcondition test: Verify all ordinary checked refusals initialize both output fields to neutral values when outputs valid.
+   - Payoff: Simplifies caller rollback reasoning.
+   - Check: Fake zero request and arithmetic-only refusal..
+10. **src/platform/mimir_platform.c mimir_platform_map_acquire** — Abstract mapping counter contract: Introduce injectable mapping stub in test-only path for exact requested versus rounded extent receipt.
+   - Payoff: Separates mapping capacity measurement from requested user size.
+   - Check: Stub reports one extent of two pages for a page-plus-one request..
+
+Coverage note: 10 qualifying public proposals; bounded sample, no code changes or tests executed.
